@@ -1,20 +1,7 @@
 #!/usr/bin/env bash
-# Licensed to the Apache Software Foundation (ASF) under one
-# or more contributor license agreements.  See the NOTICE file
-# distributed with this work for additional information
-# regarding copyright ownership.  The ASF licenses this file
-# to you under the Apache License, Version 2.0 (the
-# "License"); you may not use this file except in compliance
-# with the License.  You may obtain a copy of the License at
-#
-#   http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing,
-# software distributed under the License is distributed on an
-# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-# KIND, either express or implied.  See the License for the
-# specific language governing permissions and limitations
-# under the License.
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 # This script is meant for developers of DataFusion -- it is runnable
 # from the standard DataFusion development environment and uses cargo,
@@ -24,6 +11,8 @@
 
 # Exit on error
 set -e
+
+shopt -s extglob
 
 # https://stackoverflow.com/questions/59895/how-do-i-get-the-directory-where-a-bash-script-is-located-from-within-the-script
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
@@ -41,8 +30,17 @@ BENCHMARK=all
 DATAFUSION_DIR=${DATAFUSION_DIR:-$SCRIPT_DIR/..}
 DATA_DIR=${DATA_DIR:-$SCRIPT_DIR/data}
 CARGO_COMMAND=${CARGO_COMMAND:-"cargo run --release"}
-PREFER_HASH_JOIN=${PREFER_HASH_JOIN:-true}
-VIRTUAL_ENV=${VIRTUAL_ENV:-$SCRIPT_DIR/venv}
+SQL_CARGO_COMMAND=${SQL_CARGO_COMMAND:-"cargo bench --bench sql"}
+# Derived from SQL_CARGO_COMMAND so that Criterion options in it (for example
+# `-- --save-baseline main`) also apply to the cancellation benchmark.
+CANCELLATION_CARGO_COMMAND=${CANCELLATION_CARGO_COMMAND:-"${SQL_CARGO_COMMAND/--bench sql/--bench cancellation}"}
+SIMULATE_LATENCY=${SIMULATE_LATENCY:-false}
+
+# Build latency arg based on SIMULATE_LATENCY setting
+LATENCY_ARG=""
+if [ "$SIMULATE_LATENCY" = "true" ]; then
+    LATENCY_ARG="--simulate-latency"
+fi
 
 usage() {
     echo "
@@ -53,7 +51,6 @@ $0 data [benchmark]
 $0 run [benchmark] [query]
 $0 compare <branch1> <branch2>
 $0 compare_detail <branch1> <branch2>
-$0 venv
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 Examples:
@@ -71,7 +68,6 @@ data:            Generates or downloads data needed for benchmarking
 run:             Runs the named benchmark
 compare:         Compares fastest results from benchmark runs
 compare_detail:  Compares minimum, average (±stddev), and maximum results from benchmark runs
-venv:            Creates new venv (unless already exists) and installs compare's requirements into it
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 Benchmarks
@@ -80,27 +76,53 @@ Benchmarks
 all(default): Data/Run/Compare for all benchmarks
 
 # TPC-H Benchmarks
-tpch:                   TPCH inspired benchmark on Scale Factor (SF) 1 (~1GB), single parquet file per table, hash join
-tpch_csv:               TPCH inspired benchmark on Scale Factor (SF) 1 (~1GB), single csv file per table, hash join
-tpch_mem:               TPCH inspired benchmark on Scale Factor (SF) 1 (~1GB), query from memory
-tpch10:                 TPCH inspired benchmark on Scale Factor (SF) 10 (~10GB), single parquet file per table, hash join
-tpch_csv10:             TPCH inspired benchmark on Scale Factor (SF) 10 (~10GB), single csv file per table, hash join
-tpch_mem10:             TPCH inspired benchmark on Scale Factor (SF) 10 (~10GB), query from memory
+tpch[SF]:               TPCH inspired benchmark on a custom Scale Factor (SF) (default=1 ~1GB), single parquet file per table, hash join
+tpch_csv[SF]:           TPCH inspired benchmark on a custom Scale Factor (SF) (default=1 ~1GB), single csv file per table, hash join
+tpch_mem[SF]:           TPCH inspired benchmark on a custom Scale Factor (SF) (default=1 ~1GB), query from memory
 
 # TPC-DS Benchmarks
-tpcds:                  TPCDS inspired benchmark on Scale Factor (SF) 1 (~1GB), single parquet file per table, hash join
+tpcds[SF]:              TPCDS inspired benchmark on a custom Scale Factor (SF) (default=1 ~1GB), single parquet file per table, hash join
 
 # Extended TPC-H Benchmarks
-sort_tpch:              Benchmark of sorting speed for end-to-end sort queries on TPC-H dataset (SF=1)
-sort_tpch10:            Benchmark of sorting speed for end-to-end sort queries on TPC-H dataset (SF=10)
+sort_tpch[SF]:          Benchmark of sorting speed for end-to-end sort queries on TPC-H dataset (default SF=1)
 topk_tpch:              Benchmark of top-k (sorting with limit) queries on TPC-H dataset (SF=1)
-external_aggr:          External aggregation benchmark on TPC-H dataset (SF=1)
+topk_sorted_tpch:       Benchmark of top-k queries on TPC-H lineitem ordered by l_orderkey (SF=1)
+push_down_topk:         Benchmark of ORDER BY ... LIMIT over outer joins on TPC-H dataset (SF=1) — exercises pushing TopK through a join
+external_aggr:          Spilling DISTINCT aggregations over generated data under memory limits
+wide_schema:            Small-projection queries on a wide synthetic dataset (1024 cols × 256 files) — measures per-file metadata overhead
+                          (runs both 'wide' and 'narrow' subgroups: narrow is an internal baseline; the wide-vs-narrow ratio is the signal)
+predicate_eval:         Conjunctive (AND) filter-evaluation micro-benchmarks; each subgroup is a different predicate pattern, to test how an
+                          adaptive predicate-ordering system behaves across them (see https://github.com/apache/datafusion/issues/11262)
+                          (subgroups via BENCH_SUBGROUP: costsel, cost, selectivity, cardinality, width, scale, neutral, correlation, drift, nulls)
+                          (toggle a system under test with its native DATAFUSION_* env var; size data with PRED_ROWS, string width with PRED_FILL)
+parquet_row_filter_skip: Per-RG fully-matched RowFilter skip on Parquet (apache/datafusion#23696); clustered string key + low-selectivity
+                          range filter + pushdown, so most row groups are fully matched and the per-row RowFilter is skipped on them
+                          (subgroups via BENCH_SUBGROUP: skip = clustered key so the skip fires, control = scrambled key so it never fires)
+                          (data generated inline by the suite's load SQL; knobs: PRED_ROWS, RG_SIZE)
+spill_views:            Sort and GROUP BY queries that spill StringView/BinaryView columns read from Parquet
+                          (https://github.com/apache/datafusion/issues/23564); each query sets its own memory limit
+                          (subgroups via BENCH_SUBGROUP: repeated = low-cardinality payload, distinct = all-distinct strings)
+                          (data generated inline by the suite's load SQL)
+null_aware_join:        Null-aware (NOT IN) hash join micro-benchmarks: uncorrelated, non-equality-correlated and equality-correlated
+                          NOT IN across NULL fractions, to measure the per-pair join-filter work the correlated cases do
+                          (data generated inline by the suite's load SQL from range(); knobs: NAJ_ROWS, NAJ_LARGE_ROWS)
+projection_subquery:    IN / NOT IN / EXISTS subqueries in the SELECT list (see https://github.com/apache/datafusion/issues/25341); each query projects the
+                          boolean subquery result and aggregates it, so the cost is the decorrelation plan and not the output size
+                          (q07 correlates on '<' instead of '=', so it keeps the nested-loop plan and acts as the control)
+                          (data generated inline by the suite's load SQL; knob: PSQ_ROWS)
 
 # ClickBench Benchmarks
 clickbench_1:           ClickBench queries against a single parquet file
 clickbench_partitioned: ClickBench queries against partitioned (100 files) parquet
 clickbench_pushdown:    ClickBench queries against partitioned (100 files) parquet w/ filter_pushdown enabled
 clickbench_extended:    ClickBench \"inspired\" queries against a single parquet (DataFusion specific)
+
+# Sort Pushdown Benchmarks
+sort_pushdown:          Sort pushdown baseline (no WITH ORDER) on TPC-H data (SF=1)
+sort_pushdown_sorted:   Sort pushdown with WITH ORDER — tests sort elimination on non-overlapping files
+sort_pushdown_inexact:  Sort pushdown Inexact path (--sorted DESC) — multi-file with scrambled RGs, tests reverse scan + RG reorder
+sort_pushdown_inexact_unsorted: Sort pushdown Inexact path (no WITH ORDER) — same data, tests Unsupported path + RG reorder
+sort_pushdown_inexact_overlap: Sort pushdown Inexact path — multi-file scrambled RGs (streaming data scenario)
 
 # Sorted Data Benchmarks (ORDER BY Optimization)
 clickbench_sorted:     ClickBench queries on pre-sorted data using prefer_existing_sort (tests sort elimination optimization)
@@ -115,6 +137,12 @@ h2o_big_join:                   h2oai benchmark with large dataset (1e9 rows) fo
 h2o_small_window:               Extended h2oai benchmark with small dataset (1e7 rows) for window,  default file format is csv
 h2o_medium_window:              Extended h2oai benchmark with medium dataset (1e8 rows) for window, default file format is csv
 h2o_big_window:                 Extended h2oai benchmark with large dataset (1e9 rows) for window,  default file format is csv
+h2o_small_window_sorted:        Window Top-N over a declared-sorted h2o input, small dataset (1e7 rows),  default file format is csv
+h2o_medium_window_sorted:       Window Top-N over a declared-sorted h2o input, medium dataset (1e8 rows), default file format is csv
+h2o_big_window_sorted:          Window Top-N over a declared-sorted h2o input, large dataset (1e9 rows),  default file format is csv
+h2o_small_window_sorted_parquet:  Window Top-N over a declared-sorted h2o input, small dataset (1e7 rows),  source file format is parquet
+h2o_medium_window_sorted_parquet: Window Top-N over a declared-sorted h2o input, medium dataset (1e8 rows), source file format is parquet
+h2o_big_window_sorted_parquet:    Window Top-N over a declared-sorted h2o input, large dataset (1e9 rows),  source file format is parquet
 h2o_small_parquet:              h2oai benchmark with small dataset (1e7 rows) for groupby,  file format is parquet
 h2o_medium_parquet:             h2oai benchmark with medium dataset (1e8 rows) for groupby, file format is parquet
 h2o_big_parquet:                h2oai benchmark with large dataset (1e9 rows) for groupby,  file format is parquet
@@ -130,9 +158,13 @@ imdb:                   Join Order Benchmark (JOB) using the IMDB dataset conver
 
 # Micro-Benchmarks (specific operators and features)
 cancellation:           How long cancelling a query takes
+asof_join:              ASOF join workloads varying size, ordering, grouping, match direction, and payload width
 nlj:                    Benchmark for simple nested loop joins, testing various join scenarios
 hj:                     Benchmark for simple hash joins, testing various join scenarios
 smj:                    Benchmark for simple sort merge joins, testing various join scenarios
+dict:                   Benchmark for dictionary-encoded group-by scenarios
+array_agg_distinct:     1000K-group, two-row-per-group array_agg(DISTINCT) benchmark
+grouped_count_distinct: Grouped count(DISTINCT) by key type, group count and distinct cardinality
 compile_profile:        Compile and execute TPC-H across selected Cargo profiles, reporting timing and binary size
 
 
@@ -143,8 +175,12 @@ DATA_DIR            directory to store datasets
 CARGO_COMMAND       command that runs the benchmark binary
 DATAFUSION_DIR      directory to use (default $DATAFUSION_DIR)
 RESULTS_NAME        folder where the benchmark files are stored
-PREFER_HASH_JOIN    Prefer hash join algorithm (default true)
-VENV_PATH           Python venv to use for compare and venv commands (default ./venv, override by <your-venv>/bin/activate)
+SIMULATE_LATENCY    Serve local files as if they were remote object storage: per-request
+                    latency, per-connection bandwidth and paginated LIST (default false)
+ITERATIONS          Recorded iterations per query (benchmark_runner benchmarks only)
+MAX_TIME            Seconds to run each query adaptively (benchmark_runner benchmarks only)
+LOCKSTEP_IN         Lockstep control FIFO (benchmark_runner benchmarks only, needs LOCKSTEP_OUT)
+LOCKSTEP_OUT        Lockstep report FIFO (benchmark_runner benchmarks only, needs LOCKSTEP_IN)
 DATAFUSION_*        Set the given datafusion configuration
 "
     exit 1
@@ -192,7 +228,6 @@ main() {
             echo "BENCHMARK: ${BENCHMARK}"
             echo "DATA_DIR: ${DATA_DIR}"
             echo "CARGO_COMMAND: ${CARGO_COMMAND}"
-            echo "PREFER_HASH_JOIN: ${PREFER_HASH_JOIN}"
             echo "***************************"
             case "$BENCHMARK" in
                 all)
@@ -207,28 +242,57 @@ main() {
                     data_clickbench_1
                     data_clickbench_partitioned
                     data_imdb
+                    data_asof_join
                     # nlj uses range() function, no data generation needed
                     ;;
-                tpch)
-                    data_tpch "1" "parquet"
+                tpch*([0-9]))
+                    scale=${BENCHMARK#tpch}
+                    scale=${scale:-1}
+                    data_tpch "$scale" "parquet"
                     ;;
-                tpch_mem)
-                    data_tpch "1" "parquet"
+                tpch_mem*([0-9]))
+                    scale=${BENCHMARK#tpch_mem}
+                    scale=${scale:-1}
+                    data_tpch "$scale" "parquet"
                     ;;
-                tpch_csv)
-                    data_tpch "1" "csv"
+                tpch_csv*([0-9]))
+                    scale=${BENCHMARK#tpch_csv}
+                    scale=${scale:-1}
+                    data_tpch "$scale" "csv"
                     ;;
-                tpch10)
-                    data_tpch "10" "parquet"
+                wide_schema)
+                    data_wide_schema
                     ;;
-                tpch_mem10)
-                    data_tpch "10" "parquet"
+                predicate_eval)
+                    # Data is generated inline by the suite's load SQL.
+                    echo "predicate_eval: no external data to generate"
                     ;;
-                tpch_csv10)
-                    data_tpch "10" "csv"
+                parquet_row_filter_skip)
+                    # Data is generated inline by the suite's load SQL (COPY).
+                    echo "parquet_row_filter_skip: no external data to generate"
                     ;;
-                tpcds)
-                    data_tpcds
+                spill_views)
+                    # Data is generated inline by the suite's load SQL (COPY).
+                    echo "spill_views: no external data to generate"
+                    ;;
+                null_aware_join)
+                    # Data is generated inline by the suite's load SQL from range().
+                    echo "null_aware_join: no external data to generate"
+                    ;;
+                projection_subquery)
+                    # Data is generated inline by the suite's load SQL.
+                    echo "projection_subquery: no external data to generate"
+                    ;;
+                grouped_count_distinct)
+                    echo "grouped_count_distinct: no external data to generate"
+                    ;;
+                asof_join)
+                    data_asof_join
+                    ;;
+                tpcds*([0-9]))
+                    scale=${BENCHMARK#tpcds}
+                    scale=${scale:-1}
+                    data_tpcds "$scale"
                     ;;
                 clickbench_1)
                     data_clickbench_1
@@ -273,6 +337,26 @@ main() {
                 h2o_big_window)
                     data_h2o_join "BIG" "CSV"
                     ;;
+                # the sorted window subgroup derives its data from the same
+                # source, then sorts it inside its load SQL
+                h2o_small_window_sorted)
+                    data_h2o_join "SMALL" "CSV"
+                    ;;
+                h2o_medium_window_sorted)
+                    data_h2o_join "MEDIUM" "CSV"
+                    ;;
+                h2o_big_window_sorted)
+                    data_h2o_join "BIG" "CSV"
+                    ;;
+                h2o_small_window_sorted_parquet)
+                    data_h2o_join "SMALL" "PARQUET"
+                    ;;
+                h2o_medium_window_sorted_parquet)
+                    data_h2o_join "MEDIUM" "PARQUET"
+                    ;;
+                h2o_big_window_sorted_parquet)
+                    data_h2o_join "BIG" "PARQUET"
+                    ;;
                 h2o_small_parquet)
                     data_h2o "SMALL" "PARQUET"
                     ;;
@@ -302,18 +386,24 @@ main() {
                     data_h2o_join "BIG" "PARQUET"
                     ;;
                 external_aggr)
+                    echo "external_aggr: no external data to generate"
+                    ;;
+                sort_pushdown|sort_pushdown_sorted)
+                    data_sort_pushdown
+                    ;;
+                sort_pushdown_inexact|sort_pushdown_inexact_unsorted|sort_pushdown_inexact_overlap)
+                    data_sort_pushdown_inexact
+                    ;;
+                sort_tpch*([0-9]))
+                    scale=${BENCHMARK#sort_tpch}
+                    scale=${scale:-1}
+                    data_tpch "$scale" "parquet"
+                    ;;
+                topk_tpch|topk_sorted_tpch)
                     # same data as for tpch
                     data_tpch "1" "parquet"
                     ;;
-                sort_tpch)
-                    # same data as for tpch
-                    data_tpch "1" "parquet"
-                    ;;
-                sort_tpch10)
-                    # same data as for tpch10
-                    data_tpch "10" "parquet"
-                    ;;
-                topk_tpch)
+                push_down_topk)
                     # same data as for tpch
                     data_tpch "1" "parquet"
                     ;;
@@ -327,6 +417,14 @@ main() {
                 smj)
                     # smj uses range() function, no data generation needed
                     echo "SMJ benchmark does not require data generation"
+                    ;;
+                dict)
+                    # dict generates in-memory data, no data generation needed
+                    echo "DICT benchmark does not require data generation"
+                    ;;
+                array_agg_distinct)
+                    # Data is generated inline by the suite's SQL from range().
+                    echo "array_agg_distinct: no external data to generate"
                     ;;
                 compile_profile)
                     data_tpch "1" "parquet"
@@ -374,7 +472,7 @@ main() {
             echo "DATA_DIR: ${DATA_DIR}"
             echo "RESULTS_DIR: ${RESULTS_DIR}"
             echo "CARGO_COMMAND: ${CARGO_COMMAND}"
-            echo "PREFER_HASH_JOIN: ${PREFER_HASH_JOIN}"
+            echo "SIMULATE_LATENCY: ${SIMULATE_LATENCY}"
             echo "***************************"
 
             # navigate to the appropriate directory
@@ -402,31 +500,54 @@ main() {
                     run_h2o_join "BIG" "PARQUET" "join"
                     run_imdb
                     run_external_aggr
+                    run_asof_join
                     run_nlj
                     run_hj
-                    run_tpcds
+                    run_tpcds "1"
                     run_smj
+                    run_dict 
+                    run_null_aware_join
                     ;;
-                tpch)
-                    run_tpch "1" "parquet"
+                tpch*([0-9]))
+                    scale=${BENCHMARK#tpch}
+                    scale=${scale:-1}
+                    run_tpch "$scale" "parquet"
                     ;;
-                tpch_csv)
-                    run_tpch "1" "csv"
+                tpch_mem*([0-9]))
+                    scale=${BENCHMARK#tpch_mem}
+                    scale=${scale:-1}
+                    run_tpch_mem "$scale" "parquet"
                     ;;
-                tpch_mem)
-                    run_tpch_mem "1"
+                tpch_csv*([0-9]))
+                    scale=${BENCHMARK#tpch_csv}
+                    scale=${scale:-1}
+                    run_tpch "$scale" "csv"
                     ;;
-                tpch10)
-                    run_tpch "10" "parquet"
+                wide_schema)
+                    run_wide_schema
                     ;;
-                tpch_csv10)
-                    run_tpch "10" "csv"
+                predicate_eval)
+                    run_predicate_eval
                     ;;
-                tpch_mem10)
-                    run_tpch_mem "10"
+                parquet_row_filter_skip)
+                    run_parquet_row_filter_skip
                     ;;
-                tpcds)
-                    run_tpcds
+                spill_views)
+                    run_spill_views
+                    ;;
+                null_aware_join)
+                    run_null_aware_join
+                    ;;
+                projection_subquery)
+                    run_projection_subquery
+                    ;;
+                asof_join)
+                    run_asof_join
+                    ;;
+                tpcds*([0-9]))
+                    scale=${BENCHMARK#tpcds}
+                    scale=${scale:-1}
+                    run_tpcds "$scale"
                     ;;
                 cancellation)
                     run_cancellation
@@ -473,6 +594,24 @@ main() {
                 h2o_big_window)
                     run_h2o_window "BIG" "CSV" "window"
                     ;;
+                h2o_small_window_sorted)
+                    run_h2o_window_sorted "small" "csv"
+                    ;;
+                h2o_medium_window_sorted)
+                    run_h2o_window_sorted "medium" "csv"
+                    ;;
+                h2o_big_window_sorted)
+                    run_h2o_window_sorted "big" "csv"
+                    ;;
+                h2o_small_window_sorted_parquet)
+                    run_h2o_window_sorted "small" "parquet"
+                    ;;
+                h2o_medium_window_sorted_parquet)
+                    run_h2o_window_sorted "medium" "parquet"
+                    ;;
+                h2o_big_window_sorted_parquet)
+                    run_h2o_window_sorted "big" "parquet"
+                    ;;
                 h2o_small_parquet)
                     run_h2o "SMALL" "PARQUET"
                     ;;
@@ -504,14 +643,34 @@ main() {
                 external_aggr)
                     run_external_aggr
                     ;;
-                sort_tpch)
-                    run_sort_tpch "1"
+                sort_pushdown)
+                    run_sort_pushdown
                     ;;
-                sort_tpch10)
-                    run_sort_tpch "10"
+                sort_pushdown_sorted)
+                    run_sort_pushdown_sorted
+                    ;;
+                sort_pushdown_inexact)
+                    run_sort_pushdown_inexact
+                    ;;
+                sort_pushdown_inexact_unsorted)
+                    run_sort_pushdown_inexact_unsorted
+                    ;;
+                sort_pushdown_inexact_overlap)
+                    run_sort_pushdown_inexact_overlap
+                    ;;
+                sort_tpch*([0-9]))
+                    scale=${BENCHMARK#sort_tpch}
+                    scale=${scale:-1}
+                    run_sort_tpch "$scale"
                     ;;
                 topk_tpch)
                     run_topk_tpch
+                    ;;
+                topk_sorted_tpch)
+                    run_topk_sorted_tpch
+                    ;;
+                push_down_topk)
+                    run_push_down_topk
                     ;;
                 nlj)
                     run_nlj
@@ -521,6 +680,15 @@ main() {
                     ;;
                 smj)
                     run_smj
+                    ;;
+                dict)
+                    run_dict
+                    ;;
+                array_agg_distinct)
+                    run_array_agg_distinct
+                    ;;
+                grouped_count_distinct)
+                    run_grouped_count_distinct
                     ;;
                 compile_profile)
                     run_compile_profile "${PROFILE_ARGS[@]}"
@@ -541,9 +709,6 @@ main() {
             ;;
         compare_detail)
             compare_benchmarks "$ARG2" "$ARG3" "--detailed"
-            ;;
-        venv)
-            setup_venv
             ;;
         "")
             usage
@@ -583,10 +748,10 @@ data_tpch() {
     # Ensure the target data directory exists
     mkdir -p "${TPCH_DIR}"
 
-    # check if tpchgen-cli is installed
-    if ! command -v tpchgen-cli &> /dev/null
+    # check if tpcgen-cli is installed
+    if ! command -v tpcgen-cli &> /dev/null
     then
-        echo "tpchgen-cli could not be found, please install it via 'cargo install tpchgen-cli'"
+        echo "tpcgen-cli could not be found, please install it via 'cargo install tpcgen-cli --version ^4 --locked'"
         exit 1
     fi
 
@@ -606,8 +771,8 @@ data_tpch() {
       if test -d "${FILE}"; then
           echo " parquet files exist ($FILE exists)."
       else
-          echo " creating parquet files using tpchgen-cli ..."
-          tpchgen-cli --scale-factor "${SCALE_FACTOR}" --format parquet --parquet-compression='ZSTD(1)' --parts=1 --output-dir "${TPCH_DIR}"
+          echo " creating parquet files using tpcgen-cli ..."
+          tpcgen-cli tpch parquet -s "${SCALE_FACTOR}" --compression='ZSTD(1)' --parts=1 --output-dir "${TPCH_DIR}"
       fi
       return
     fi
@@ -618,8 +783,8 @@ data_tpch() {
       if test -d "${FILE}"; then
           echo " csv files exist ($FILE exists)."
       else
-          echo " creating csv files using tpchgen-cli binary ..."
-          tpchgen-cli --scale-factor "${SCALE_FACTOR}" --format csv --parts=1 --output-dir "${TPCH_DIR}/csv"
+          echo " creating csv files using tpcgen-cli binary ..."
+          tpcgen-cli csv -s "${SCALE_FACTOR}" --parts=1 --output-dir "${TPCH_DIR}/csv"
       fi
       return
     fi
@@ -628,24 +793,90 @@ data_tpch() {
     exit 1
 }
 
-# Downloads TPC-DS data
+# Generates TPC-DS data, one parquet file per table
+# Scale factor should be passed as the first argument
 data_tpcds() {
-    TPCDS_DIR="${DATA_DIR}/tpcds_sf1"
+    SCALE_FACTOR=$1
+    if [ -z "$SCALE_FACTOR" ] ; then
+        echo "Internal error: Scale factor not specified"
+        exit 1
+    fi
+    TPCDS_DIR="${DATA_DIR}/tpcds_sf$SCALE_FACTOR"
 
     # Check if `web_site.parquet` exists in the TPCDS data directory to verify data presence
     echo "Checking TPC-DS data directory: ${TPCDS_DIR}"
     if [ ! -f "${TPCDS_DIR}/web_site.parquet" ]; then
-        mkdir -p "${TPCDS_DIR}"
-        # Download the DataFusion benchmarks repository zip if it is not already downloaded
-        if [ ! -f "${DATA_DIR}/datafusion-benchmarks.zip" ]; then
-          echo "Downloading DataFusion benchmarks repository zip to: ${DATA_DIR}/datafusion-benchmarks.zip"
-          wget --timeout=30 --tries=3 -O "${DATA_DIR}/datafusion-benchmarks.zip" https://github.com/apache/datafusion-benchmarks/archive/refs/heads/main.zip
+        if ! command -v tpcgen-cli &> /dev/null
+        then
+            echo "tpcgen-cli could not be found, please install it via 'cargo install tpcgen-cli --version ^4 --locked'"
+            exit 1
         fi
-        echo "Extracting TPC-DS parquet data to ${TPCDS_DIR}..."
-        unzip -o -j -d "${TPCDS_DIR}" "${DATA_DIR}/datafusion-benchmarks.zip" datafusion-benchmarks-main/tpcds/data/sf1/*
-        echo "TPC-DS data extracted."
+        mkdir -p "${TPCDS_DIR}"
+        echo "Creating TPC-DS parquet data in ${TPCDS_DIR} using tpcgen-cli..."
+        # Omitting --parts writes <table>.parquet directly under the output directory
+        tpcgen-cli tpcds parquet -s $SCALE_FACTOR --compression='ZSTD(1)' --output-dir "${TPCDS_DIR}"
     fi
     echo "Done."
+}
+
+# Path of the results JSON the Criterion SQL harness ($SQL_CARGO_COMMAND)
+# writes, passed to it as BENCH_RESULTS_FILE. It has the same format as the
+# benchmark_runner results files and holds each query's peak memory pool reservation
+# (recorded only under a memory limit). It has no timings: Criterion keeps
+# those under target/criterion. It goes in a subdirectory so that `compare`,
+# which reads ${RESULTS_DIR}/*.json as timing results, does not read it.
+sql_results_file() {
+    mkdir -p "${RESULTS_DIR}/criterion"
+    echo "${RESULTS_DIR}/criterion/$1.json"
+}
+
+# Runs a SQL benchmark suite with benchmark_runner in its plain (non-Criterion)
+# mode, which writes the results JSON that `compare` reads.
+#
+# Usage: run_benchmark_runner <results name> <suite> [suite options...]
+#
+# The results go to ${RESULTS_DIR}/<results name>.json. Pass suite options as
+# flags, not environment variables, so that they show in the trace and do not
+# leak into later benchmarks. This function forwards QUERY, BENCH_SUBGROUP
+# (unless the caller passes --subgroup), SIMULATE_LATENCY, MAX_TIME, LOCKSTEP_IN and LOCKSTEP_OUT when they are set.
+# ITERATIONS defaults to 5 unless MAX_TIME is set.
+run_benchmark_runner() {
+    local results_file="${RESULTS_DIR}/$1.json"
+    shift
+    local args=("$@" -o "${results_file}")
+    if [ -n "${QUERY}" ]; then
+        args+=(--query "${QUERY}")
+    fi
+    # A subgroup the caller passes wins over BENCH_SUBGROUP, because clap
+    # rejects a repeated --subgroup.
+    local arg caller_subgroup=false
+    for arg in "$@"; do
+        case "${arg}" in
+            --subgroup|--subgroup=*) caller_subgroup=true ;;
+        esac
+    done
+    if [ -n "${BENCH_SUBGROUP}" ] && [ "${caller_subgroup}" = false ]; then
+        args+=(--subgroup "${BENCH_SUBGROUP}")
+    fi
+    if [ "${SIMULATE_LATENCY}" = "true" ]; then
+        args+=(--simulate-latency)
+    fi
+    if [ -n "${ITERATIONS}" ]; then
+        args+=(--iterations "${ITERATIONS}")
+    elif [ -z "${MAX_TIME}" ]; then
+        args+=(--iterations 5)
+    fi
+    if [ -n "${MAX_TIME}" ]; then
+        args+=(--max-time "${MAX_TIME}")
+    fi
+    if [ -n "${LOCKSTEP_IN}" ]; then
+        args+=(--lockstep-in "${LOCKSTEP_IN}")
+    fi
+    if [ -n "${LOCKSTEP_OUT}" ]; then
+        args+=(--lockstep-out "${LOCKSTEP_OUT}")
+    fi
+    echo "RESULTS_FILE: ${results_file}"
+    debug_run $CARGO_COMMAND --bin benchmark_runner -- "${args[@]}"
 }
 
 # Runs the tpch benchmark
@@ -655,14 +886,171 @@ run_tpch() {
         echo "Internal error: Scale factor not specified"
         exit 1
     fi
-    TPCH_DIR="${DATA_DIR}/tpch_sf${SCALE_FACTOR}"
-
-    RESULTS_FILE="${RESULTS_DIR}/tpch_sf${SCALE_FACTOR}.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
-    echo "Running tpch benchmark..."
-
     FORMAT=$2
-    debug_run $CARGO_COMMAND --bin dfbench -- tpch --iterations 5 --path "${TPCH_DIR}" --prefer_hash_join "${PREFER_HASH_JOIN}" --format ${FORMAT} -o "${RESULTS_FILE}" ${QUERY_ARG}
+    # The parquet run writes `tpch_sf<N>.json` so that `compare` matches
+    # results from older checkouts.
+    if [ "$FORMAT" = "parquet" ]; then
+        RESULTS_NAME="tpch_sf${SCALE_FACTOR}"
+    else
+        RESULTS_NAME="tpch_${FORMAT}_sf${SCALE_FACTOR}"
+    fi
+    echo "Running tpch benchmark..."
+    run_benchmark_runner "${RESULTS_NAME}" tpch --format "${FORMAT}" --scale-factor "${SCALE_FACTOR}" \
+      --path "${DATA_DIR}"
+}
+
+# Synthesizes two parquet datasets used to measure per-file metadata
+# overhead of a wide schema:
+#
+#   - data/wide_schema/wide/    1024-col events × 256 files (~225 MB)
+#   - data/wide_schema/narrow/    8-col events × 256 files (~110 MB)
+#
+# Both share row count, file count, and per-file row-group shape; only
+# schema width differs. No external data source required — gen_wide_data
+# synthesizes everything from scratch in ~60 s.
+data_wide_schema() {
+    NUM_FILES=256
+    ROWS_PER_FILE=50000
+    WIDTH_FACTOR=128
+
+    DST_DIR="${DATA_DIR}/wide_schema"
+    WIDE_DIR="${DST_DIR}/wide"
+    NARROW_DIR="${DST_DIR}/narrow"
+
+    if [ -d "${WIDE_DIR}" ] && [ "$(ls -A "${WIDE_DIR}" 2>/dev/null | wc -l)" -ge ${NUM_FILES} ]; then
+        echo " wide parquet exists (${WIDE_DIR})."
+    else
+        mkdir -p "${WIDE_DIR}"
+        echo " synthesizing wide -> ${WIDE_DIR} (factor ${WIDTH_FACTOR}, ${NUM_FILES} files × ${ROWS_PER_FILE} rows) ..."
+        debug_run $CARGO_COMMAND --bin gen_wide_data -- \
+            --dst-dir "${WIDE_DIR}" \
+            --width-factor ${WIDTH_FACTOR} \
+            --num-files ${NUM_FILES} \
+            --rows-per-file ${ROWS_PER_FILE}
+    fi
+
+    if [ -d "${NARROW_DIR}" ] && [ "$(ls -A "${NARROW_DIR}" 2>/dev/null | wc -l)" -ge ${NUM_FILES} ]; then
+        echo " narrow parquet exists (${NARROW_DIR})."
+    else
+        mkdir -p "${NARROW_DIR}"
+        echo " synthesizing narrow -> ${NARROW_DIR} (8 base cols, ${NUM_FILES} files × ${ROWS_PER_FILE} rows) ..."
+        debug_run $CARGO_COMMAND --bin gen_wide_data -- \
+            --dst-dir "${NARROW_DIR}" \
+            --width-factor 1 \
+            --num-files ${NUM_FILES} \
+            --rows-per-file ${ROWS_PER_FILE}
+    fi
+}
+
+# Runs the wide_schema benchmark. Each query has a `subgroup`
+# directive that picks up the subgroup, so we run the suite twice: once
+# with subgroup=wide (the actual workload) and once with subgroup=narrow
+# (the baseline). The wide-only queries (Q02/Q08/Q11/Q12)
+# hardcode `subgroup wide`, so they're skipped on the narrow pass.
+run_wide_schema() {
+    echo "Running wide_schema benchmark (wide subgroup)..."
+    run_benchmark_runner wide_schema_wide wide_schema --subgroup wide --path "${DATA_DIR}"
+
+    echo "Running wide_schema benchmark (narrow baseline subgroup)..."
+    run_benchmark_runner wide_schema_narrow wide_schema --subgroup narrow --path "${DATA_DIR}"
+}
+
+# Runs the push_down_topk benchmark (ORDER BY ... LIMIT over outer joins).
+# Reuses the TPC-H parquet data, so it needs `./bench.sh data tpch` (or
+# `data push_down_topk`) first.
+run_push_down_topk() {
+    echo "Running push_down_topk benchmark..."
+    run_benchmark_runner push_down_topk push_down_topk --scale-factor 1 \
+      --path "${DATA_DIR}"
+}
+
+# Runs the predicate_eval benchmark suite: conjunctive (AND) filter-evaluation
+# micro-benchmarks where each subgroup is a different predicate pattern, used to
+# test how an adaptive predicate-ordering system behaves across them (see
+# https://github.com/apache/datafusion/issues/11262). Data is generated inline
+# by the suite's load SQL, so there is no data step (drift q82 and q83 share 16
+# small Parquet files written into sql_benchmarks/predicate_eval/scratch/, which
+# is gitignored; q82 reads them with target_partitions=1, so the selectivity flip
+# lands halfway through one stream, and q83 with 16, so each stream gets one whole
+# file and a fixed profile).
+#
+# By default the suite measures DataFusion's built-in left-deep AND short-circuit
+# and sets no engine config of its own. To evaluate a system under test, export
+# its native DATAFUSION_* config before invoking bench.sh -- the harness reads
+# SessionConfig::from_env, and that environment is inherited here, e.g.
+#   DATAFUSION_EXECUTION_ADAPTIVE_FILTER_REORDERING=true ./bench.sh run predicate_eval
+# Suite-specific knobs (string-substituted into the load SQL, not engine config):
+#   BENCH_SUBGROUP   run one subgroup (costsel, cost, selectivity, cardinality,
+#                    width, scale, neutral, correlation, drift, nulls)
+#   PRED_ROWS        synthetic row count (default 1_000_000; the scale subgroup
+#                    overrides this per query)
+#   PRED_FILL        filler chars per marker = string-column width knob
+run_predicate_eval() {
+    echo "Running predicate_eval benchmark (subgroup=${BENCH_SUBGROUP:-all}, rows=${PRED_ROWS:-1000000})..."
+    run_benchmark_runner predicate_eval predicate_eval --rows "${PRED_ROWS:-1000000}" \
+      ${PRED_FILL:+--fill "${PRED_FILL}"}
+}
+
+# Runs the parquet_row_filter_skip suite: the load SQL COPYs a Parquet file
+# inline (fixed-width string key, ordered so each row group holds a disjoint
+# sorted range) and the query applies a low-selectivity range filter, so all
+# but the first row group is fully matched by statistics and the per-row
+# RowFilter is skipped on them (apache/datafusion#23696). The control subgroup
+# scrambles the key so no row group is ever fully matched, measuring the
+# overhead of the check when it cannot fire. Data is inline, so no data step.
+# Knobs (string-substituted into the load SQL, not engine config):
+#   BENCH_SUBGROUP  run one subgroup (skip, control)
+#   PRED_ROWS       synthetic row count      (default 10_000_000)
+#   RG_SIZE         parquet row-group size   (default 1_000_000)
+run_parquet_row_filter_skip() {
+    echo "Running parquet_row_filter_skip benchmark (subgroup=${BENCH_SUBGROUP:-all}, rows=${PRED_ROWS:-10000000}, rg_size=${RG_SIZE:-1000000})..."
+    run_benchmark_runner parquet_row_filter_skip parquet_row_filter_skip \
+      --rows "${PRED_ROWS:-10000000}" \
+      --rg-size "${RG_SIZE:-1000000}"
+}
+
+# Runs the null_aware_join suite: NOT IN (null-aware) hash joins. The load SQL
+# builds every table inline from range(), so there is no data step.
+#
+# Q01-Q03 are uncorrelated NOT IN and are linear in the table size; they are the
+# regression guard for the plain null-aware path. Q04-Q08 are correlated, where
+# the correlation predicate stays behind as a join filter that the join applies
+# per candidate (build row x probe row) pair while deciding which rows are
+# UNKNOWN; with no equality correlation there are no scope keys to narrow those
+# pairs, so Q05-Q07 scale with the NULL count times the opposite table's size.
+#
+#   NAJ_ROWS         rows per table for the correlated queries (default 10_000)
+#   NAJ_LARGE_ROWS   rows per table for the uncorrelated queries (default 1_000_000)
+run_null_aware_join() {
+    echo "Running null_aware_join benchmark (rows=${NAJ_ROWS:-10000}, large_rows=${NAJ_LARGE_ROWS:-1000000})..."
+    run_benchmark_runner null_aware_join null_aware_join \
+      --rows "${NAJ_ROWS:-10000}" --large-rows "${NAJ_LARGE_ROWS:-1000000}"
+}
+
+# Runs the projection_subquery suite: IN / NOT IN / EXISTS subqueries that sit
+# in the SELECT list instead of a filter (see
+# https://github.com/apache/datafusion/issues/25341). The load SQL builds the
+# two tables inline, so there is no data step. Each query projects the boolean
+# subquery result and aggregates it, so the measured cost is the decorrelation
+# plan and not the size of the output. Query 07 correlates on '<' instead of
+# '=', so it keeps the nested-loop plan and acts as the control.
+# Knob (string-substituted into the load SQL, not engine config):
+#   PSQ_ROWS  rows in each of the two tables (default 30_000; the checked-in
+#             result files hold the counts for that value)
+run_projection_subquery() {
+    echo "Running projection_subquery benchmark (rows=${PSQ_ROWS:-30000})..."
+    run_benchmark_runner projection_subquery projection_subquery --rows "${PSQ_ROWS:-30000}"
+}
+
+# Runs the spill_views suite: sort and GROUP BY queries that spill StringView
+# and BinaryView columns read from Parquet
+# (https://github.com/apache/datafusion/issues/23564). The load SQL COPYs 1M-row
+# Parquet files inline, so there is no data step. Each query sets its own memory
+# limit and target_partitions, so it spills regardless of the environment.
+#   BENCH_SUBGROUP  run one subgroup (repeated, distinct)
+run_spill_views() {
+    echo "Running spill_views benchmark (subgroup=${BENCH_SUBGROUP:-all})..."
+    run_benchmark_runner spill_views spill_views
 }
 
 # Runs the tpch in memory (needs tpch parquet data)
@@ -672,33 +1060,32 @@ run_tpch_mem() {
         echo "Internal error: Scale factor not specified"
         exit 1
     fi
-    TPCH_DIR="${DATA_DIR}/tpch_sf${SCALE_FACTOR}"
-
-    RESULTS_FILE="${RESULTS_DIR}/tpch_mem_sf${SCALE_FACTOR}.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running tpch_mem benchmark..."
-    # -m means in memory
-    debug_run $CARGO_COMMAND --bin dfbench -- tpch --iterations 5 --path "${TPCH_DIR}" --prefer_hash_join "${PREFER_HASH_JOIN}" -m --format parquet -o "${RESULTS_FILE}" ${QUERY_ARG}
+    run_benchmark_runner "tpch_mem_sf${SCALE_FACTOR}" tpch --format mem --scale-factor "${SCALE_FACTOR}" \
+      --path "${DATA_DIR}"
 }
 
 # Runs the tpcds benchmark
+# Scale factor should be passed as the first argument
 run_tpcds() {
-    TPCDS_DIR="${DATA_DIR}/tpcds_sf1"
+    SCALE_FACTOR=$1
+    if [ -z "$SCALE_FACTOR" ] ; then
+        echo "Internal error: Scale factor not specified"
+        exit 1
+    fi
+    TPCDS_DIR="${DATA_DIR}/tpcds_sf$SCALE_FACTOR"
 
     # Check if TPCDS data directory and representative file exists
     if [ ! -f "${TPCDS_DIR}/web_site.parquet" ]; then
         echo "" >&2
         echo "Please prepare TPC-DS data first by following instructions:" >&2
-        echo "  ./bench.sh data tpcds" >&2
+        echo "  ./bench.sh data tpcds$SCALE_FACTOR" >&2
         echo "" >&2
         exit 1
     fi
 
-    RESULTS_FILE="${RESULTS_DIR}/tpcds_sf1.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running tpcds benchmark..."
-
-    debug_run $CARGO_COMMAND --bin dfbench -- tpcds --iterations 5 --path "${TPCDS_DIR}" --query_path "../datafusion/core/tests/tpc-ds" --prefer_hash_join "${PREFER_HASH_JOIN}" -o "${RESULTS_FILE}" ${QUERY_ARG}
+    run_benchmark_runner "tpcds_sf${SCALE_FACTOR}" tpcds --scale-factor "${SCALE_FACTOR}" --path "${DATA_DIR}"
 }
 
 # Runs the compile profile benchmark helper
@@ -708,19 +1095,18 @@ run_compile_profile() {
     local data_path="${DATA_DIR}/tpch_sf1"
 
     echo "Running compile profile benchmark..."
-    local cmd=(python3 "${runner}" --data "${data_path}")
+    local cmd=(uv run python3 "${runner}" --data "${data_path}")
     if [ ${#profiles[@]} -gt 0 ]; then
         cmd+=(--profiles "${profiles[@]}")
     fi
     debug_run "${cmd[@]}"
 }
 
-# Runs the cancellation benchmark
+# Runs the cancellation benchmark with Criterion. Criterion keeps the results
+# under target/criterion.
 run_cancellation() {
-    RESULTS_FILE="${RESULTS_DIR}/cancellation.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running cancellation benchmark..."
-    debug_run $CARGO_COMMAND --bin dfbench -- cancellation --iterations 5 --path "${DATA_DIR}/cancellation" -o "${RESULTS_FILE}"
+    debug_run env DATA_DIR="${DATA_DIR}" bash -c "$CANCELLATION_CARGO_COMMAND"
 }
 
 
@@ -771,36 +1157,31 @@ data_clickbench_partitioned() {
 
 # Runs the clickbench benchmark with a single large parquet file
 run_clickbench_1() {
-    RESULTS_FILE="${RESULTS_DIR}/clickbench_1.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running clickbench (1 file) benchmark..."
-    debug_run $CARGO_COMMAND --bin dfbench -- clickbench  --iterations 5 --path "${DATA_DIR}/hits.parquet"  --queries-path "${SCRIPT_DIR}/queries/clickbench/queries" -o "${RESULTS_FILE}" ${QUERY_ARG}
+    run_benchmark_runner clickbench_1 clickbench --partitioning single --path "${DATA_DIR}"
 }
 
  # Runs the clickbench benchmark with the partitioned parquet dataset (100 files)
 run_clickbench_partitioned() {
-    RESULTS_FILE="${RESULTS_DIR}/clickbench_partitioned.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running clickbench (partitioned, 100 files) benchmark..."
-    debug_run $CARGO_COMMAND --bin dfbench -- clickbench  --iterations 5 --path "${DATA_DIR}/hits_partitioned" --queries-path "${SCRIPT_DIR}/queries/clickbench/queries" -o "${RESULTS_FILE}" ${QUERY_ARG}
+    run_benchmark_runner clickbench_partitioned clickbench --partitioning partitioned --path "${DATA_DIR}"
 }
 
 
  # Runs the clickbench benchmark with the partitioned parquet files and filter_pushdown enabled
 run_clickbench_pushdown() {
-    RESULTS_FILE="${RESULTS_DIR}/clickbench_pushdown.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running clickbench (partitioned, 100 files) benchmark with pushdown_filters=true, reorder_filters=true..."
-    debug_run $CARGO_COMMAND --bin dfbench -- clickbench --pushdown --iterations 5 --path "${DATA_DIR}/hits_partitioned" --queries-path "${SCRIPT_DIR}/queries/clickbench/queries" -o "${RESULTS_FILE}" ${QUERY_ARG}
+    # benchmark_runner reads session options from the environment (`SessionConfig::from_env`).
+    DATAFUSION_EXECUTION_PARQUET_PUSHDOWN_FILTERS=true \
+    DATAFUSION_EXECUTION_PARQUET_REORDER_FILTERS=true \
+    run_benchmark_runner clickbench_pushdown clickbench --partitioning partitioned --path "${DATA_DIR}"
 }
 
 
 # Runs the clickbench "extended" benchmark with a single large parquet file
 run_clickbench_extended() {
-    RESULTS_FILE="${RESULTS_DIR}/clickbench_extended.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running clickbench (1 file) extended benchmark..."
-    debug_run $CARGO_COMMAND --bin dfbench -- clickbench  --iterations 5 --path "${DATA_DIR}/hits.parquet" --queries-path "${SCRIPT_DIR}/queries/clickbench/extended" -o "${RESULTS_FILE}" ${QUERY_ARG}
+    run_benchmark_runner clickbench_extended clickbench_extended --partitioning single --path "${DATA_DIR}"
 }
 
 # Downloads the csv.gz files IMDB datasets from Peter Boncz's homepage(one of the JOB paper authors)
@@ -885,7 +1266,7 @@ data_imdb() {
                 if [ "${DOWNLOADED_SIZE}" != "${expected_size}" ]; then
                     echo "Error: Download size mismatch"
                     echo "Expected: ${expected_size}"
-                    echo "Got: ${DOWNLADED_SIZE}"
+                    echo "Got: ${DOWNLOADED_SIZE}"
                     echo "Please re-initiate the download"
                     return 1
                 fi
@@ -910,12 +1291,8 @@ data_imdb() {
 
 # Runs the imdb benchmark
 run_imdb() {
-    IMDB_DIR="${DATA_DIR}/imdb"
-
-    RESULTS_FILE="${RESULTS_DIR}/imdb.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running imdb benchmark..."
-    debug_run $CARGO_COMMAND --bin imdb -- benchmark datafusion --iterations 5 --path "${IMDB_DIR}" --prefer_hash_join "${PREFER_HASH_JOIN}" --format parquet -o "${RESULTS_FILE}" ${QUERY_ARG}
+    run_benchmark_runner imdb imdb --format parquet --path "${DATA_DIR}"
 }
 
 data_h2o() {
@@ -923,75 +1300,13 @@ data_h2o() {
     SIZE=${1:-"SMALL"}
     DATA_FORMAT=${2:-"CSV"}
 
-    # Function to compare Python versions
-    version_ge() {
-        [ "$(printf '%s\n' "$1" "$2" | sort -V | head -n1)" = "$2" ]
-    }
-
-    export PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1
-
-    # Find the highest available Python version (3.10 or higher)
-    REQUIRED_VERSION="3.10"
-    PYTHON_CMD=$(command -v python3 || true)
-
-    if [ -n "$PYTHON_CMD" ]; then
-        PYTHON_VERSION=$($PYTHON_CMD -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')")
-        if version_ge "$PYTHON_VERSION" "$REQUIRED_VERSION"; then
-            echo "Found Python version $PYTHON_VERSION, which is suitable."
-        else
-            echo "Python version $PYTHON_VERSION found, but version $REQUIRED_VERSION or higher is required."
-            PYTHON_CMD=""
-        fi
-    fi
-
-   # Search for suitable Python versions if the default is unsuitable
-   if [ -z "$PYTHON_CMD" ]; then
-       # Loop through all available Python3 commands on the system
-       for CMD in $(compgen -c | grep -E '^python3(\.[0-9]+)?$'); do
-           if command -v "$CMD" &> /dev/null; then
-               PYTHON_VERSION=$($CMD -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')")
-               if version_ge "$PYTHON_VERSION" "$REQUIRED_VERSION"; then
-                   PYTHON_CMD="$CMD"
-                   echo "Found suitable Python version: $PYTHON_VERSION ($CMD)"
-                   break
-               fi
-           fi
-       done
-   fi
-
-    # If no suitable Python version found, exit with an error
-    if [ -z "$PYTHON_CMD" ]; then
-        echo "Python 3.10 or higher is required. Please install it."
-        return 1
-    fi
-
-    echo "Using Python command: $PYTHON_CMD"
-
-    # Install falsa and other dependencies
-    echo "Installing falsa..."
-
-    # Set virtual environment directory
-    VIRTUAL_ENV="${PWD}/venv"
-
-    # Create a virtual environment using the detected Python command
-    $PYTHON_CMD -m venv "$VIRTUAL_ENV"
-
-    # Activate the virtual environment and install dependencies
-    source "$VIRTUAL_ENV/bin/activate"
-
-    # Ensure 'falsa' is installed (avoid unnecessary reinstall)
-    pip install --quiet --upgrade falsa
-
     # Create directory if it doesn't exist
     H2O_DIR="${DATA_DIR}/h2o"
     mkdir -p "${H2O_DIR}"
 
     # Generate h2o test data
     echo "Generating h2o test data in ${H2O_DIR} with size=${SIZE} and format=${DATA_FORMAT}"
-    falsa groupby --path-prefix="${H2O_DIR}" --size "${SIZE}" --data-format "${DATA_FORMAT}"
-
-    # Deactivate virtual environment after completion
-    deactivate
+    uv run falsa groupby --path-prefix="${H2O_DIR}" --size "${SIZE}" --data-format "${DATA_FORMAT}"
 }
 
 data_h2o_join() {
@@ -999,197 +1314,303 @@ data_h2o_join() {
     SIZE=${1:-"SMALL"}
     DATA_FORMAT=${2:-"CSV"}
 
-    # Function to compare Python versions
-    version_ge() {
-        [ "$(printf '%s\n' "$1" "$2" | sort -V | head -n1)" = "$2" ]
-    }
-
-    export PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1
-
-    # Find the highest available Python version (3.10 or higher)
-    REQUIRED_VERSION="3.10"
-    PYTHON_CMD=$(command -v python3 || true)
-
-    if [ -n "$PYTHON_CMD" ]; then
-        PYTHON_VERSION=$($PYTHON_CMD -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')")
-        if version_ge "$PYTHON_VERSION" "$REQUIRED_VERSION"; then
-            echo "Found Python version $PYTHON_VERSION, which is suitable."
-        else
-            echo "Python version $PYTHON_VERSION found, but version $REQUIRED_VERSION or higher is required."
-            PYTHON_CMD=""
-        fi
-    fi
-
-   # Search for suitable Python versions if the default is unsuitable
-   if [ -z "$PYTHON_CMD" ]; then
-       # Loop through all available Python3 commands on the system
-       for CMD in $(compgen -c | grep -E '^python3(\.[0-9]+)?$'); do
-           if command -v "$CMD" &> /dev/null; then
-               PYTHON_VERSION=$($CMD -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')")
-               if version_ge "$PYTHON_VERSION" "$REQUIRED_VERSION"; then
-                   PYTHON_CMD="$CMD"
-                   echo "Found suitable Python version: $PYTHON_VERSION ($CMD)"
-                   break
-               fi
-           fi
-       done
-   fi
-
-    # If no suitable Python version found, exit with an error
-    if [ -z "$PYTHON_CMD" ]; then
-        echo "Python 3.10 or higher is required. Please install it."
-        return 1
-    fi
-
-    echo "Using Python command: $PYTHON_CMD"
-
-    # Install falsa and other dependencies
-    echo "Installing falsa..."
-
-    # Set virtual environment directory
-    VIRTUAL_ENV="${PWD}/venv"
-
-    # Create a virtual environment using the detected Python command
-    $PYTHON_CMD -m venv "$VIRTUAL_ENV"
-
-    # Activate the virtual environment and install dependencies
-    source "$VIRTUAL_ENV/bin/activate"
-
-    # Ensure 'falsa' is installed (avoid unnecessary reinstall)
-    pip install --quiet --upgrade falsa
-
     # Create directory if it doesn't exist
     H2O_DIR="${DATA_DIR}/h2o"
     mkdir -p "${H2O_DIR}"
 
     # Generate h2o test data
     echo "Generating h2o test data in ${H2O_DIR} with size=${SIZE} and format=${DATA_FORMAT}"
-    falsa join --path-prefix="${H2O_DIR}" --size "${SIZE}" --data-format "${DATA_FORMAT}"
-
-    # Deactivate virtual environment after completion
-    deactivate
+    uv run falsa join --path-prefix="${H2O_DIR}" --size "${SIZE}" --data-format "${DATA_FORMAT}"
 }
 
 # Runner for h2o groupby benchmark
 run_h2o() {
-    # Default values for size and data format
-    SIZE=${1:-"SMALL"}
-    DATA_FORMAT=${2:-"CSV"}
-    DATA_FORMAT=$(echo "$DATA_FORMAT" | tr '[:upper:]' '[:lower:]')
-    RUN_Type=${3:-"groupby"}
+    SIZE=$(echo "${1:-SMALL}" | tr '[:upper:]' '[:lower:]')
+    DATA_FORMAT=$(echo "${2:-CSV}" | tr '[:upper:]' '[:lower:]')
+    RUN_TYPE=${3:-"groupby"}
 
-    # Data directory and results file path
-    H2O_DIR="${DATA_DIR}/h2o"
-    RESULTS_FILE="${RESULTS_DIR}/h2o.json"
+    # groupby writes `h2o.json` so that `compare` matches results from older
+    # checkouts.
+    if [ "$RUN_TYPE" = "groupby" ]; then
+        RESULTS_NAME="h2o"
+    else
+        RESULTS_NAME="h2o_${RUN_TYPE}"
+    fi
 
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
-    echo "Running h2o groupby benchmark..."
-
-    # Set the file name based on the size
-    case "$SIZE" in
-        "SMALL")
-            FILE_NAME="G1_1e7_1e7_100_0.${DATA_FORMAT}"  # For small dataset
-            ;;
-        "MEDIUM")
-            FILE_NAME="G1_1e8_1e8_100_0.${DATA_FORMAT}"  # For medium dataset
-            ;;
-        "BIG")
-            FILE_NAME="G1_1e9_1e9_100_0.${DATA_FORMAT}"  # For big dataset
-            ;;
-        *)
-            echo "Invalid size. Valid options are SMALL, MEDIUM, or BIG."
-            return 1
-            ;;
-    esac
-
-     # Set the query file name based on the RUN_Type
-    QUERY_FILE="${SCRIPT_DIR}/queries/h2o/${RUN_Type}.sql"
-
-    # Run the benchmark using the dynamically constructed file path and query file
-    debug_run $CARGO_COMMAND --bin dfbench -- h2o \
-        --iterations 3 \
-        --path "${H2O_DIR}/${FILE_NAME}" \
-        --queries-path "${QUERY_FILE}" \
-        -o "${RESULTS_FILE}" \
-         ${QUERY_ARG}
+    echo "Running h2o ${RUN_TYPE} benchmark..."
+    # h2o defaults to 3 iterations, so results stay comparable with older checkouts.
+    ITERATIONS="${ITERATIONS:-3}" run_benchmark_runner "${RESULTS_NAME}" h2o --subgroup "${RUN_TYPE}" \
+      --size "${SIZE}" --format "${DATA_FORMAT}" --path "${DATA_DIR}"
 }
 
-# Utility function to run h2o join/window benchmark
-h2o_runner() {
-    # Default values for size and data format
-    SIZE=${1:-"SMALL"}
-    DATA_FORMAT=${2:-"CSV"}
-    DATA_FORMAT=$(echo "$DATA_FORMAT" | tr '[:upper:]' '[:lower:]')
-    RUN_Type=${3:-"join"}
-
-    # Data directory and results file path
-    H2O_DIR="${DATA_DIR}/h2o"
-    RESULTS_FILE="${RESULTS_DIR}/h2o_${RUN_Type}.json"
-
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
-    echo "Running h2o ${RUN_Type} benchmark..."
-
-    # Set the file name based on the size
-    case "$SIZE" in
-        "SMALL")
-            X_TABLE_FILE_NAME="J1_1e7_NA_0.${DATA_FORMAT}"
-            SMALL_TABLE_FILE_NAME="J1_1e7_1e1_0.${DATA_FORMAT}"
-            MEDIUM_TABLE_FILE_NAME="J1_1e7_1e4_0.${DATA_FORMAT}"
-            LARGE_TABLE_FILE_NAME="J1_1e7_1e7_NA.${DATA_FORMAT}"
-            ;;
-        "MEDIUM")
-            X_TABLE_FILE_NAME="J1_1e8_NA_0.${DATA_FORMAT}"
-            SMALL_TABLE_FILE_NAME="J1_1e8_1e2_0.${DATA_FORMAT}"
-            MEDIUM_TABLE_FILE_NAME="J1_1e8_1e5_0.${DATA_FORMAT}"
-            LARGE_TABLE_FILE_NAME="J1_1e8_1e8_NA.${DATA_FORMAT}"
-            ;;
-        "BIG")
-            X_TABLE_FILE_NAME="J1_1e9_NA_0.${DATA_FORMAT}"
-            SMALL_TABLE_FILE_NAME="J1_1e9_1e3_0.${DATA_FORMAT}"
-            MEDIUM_TABLE_FILE_NAME="J1_1e9_1e6_0.${DATA_FORMAT}"
-            LARGE_TABLE_FILE_NAME="J1_1e9_1e9_NA.${DATA_FORMAT}"
-            ;;
-        *)
-            echo "Invalid size. Valid options are SMALL, MEDIUM, or BIG."
-            return 1
-            ;;
-    esac
-
-    # Set the query file name based on the RUN_Type
-    QUERY_FILE="${SCRIPT_DIR}/queries/h2o/${RUN_Type}.sql"
-
-    debug_run $CARGO_COMMAND --bin dfbench -- h2o \
-        --iterations 3 \
-        --join-paths "${H2O_DIR}/${X_TABLE_FILE_NAME},${H2O_DIR}/${SMALL_TABLE_FILE_NAME},${H2O_DIR}/${MEDIUM_TABLE_FILE_NAME},${H2O_DIR}/${LARGE_TABLE_FILE_NAME}" \
-        --queries-path "${QUERY_FILE}" \
-        -o "${RESULTS_FILE}" \
-         ${QUERY_ARG}
-}
-
-# Runners for h2o join benchmark
 run_h2o_join() {
-    h2o_runner "$1" "$2" "join"
+    run_h2o "$1" "$2" "join"
 }
 
-# Runners for h2o join benchmark
+# Runner for h2o window benchmark
 run_h2o_window() {
-    h2o_runner "$1" "$2" "window"
+    run_h2o "$1" "$2" "window"
+}
+
+# Runs the h2o window_sorted subgroup: window Top-N over an input that declares
+# the ordering the window requires.
+#
+# The `window` subgroup registers `x` with no declared ordering, so
+# `output_ordering()` is None and any plan that depends on a declared ordering is
+# unreachable from it, however the data happens to sit on disk. This subgroup's
+# load SQL writes a sorted copy and registers it `WITH ORDER`, then asserts a
+# per-partition top-K operator is actually in the plan so a silent fallback to
+# window-plus-filter cannot masquerade as a result.
+#
+# The sort happens in the untimed `load` step, so it stays out of the
+# measurement. Data comes from the same source as the window subgroup, so the
+# data step is data_h2o_join.
+#
+# H2O_FILE_TYPE selects the *source* format and so only affects that untimed
+# load: the measured query always reads the sorted Parquet copy, whatever the
+# source was. A Parquet source still makes the load markedly cheaper than
+# re-parsing a multi-GB CSV, which is why the `_parquet` entries exist; they are
+# expected to produce the same measured numbers as their CSV counterparts, not
+# different ones. Each entry pairs with the data step that generates its format.
+run_h2o_window_sorted() {
+    SIZE=${1:-"small"}
+    FILE_TYPE=${2:-"csv"}
+    echo "Running h2o window_sorted benchmark (size=${SIZE}, source format=${FILE_TYPE})..."
+    # Match the 3-iteration default of the other h2o runs.
+    ITERATIONS="${ITERATIONS:-3}" run_benchmark_runner "h2o_window_sorted_${SIZE}_${FILE_TYPE}" h2o \
+      --subgroup window_sorted --size "${SIZE}" --format "${FILE_TYPE}" --path "${DATA_DIR}"
 }
 
 # Runs the external aggregation benchmark
 run_external_aggr() {
-    # Use TPC-H SF1 dataset
-    TPCH_DIR="${DATA_DIR}/tpch_sf1"
-    RESULTS_FILE="${RESULTS_DIR}/external_aggr.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running external aggregation benchmark..."
+    run_benchmark_runner external_aggr external_aggr
+}
 
-    # Only parquet is supported.
-    # Since per-operator memory limit is calculated as (total-memory-limit /
-    # number-of-partitions), and by default `--partitions` is set to number of
-    # CPU cores, we set a constant number of partitions to prevent this
-    # benchmark to fail on some machines.
-    debug_run $CARGO_COMMAND --bin external_aggr -- benchmark --partitions 4 --iterations 5 --path "${TPCH_DIR}" -o "${RESULTS_FILE}" ${QUERY_ARG}
+# Runs the sort pushdown benchmark (without WITH ORDER)
+# Generates sort pushdown benchmark data: TPC-H lineitem with 3 parts,
+# renamed so alphabetical order does NOT match sort key order.
+# This forces the sort pushdown optimizer to reorder files by statistics.
+#
+# "tpcgen-cli tpch" produces 3 sorted, non-overlapping parquet files:
+#   lineitem.1.parquet: l_orderkey 1 ~ 2M        (lowest keys)
+#   lineitem.2.parquet: l_orderkey 2M ~ 4M
+#   lineitem.3.parquet: l_orderkey 4M ~ 6M       (highest keys)
+#
+# We rename them so alphabetical order is reversed:
+#   a_part3.parquet (highest keys, sorts first alphabetically)
+#   b_part2.parquet
+#   c_part1.parquet (lowest keys, sorts last alphabetically)
+data_sort_pushdown() {
+    SORT_PUSHDOWN_DIR="${DATA_DIR}/sort_pushdown/lineitem"
+    if [ -d "${SORT_PUSHDOWN_DIR}" ] && [ "$(ls -A ${SORT_PUSHDOWN_DIR}/*.parquet 2>/dev/null)" ]; then
+        echo "Sort pushdown data already exists at ${SORT_PUSHDOWN_DIR}"
+        return
+    fi
+
+    echo "Generating sort pushdown benchmark data (3 parts with reversed naming)..."
+
+    TEMP_DIR="${DATA_DIR}/sort_pushdown_temp"
+    mkdir -p "${TEMP_DIR}" "${SORT_PUSHDOWN_DIR}"
+
+    tpcgen-cli tpch parquet -s 1 --compression='ZSTD(1)' --parts=3 --output-dir "${TEMP_DIR}"
+
+    # Rename: reverse alphabetical order vs key order
+    mv "${TEMP_DIR}/lineitem/lineitem.3.parquet" "${SORT_PUSHDOWN_DIR}/a_part3.parquet"
+    mv "${TEMP_DIR}/lineitem/lineitem.2.parquet" "${SORT_PUSHDOWN_DIR}/b_part2.parquet"
+    mv "${TEMP_DIR}/lineitem/lineitem.1.parquet" "${SORT_PUSHDOWN_DIR}/c_part1.parquet"
+
+    rm -rf "${TEMP_DIR}"
+
+    echo "Sort pushdown data generated at ${SORT_PUSHDOWN_DIR}"
+    ls -la "${SORT_PUSHDOWN_DIR}"
+}
+
+run_sort_pushdown() {
+    echo "Running sort pushdown benchmark (no WITH ORDER)..."
+    run_benchmark_runner sort_pushdown sort_pushdown --subgroup baseline --path "${DATA_DIR}"
+}
+
+# Runs the sort pushdown benchmark with WITH ORDER (enables sort elimination)
+run_sort_pushdown_sorted() {
+    echo "Running sort pushdown benchmark (with WITH ORDER)..."
+    run_benchmark_runner sort_pushdown_sorted sort_pushdown --subgroup sorted --path "${DATA_DIR}"
+}
+
+# Generates data for sort pushdown Inexact benchmark.
+#
+# Produces multiple parquet files where each file has MULTIPLE row groups
+# with scrambled RG order. This tests both:
+#   - Row-group-level reorder within each file (reorder_by_statistics)
+#   - TopK threshold initialization from RG statistics
+#
+# Strategy:
+# 1. Write a single sorted file with small (100K-row) RGs (~61 RGs total).
+# 2. Use pyarrow to redistribute RGs into N_FILES files, scrambling the
+#    RG order within each file using a deterministic permutation.
+#    Each file gets ~61/N_FILES RGs with narrow, non-overlapping ranges
+#    but in scrambled order.
+#
+# Writing a single file with ORDER BY scramble does NOT work: the parquet
+# writer merges rows from adjacent chunks at RG boundaries, widening
+# ranges and defeating reorder_by_statistics.
+#
+# Requires pyarrow (pip install pyarrow).
+data_sort_pushdown_inexact() {
+    INEXACT_DIR="${DATA_DIR}/sort_pushdown_inexact/lineitem"
+    if [ -d "${INEXACT_DIR}" ] && [ "$(ls -A ${INEXACT_DIR}/*.parquet 2>/dev/null)" ]; then
+        echo "Sort pushdown Inexact data already exists at ${INEXACT_DIR}"
+        return
+    fi
+
+    # Check pyarrow dependency (needed to split/scramble RGs)
+    if ! python3 -c "import pyarrow" 2>/dev/null; then
+        echo "Error: pyarrow is required for sort pushdown Inexact data generation."
+        echo "Install with: pip install pyarrow"
+        return 1
+    fi
+
+    echo "Generating sort pushdown Inexact benchmark data (multi-file, scrambled RGs)..."
+
+    # Re-use the sort_pushdown data as the source (generate if missing)
+    data_sort_pushdown
+
+    mkdir -p "${INEXACT_DIR}"
+    SRC_DIR="${DATA_DIR}/sort_pushdown/lineitem"
+
+    # Step 1: Write a single sorted file with small (100K-row) RGs
+    TMPFILE="${INEXACT_DIR}/_sorted_small_rgs.parquet"
+    (cd "${SCRIPT_DIR}/.." && cargo run --release -p datafusion-cli -- -c "
+        CREATE EXTERNAL TABLE src
+        STORED AS PARQUET
+        LOCATION '${SRC_DIR}';
+
+        COPY (SELECT * FROM src ORDER BY l_orderkey)
+        TO '${TMPFILE}'
+        STORED AS PARQUET
+        OPTIONS ('format.max_row_group_size' '100000');
+    ")
+
+    # Step 2: Redistribute RGs into 3 files with scrambled RG order.
+    # Each file gets ~20 RGs. RG assignment: rg_idx % 3 determines file,
+    # permutation (rg_idx * 41 + 7) % n scrambles the order within file.
+    python3 -c "
+import pyarrow.parquet as pq
+
+pf = pq.ParquetFile('${TMPFILE}')
+n = pf.metadata.num_row_groups
+n_files = 3
+
+# Assign each RG to a file, scramble order within each file
+file_rgs = [[] for _ in range(n_files)]
+for rg_idx in range(n):
+    slot = (rg_idx * 41 + 7) % n  # scrambled index
+    file_id = slot % n_files
+    file_rgs[file_id].append(rg_idx)
+
+# Write each file with its assigned RGs (in scrambled order)
+for file_id in range(n_files):
+    rgs = file_rgs[file_id]
+    if not rgs:
+        continue
+    tables = [pf.read_row_group(rg) for rg in rgs]
+    # Write the page index with small pages (several per RG) so that
+    # queries with a WHERE clause get a page-level row selection.
+    writer = pq.ParquetWriter(
+        '${INEXACT_DIR}/part_%03d.parquet' % file_id,
+        pf.schema_arrow,
+        write_page_index=True,
+        data_page_size=64 * 1024)
+    for t in tables:
+        writer.write_table(t)
+    writer.close()
+    print(f'File part_{file_id:03d}.parquet: {len(rgs)} RGs')
+"
+
+    rm -f "${TMPFILE}"
+    echo "Sort pushdown Inexact data generated at ${INEXACT_DIR}"
+    ls -la "${INEXACT_DIR}"
+
+    # Also generate overlap data: same strategy but with different file count
+    # and permutation. Simulates streaming data with network delays where
+    # chunks arrive out of sequence.
+    #
+    # Requires pyarrow (pip install pyarrow).
+    OVERLAP_DIR="${DATA_DIR}/sort_pushdown_inexact_overlap/lineitem"
+    if [ -d "${OVERLAP_DIR}" ] && [ "$(ls -A ${OVERLAP_DIR}/*.parquet 2>/dev/null)" ]; then
+        echo "Sort pushdown Inexact overlap data already exists at ${OVERLAP_DIR}"
+        return
+    fi
+
+    echo "Generating sort pushdown Inexact overlap data (multi-file, scrambled RGs)..."
+    mkdir -p "${OVERLAP_DIR}"
+
+    # Step 1: Write a single sorted file with small (100K-row) RGs
+    TMPFILE="${OVERLAP_DIR}/_sorted_small_rgs.parquet"
+    (cd "${SCRIPT_DIR}/.." && cargo run --release -p datafusion-cli -- -c "
+        CREATE EXTERNAL TABLE src
+        STORED AS PARQUET
+        LOCATION '${SRC_DIR}';
+
+        COPY (SELECT * FROM src ORDER BY l_orderkey)
+        TO '${TMPFILE}'
+        STORED AS PARQUET
+        OPTIONS ('format.max_row_group_size' '100000');
+    ")
+
+    # Step 2: Redistribute into 5 files with scrambled RG order.
+    python3 -c "
+import pyarrow.parquet as pq
+
+pf = pq.ParquetFile('${TMPFILE}')
+n = pf.metadata.num_row_groups
+n_files = 5
+
+file_rgs = [[] for _ in range(n_files)]
+for rg_idx in range(n):
+    slot = (rg_idx * 37 + 13) % n
+    file_id = slot % n_files
+    file_rgs[file_id].append(rg_idx)
+
+for file_id in range(n_files):
+    rgs = file_rgs[file_id]
+    if not rgs:
+        continue
+    tables = [pf.read_row_group(rg) for rg in rgs]
+    writer = pq.ParquetWriter(
+        '${OVERLAP_DIR}/part_%03d.parquet' % file_id,
+        pf.schema_arrow)
+    for t in tables:
+        writer.write_table(t)
+    writer.close()
+    print(f'File part_{file_id:03d}.parquet: {len(rgs)} RGs')
+"
+
+    rm -f "${TMPFILE}"
+}
+
+# Runs the sort pushdown Inexact benchmark (tests RG reorder by statistics).
+# The suite's inexact load file enables pushdown_filters, so TopK's dynamic
+# filter is pushed to the Parquet reader for late materialization.
+run_sort_pushdown_inexact() {
+    echo "Running sort pushdown Inexact benchmark (multi-file scrambled RGs, --sorted DESC)..."
+    run_benchmark_runner sort_pushdown_inexact sort_pushdown --subgroup inexact --path "${DATA_DIR}"
+}
+
+# Runs the sort pushdown Inexact benchmark WITHOUT declared ordering.
+# Tests the Unsupported path in try_pushdown_sort where RG reorder by
+# statistics can still help TopK queries without any file ordering guarantee.
+run_sort_pushdown_inexact_unsorted() {
+    echo "Running sort pushdown Inexact benchmark (no WITH ORDER, Unsupported path)..."
+    run_benchmark_runner sort_pushdown_inexact_unsorted sort_pushdown --subgroup inexact_unsorted --path "${DATA_DIR}"
+}
+
+# Runs the sort pushdown benchmark with multi-file scrambled RG order.
+# Simulates streaming data with network delays — multiple files, each with
+# scrambled RGs. Tests both RG-level reorder and TopK stats initialization.
+run_sort_pushdown_inexact_overlap() {
+    echo "Running sort pushdown Inexact benchmark (multi-file scrambled RGs, streaming data pattern)..."
+    run_benchmark_runner sort_pushdown_inexact_overlap sort_pushdown --subgroup inexact_overlap --path "${DATA_DIR}"
 }
 
 # Runs the sort integration benchmark
@@ -1199,47 +1620,102 @@ run_sort_tpch() {
         echo "Internal error: Scale factor not specified"
         exit 1
     fi
-    TPCH_DIR="${DATA_DIR}/tpch_sf${SCALE_FACTOR}"
-    RESULTS_FILE="${RESULTS_DIR}/sort_tpch${SCALE_FACTOR}.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running sort tpch benchmark..."
-
-    debug_run $CARGO_COMMAND --bin dfbench -- sort-tpch --iterations 5 --path "${TPCH_DIR}" -o "${RESULTS_FILE}" ${QUERY_ARG}
+    run_benchmark_runner "sort_tpch${SCALE_FACTOR}" sort_tpch --scale-factor "${SCALE_FACTOR}" --path "${DATA_DIR}"
 }
 
 # Runs the sort tpch integration benchmark with limit 100 (topk)
 run_topk_tpch() {
-    TPCH_DIR="${DATA_DIR}/tpch_sf1"
-    RESULTS_FILE="${RESULTS_DIR}/run_topk_tpch.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running topk tpch benchmark..."
+    run_benchmark_runner run_topk_tpch sort_tpch --scale-factor 1 --limit true \
+      --path "${DATA_DIR}"
+}
 
-    $CARGO_COMMAND --bin dfbench -- sort-tpch --iterations 5 --path "${TPCH_DIR}" -o "${RESULTS_FILE}" --limit 100 ${QUERY_ARG}
+# Runs the sorted sort tpch integration benchmark with limit 100 (topk)
+run_topk_sorted_tpch() {
+    echo "Running sorted topk tpch benchmark..."
+    run_benchmark_runner run_topk_sorted_tpch sort_tpch --scale-factor 1 --sorted true --limit true \
+      --path "${DATA_DIR}"
+}
+
+# Generates the pre-sorted Parquet inputs for the ASOF join benchmark.
+data_asof_join() {
+    ASOF_DIR="${DATA_DIR}/asof_join"
+    LEFT_FILE="${ASOF_DIR}/q07_left.parquet"
+    RIGHT_FILE="${ASOF_DIR}/q07_right.parquet"
+
+    if [ -f "${LEFT_FILE}" ] && [ -f "${RIGHT_FILE}" ]; then
+        echo "ASOF join benchmark data already exists at ${ASOF_DIR}"
+        return
+    fi
+
+    mkdir -p "${ASOF_DIR}"
+    echo "Generating ASOF join benchmark data at ${ASOF_DIR}..."
+    (
+        cd "${DATAFUSION_DIR}"
+        debug_run $CARGO_COMMAND -p datafusion-cli -- -c "
+            COPY (
+                SELECT value / 10 AS group_key,
+                       value % 10 + 1 AS ts,
+                       value AS payload
+                FROM range(100000)
+                ORDER BY group_key, ts
+            )
+            TO '${LEFT_FILE}' STORED AS PARQUET;
+
+            COPY (
+                SELECT value / 10 AS group_key,
+                       value % 10 AS ts,
+                       value AS payload
+                FROM range(100000)
+                ORDER BY group_key, ts
+            )
+            TO '${RIGHT_FILE}' STORED AS PARQUET;
+        "
+    )
+}
+
+# Runs the ASOF join benchmark
+run_asof_join() {
+    echo "Running ASOF join benchmark..."
+    run_benchmark_runner asof_join asof_join --path "${DATA_DIR}"
 }
 
 # Runs the nlj benchmark
 run_nlj() {
-    RESULTS_FILE="${RESULTS_DIR}/nlj.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running nlj benchmark..."
-    debug_run $CARGO_COMMAND --bin dfbench -- nlj --iterations 5 -o "${RESULTS_FILE}" ${QUERY_ARG}
+    run_benchmark_runner nlj nlj
 }
 
 # Runs the hj benchmark
 run_hj() {
-    TPCH_DIR="${DATA_DIR}/tpch_sf10"
-    RESULTS_FILE="${RESULTS_DIR}/hj.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running hj benchmark..."
-    debug_run $CARGO_COMMAND --bin dfbench -- hj --iterations 5 --path "${TPCH_DIR}" -o "${RESULTS_FILE}" ${QUERY_ARG}
+    run_benchmark_runner hj hj --scale-factor 10 --path "${DATA_DIR}"
 }
 
 # Runs the smj benchmark
 run_smj() {
-    RESULTS_FILE="${RESULTS_DIR}/smj.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running smj benchmark..."
-    debug_run $CARGO_COMMAND --bin dfbench -- smj --iterations 5 -o "${RESULTS_FILE}" ${QUERY_ARG}
+    run_benchmark_runner smj smj
+}
+
+# Runs the dict benchmark
+run_dict() {
+    echo "Running dict benchmark..."
+    run_benchmark_runner dict dict
+}
+
+# Runs grouped DISTINCT counts over inline data with varying key types and cardinalities.
+run_grouped_count_distinct() {
+    echo "Running grouped_count_distinct benchmark..."
+    run_benchmark_runner grouped_count_distinct grouped_count_distinct \
+      --rows "${GROUPED_DISTINCT_ROWS:-4000000}"
+}
+
+# Runs the data-free high-cardinality array_agg(DISTINCT) SQL benchmark.
+run_array_agg_distinct() {
+    echo "Running array_agg_distinct benchmark..."
+    run_benchmark_runner array_agg_distinct array_agg_distinct
 }
 
 
@@ -1269,7 +1745,7 @@ compare_benchmarks() {
             echo "--------------------"
             echo "Benchmark ${BENCH}"
             echo "--------------------"
-            PATH=$VIRTUAL_ENV/bin:$PATH python3 "${SCRIPT_DIR}"/compare.py $OPTS "${RESULTS_FILE1}" "${RESULTS_FILE2}"
+            uv run python3 "${SCRIPT_DIR}"/compare.py $OPTS "${RESULTS_FILE1}" "${RESULTS_FILE2}"
         else
             echo "Note: Skipping ${RESULTS_FILE1} as ${RESULTS_FILE2} does not exist"
         fi
@@ -1365,29 +1841,16 @@ EOF
 
 # Runs the sorted data benchmark with prefer_existing_sort configuration
 run_clickbench_sorted() {
-    RESULTS_FILE="${RESULTS_DIR}/clickbench_sorted.json"
-    echo "RESULTS_FILE: ${RESULTS_FILE}"
     echo "Running sorted data benchmark with prefer_existing_sort optimization..."
 
     # Ensure sorted data exists
     clickbench_sorted
 
-    # Run benchmark with prefer_existing_sort configuration
-    # This allows DataFusion to optimize away redundant sorts while maintaining parallelism
-    debug_run $CARGO_COMMAND --bin dfbench -- clickbench \
-        --iterations 5 \
-        --path "${DATA_DIR}/hits_sorted.parquet" \
-        --queries-path "${SCRIPT_DIR}/queries/clickbench/queries/sorted_data" \
-        --sorted-by "EventTime" \
-        -c datafusion.optimizer.prefer_existing_sort=true \
-        -o "${RESULTS_FILE}" \
-        ${QUERY_ARG}
+    run_benchmark_runner clickbench_sorted clickbench_sorted \
+        --sort-column EventTime --sort-order ASC \
+        --path "${DATA_DIR}"
 }
 
-setup_venv() {
-    python3 -m venv "$VIRTUAL_ENV"
-    PATH=$VIRTUAL_ENV/bin:$PATH python3 -m pip install -r requirements.txt
-}
 
 # And start the process up
 main

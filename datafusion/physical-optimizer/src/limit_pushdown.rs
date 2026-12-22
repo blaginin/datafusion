@@ -1,57 +1,75 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`LimitPushdown`] pushes `LIMIT` down through `ExecutionPlan`s to reduce
 //! data transfer as much as possible.
+//!
+//! # Plan Limit Absorption
+//! In addition to pushing down `GlobalLimitExec` and `LocalLimitExec` nodes in
+//! the plan, some operators can "absorb" a limit and stop early during
+//! execution.
+//!
+//! ## Background: vectorized volcano execution model
+//! DataFusion uses a batched volcano model. For most operators, output is
+//! produced in batches of `datafusion.execution.batch_size` (default 8192), so
+//! the batch sizes typically look like:
+//! ```text
+//! 8192, 8192, ..., 8192, 100 (the final batch may be partial)
+//! ```
+//!
+//! ## Example
+//! For a join with an expensive, selective predicate:
+//! ```text
+//! GlobalLimitExec: skip=0, fetch=10
+//! -- NestedLoopJoinExec(on=expr_expensive_and_selective)
+//! --- DataSourceExec()
+//! --- DataSourceExec()
+//! ```
+//!
+//! Under this model, `NestedLoopJoinExec` would keep working until it can emit
+//! a full batch (8192 rows), even though the query only needs 10. If the limit
+//! cannot be pushed below the join, we can still embed it inside the join so it
+//! stops once the limit is satisfied. The transformed plan looks like:
+//!
+//! ```text
+//! NestedLoopJoinExec(on=expr_expensive_and_selective, fetch=10)
+//! --- DataSourceExec()
+//! --- DataSourceExec()
+//! ```
+//!
+//! ## Implementation
+//! The current optimizer rule optionally pushes `fetch` requirements into
+//! operators via [`ExecutionPlan::with_fetch`].
+//!
+//! To support early termination in operators, [`LimitedBatchCoalescer`](https://docs.rs/datafusion/latest/datafusion/physical_plan/coalesce/struct.LimitedBatchCoalescer.html)
+//! can help manage the output buffer.
+//!
+//! Reference implementation in Hash Join: <https://github.com/apache/datafusion/pull/20228>
 
 use std::fmt::Debug;
 use std::sync::Arc;
 
 use crate::PhysicalOptimizerRule;
+use crate::optimizer::{
+    ConfigOnlyContext, PhysicalOptimizerContext, with_statistics_context,
+};
+use crate::row_bound::{RowBound, limit_node, place};
 
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::error::Result;
+use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::{Transformed, TreeNodeRecursion};
-use datafusion_common::utils::combine_limit;
-use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
-use datafusion_physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
-use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
-use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use datafusion_physical_plan::empty::EmptyExec;
+use datafusion_physical_plan::execution_plan::replace_children_if_necessary;
+use datafusion_physical_plan::placeholder_row::PlaceholderRowExec;
+use datafusion_physical_plan::projection::ProjectionExec;
+use datafusion_physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties, LimitBehavior};
 /// This rule inspects [`ExecutionPlan`]'s and pushes down the fetch limit from
 /// the parent to the child if applicable.
 #[derive(Default, Debug)]
 pub struct LimitPushdown {}
-
-/// This is a "data class" we use within the [`LimitPushdown`] rule to push
-/// down [`LimitExec`] in the plan. GlobalRequirements are hold as a rule-wide state
-/// and holds the fetch and skip information. The struct also has a field named
-/// satisfied which means if the "current" plan is valid in terms of limits or not.
-///
-/// For example: If the plan is satisfied with current fetch info, we decide to not add a LocalLimit
-///
-/// [`LimitPushdown`]: crate::limit_pushdown::LimitPushdown
-/// [`LimitExec`]: crate::limit_pushdown::LimitExec
-#[derive(Default, Clone, Debug)]
-pub struct GlobalRequirements {
-    fetch: Option<usize>,
-    skip: usize,
-    satisfied: bool,
-    preserve_order: bool,
-}
 
 impl LimitPushdown {
     #[expect(missing_docs)]
@@ -64,15 +82,19 @@ impl PhysicalOptimizerRule for LimitPushdown {
     fn optimize(
         &self,
         plan: Arc<dyn ExecutionPlan>,
-        _config: &ConfigOptions,
+        config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let global_state = GlobalRequirements {
-            fetch: None,
-            skip: 0,
-            satisfied: false,
-            preserve_order: false,
-        };
-        pushdown_limits(plan, global_state)
+        self.optimize_with_context(plan, &ConfigOnlyContext::new(config))
+    }
+
+    fn optimize_with_context(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        context: &dyn PhysicalOptimizerContext,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        with_statistics_context(context, |stats_ctx| {
+            push_limits(plan, Above::Nothing, stats_ctx)
+        })
     }
 
     fn name(&self) -> &str {
@@ -84,279 +106,338 @@ impl PhysicalOptimizerRule for LimitPushdown {
     }
 }
 
-/// This enumeration makes `skip` and `fetch` calculations easier by providing
-/// a single API for both local and global limit operators.
-#[derive(Debug)]
-pub enum LimitExec {
-    Global(GlobalLimitExec),
-    Local(LocalLimitExec),
+/// The row bound a node receives from its ancestors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Above {
+    /// No bound.
+    Nothing,
+    /// `OFFSET skip LIMIT fetch` that no ancestor enforces yet: it must be
+    /// placed at or above the first node it can't pass.
+    Open(RowBound),
+    /// A bound an ancestor already enforces, with its `skip` applied. A node
+    /// below may stop after `fetch` rows; nothing else is required of it. A
+    /// limit node further down is still folded in and placed again.
+    Enforced(Option<usize>),
 }
 
-impl LimitExec {
-    fn input(&self) -> &Arc<dyn ExecutionPlan> {
-        match self {
-            Self::Global(global) => global.input(),
-            Self::Local(local) => local.input(),
-        }
-    }
-
-    fn fetch(&self) -> Option<usize> {
-        match self {
-            Self::Global(global) => global.fetch(),
-            Self::Local(local) => Some(local.fetch()),
-        }
-    }
-
-    fn skip(&self) -> usize {
-        match self {
-            Self::Global(global) => global.skip(),
-            Self::Local(_) => 0,
-        }
-    }
-
-    fn preserve_order(&self) -> bool {
-        match self {
-            Self::Global(global) => global.required_ordering().is_some(),
-            Self::Local(local) => local.required_ordering().is_some(),
-        }
-    }
-}
-
-impl From<LimitExec> for Arc<dyn ExecutionPlan> {
-    fn from(limit_exec: LimitExec) -> Self {
-        match limit_exec {
-            LimitExec::Global(global) => Arc::new(global),
-            LimitExec::Local(local) => Arc::new(local),
-        }
-    }
-}
-
-/// This function is the main helper function of the `LimitPushDown` rule.
-/// The helper takes an `ExecutionPlan` and a global (algorithm) state which is
-/// an instance of `GlobalRequirements` and modifies these parameters while
-/// checking if the limits can be pushed down or not.
-///
-/// If a limit is encountered, a [`TreeNodeRecursion::Stop`] is returned. Otherwise,
-/// return a [`TreeNodeRecursion::Continue`].
-pub fn pushdown_limit_helper(
-    mut pushdown_plan: Arc<dyn ExecutionPlan>,
-    mut global_state: GlobalRequirements,
-) -> Result<(Transformed<Arc<dyn ExecutionPlan>>, GlobalRequirements)> {
-    // Extract limit, if exist, and return child inputs.
-    if let Some(limit_exec) = extract_limit(&pushdown_plan) {
-        // If we have fetch/skip info in the global state already, we need to
-        // decide which one to continue with:
-        let (skip, fetch) = combine_limit(
-            global_state.skip,
-            global_state.fetch,
-            limit_exec.skip(),
-            limit_exec.fetch(),
-        );
-        global_state.skip = skip;
-        global_state.fetch = fetch;
-        global_state.preserve_order = limit_exec.preserve_order();
-        global_state.satisfied = false;
-
-        // Now the global state has the most recent information, we can remove
-        // the `LimitExec` plan. We will decide later if we should add it again
-        // or not.
-        return Ok((
-            Transformed {
-                data: Arc::clone(limit_exec.input()),
-                transformed: true,
-                tnr: TreeNodeRecursion::Stop,
-            },
-            global_state,
-        ));
-    }
-
-    // If we have a non-limit operator with fetch capability, update global
-    // state as necessary:
-    if pushdown_plan.fetch().is_some() {
-        if global_state.skip == 0 {
-            global_state.satisfied = true;
-        }
-        (global_state.skip, global_state.fetch) = combine_limit(
-            global_state.skip,
-            global_state.fetch,
-            0,
-            pushdown_plan.fetch(),
-        );
-    }
-
-    let Some(global_fetch) = global_state.fetch else {
-        // There's no valid fetch information, exit early:
-        return if global_state.skip > 0 && !global_state.satisfied {
-            // There might be a case with only offset, if so add a global limit:
-            global_state.satisfied = true;
-            Ok((
-                Transformed::yes(add_global_limit(
-                    pushdown_plan,
-                    global_state.skip,
-                    None,
-                )),
-                global_state,
-            ))
+impl Above {
+    fn open(bound: RowBound) -> Self {
+        if bound == RowBound::default() {
+            Above::Nothing
         } else {
-            // There's no info on offset or fetch, nothing to do:
-            Ok((Transformed::no(pushdown_plan), global_state))
-        };
-    };
-
-    let skip_and_fetch = Some(global_fetch + global_state.skip);
-
-    if pushdown_plan.supports_limit_pushdown() {
-        if !combines_input_partitions(&pushdown_plan) {
-            // We have information in the global state and the plan pushes down,
-            // continue:
-            Ok((Transformed::no(pushdown_plan), global_state))
-        } else if let Some(plan_with_fetch) = pushdown_plan.with_fetch(skip_and_fetch) {
-            // This plan is combining input partitions, so we need to add the
-            // fetch info to plan if possible. If not, we must add a `LimitExec`
-            // with the information from the global state.
-            let mut new_plan = plan_with_fetch;
-            // Execution plans can't (yet) handle skip, so if we have one,
-            // we still need to add a global limit
-            if global_state.skip > 0 {
-                new_plan =
-                    add_global_limit(new_plan, global_state.skip, global_state.fetch);
-            }
-            global_state.fetch = skip_and_fetch;
-            global_state.skip = 0;
-            global_state.satisfied = true;
-            Ok((Transformed::yes(new_plan), global_state))
-        } else if global_state.satisfied {
-            // If the plan is already satisfied, do not add a limit:
-            Ok((Transformed::no(pushdown_plan), global_state))
-        } else {
-            global_state.satisfied = true;
-            Ok((
-                Transformed::yes(add_limit(
-                    pushdown_plan,
-                    global_state.skip,
-                    global_fetch,
-                )),
-                global_state,
-            ))
+            Above::Open(bound)
         }
-    } else {
-        // The plan does not support push down and it is not a limit. We will need
-        // to add a limit or a fetch. If the plan is already satisfied, we will try
-        // to add the fetch info and return the plan.
+    }
 
-        // There's no push down, change fetch & skip to default values:
-        let global_skip = global_state.skip;
-        global_state.fetch = None;
-        global_state.skip = 0;
+    fn bound(self) -> RowBound {
+        match self {
+            Above::Nothing => RowBound::default(),
+            Above::Open(bound) => bound,
+            Above::Enforced(fetch) => RowBound::fetch(fetch),
+        }
+    }
 
-        let maybe_fetchable = pushdown_plan.with_fetch(skip_and_fetch);
-        if global_state.satisfied {
-            if let Some(plan_with_fetch) = maybe_fetchable {
-                let plan_with_preserve_order = plan_with_fetch
-                    .with_preserve_order(global_state.preserve_order)
-                    .unwrap_or(plan_with_fetch);
-                Ok((Transformed::yes(plan_with_preserve_order), global_state))
-            } else {
-                Ok((Transformed::no(pushdown_plan), global_state))
-            }
+    /// `self` above a node that enforces its own `fetch` (a TopK, a scan with
+    /// a row limit, ...). The node enforces the combined bound unless rows
+    /// still have to be skipped above it.
+    fn above_fetching_node(self, fetch: usize) -> Self {
+        let bound = self.bound().over(RowBound::fetch(Some(fetch)));
+        if bound.skip > 0 {
+            Above::Open(bound)
         } else {
-            global_state.satisfied = true;
-            pushdown_plan = if let Some(plan_with_fetch) = maybe_fetchable {
-                let plan_with_preserve_order = plan_with_fetch
-                    .with_preserve_order(global_state.preserve_order)
-                    .unwrap_or(plan_with_fetch);
-
-                if global_skip > 0 {
-                    add_global_limit(
-                        plan_with_preserve_order,
-                        global_skip,
-                        Some(global_fetch),
-                    )
-                } else {
-                    plan_with_preserve_order
-                }
-            } else {
-                add_limit(pushdown_plan, global_skip, global_fetch)
-            };
-            Ok((Transformed::yes(pushdown_plan), global_state))
+            Above::Enforced(bound.fetch)
         }
     }
 }
 
-/// Pushes down the limit through the plan.
-pub(crate) fn pushdown_limits(
-    pushdown_plan: Arc<dyn ExecutionPlan>,
-    global_state: GlobalRequirements,
+/// What a node does with a bound from its parent.
+enum Step {
+    /// A limit node: its bound is folded in and the node removed.
+    Limit(RowBound),
+    /// Passes the bound to every child, and drops it here. Below a node with
+    /// several output partitions the bound applies to each partition, so this
+    /// keeps the same rows only when each output partition is one input
+    /// partition (`UnionExec`, `ProjectionExec`).
+    Pass,
+    /// Combines partitions, so it sees every row and can enforce the whole
+    /// bound itself.
+    Merge,
+    /// The bound can't go below this node.
+    Stop,
+}
+
+fn step(plan: &Arc<dyn ExecutionPlan>) -> Step {
+    match plan.limit_behavior() {
+        LimitBehavior::Limit { skip, fetch } => Step::Limit(RowBound { skip, fetch }),
+        // A leaf has no input to pass the bound to, e.g. a custom scan that
+        // reports the deprecated `supports_limit_pushdown`. Passing it would
+        // drop the limit.
+        LimitBehavior::CopyToChildren | LimitBehavior::MoveToInput
+            if plan.children().is_empty() =>
+        {
+            Step::Stop
+        }
+        // Below a node whose children have more partitions than it outputs,
+        // the bound would apply to each of them and keep too many rows. The
+        // node takes the bound like a merge: it stays above, and each child
+        // gets a copy.
+        LimitBehavior::CopyToChildren | LimitBehavior::MoveToInput
+            if combines_partitions(plan) =>
+        {
+            Step::Merge
+        }
+        LimitBehavior::CopyToChildren | LimitBehavior::MoveToInput => Step::Pass,
+        LimitBehavior::Merge => Step::Merge,
+        // LimitPushPastWindows handles windows.
+        LimitBehavior::Stops | LimitBehavior::Window(_) => Step::Stop,
+    }
+}
+
+/// Whether the children of `plan` have more partitions in total than it
+/// outputs.
+fn combines_partitions(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    let input_partitions: usize = plan
+        .children()
+        .iter()
+        .map(|child| child.output_partitioning().partition_count())
+        .sum();
+    input_partitions > plan.output_partitioning().partition_count()
+}
+
+/// Runs [`LimitPushdown`] on `plan`, for rules that add a limit node to a
+/// subtree after `LimitPushdown` has run.
+pub(crate) fn push_down_limits(
+    plan: Arc<dyn ExecutionPlan>,
+    stats_ctx: &StatisticsContext,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    // Call pushdown_limit_helper.
-    // This will either extract the limit node (returning the child), or apply the limit pushdown.
-    let (mut new_node, mut global_state) =
-        pushdown_limit_helper(pushdown_plan, global_state)?;
+    push_limits(plan, Above::Nothing, stats_ctx)
+}
 
-    // While limits exist, continue combining the global_state.
-    while new_node.tnr == TreeNodeRecursion::Stop {
-        (new_node, global_state) = pushdown_limit_helper(new_node.data, global_state)?;
+/// Pushes the bounds of all limit nodes in `plan` down as far as they pass,
+/// and writes each one once, at the first node that can enforce it:
+///
+/// - a merge, which takes it as its own fetch;
+/// - otherwise the first node the bound can't pass, which takes it as its
+///   fetch or gets a limit node on top.
+///
+/// Below the place a bound is enforced, nodes that can stop early are given
+/// it as a fetch too. Operators can't skip rows, so a bound with an `OFFSET`
+/// always keeps a [`GlobalLimitExec`] where it is enforced.
+///
+/// [`GlobalLimitExec`]: datafusion_physical_plan::limit::GlobalLimitExec
+fn push_limits(
+    mut plan: Arc<dyn ExecutionPlan>,
+    mut above: Above,
+    stats_ctx: &StatisticsContext,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    while let Some((input, folded)) = fold_limit(&plan, above, stats_ctx)? {
+        (plan, above) = (input, folded);
     }
+    let (plan, below) = apply_bound(plan, above);
 
-    // Apply pushdown limits in children
-    let children = new_node.data.children();
+    let children = plan.children();
+    let mut changed = false;
     let new_children = children
         .into_iter()
         .map(|child| {
-            pushdown_limits(Arc::<dyn ExecutionPlan>::clone(child), global_state.clone())
+            let new_child = push_limits(Arc::clone(child), below, stats_ctx)?;
+            changed |= !Arc::ptr_eq(child, &new_child);
+            Ok(new_child)
         })
         .collect::<Result<_>>()?;
-    new_node.data.with_new_children(new_children)
-}
-
-/// Transforms the [`ExecutionPlan`] into a [`LimitExec`] if it is a
-/// [`GlobalLimitExec`] or a [`LocalLimitExec`].
-fn extract_limit(plan: &Arc<dyn ExecutionPlan>) -> Option<LimitExec> {
-    if let Some(global_limit) = plan.as_any().downcast_ref::<GlobalLimitExec>() {
-        Some(LimitExec::Global(GlobalLimitExec::new(
-            Arc::clone(global_limit.input()),
-            global_limit.skip(),
-            global_limit.fetch(),
-        )))
+    if changed {
+        replace_children_if_necessary(plan, new_children)
     } else {
-        plan.as_any()
-            .downcast_ref::<LocalLimitExec>()
-            .map(|local_limit| {
-                LimitExec::Local(LocalLimitExec::new(
-                    Arc::clone(local_limit.input()),
-                    local_limit.fetch(),
-                ))
-            })
+        Ok(plan)
     }
 }
 
-/// Checks if the given plan combines input partitions.
-fn combines_input_partitions(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    let plan = plan.as_any();
-    plan.is::<CoalescePartitionsExec>() || plan.is::<SortPreservingMergeExec>()
+/// If `plan` is a limit node, returns its input and `above` combined with the
+/// limit's bound. Otherwise returns `None`.
+fn fold_limit(
+    plan: &Arc<dyn ExecutionPlan>,
+    above: Above,
+    stats_ctx: &StatisticsContext,
+) -> Result<Option<(Arc<dyn ExecutionPlan>, Above)>> {
+    let Step::Limit(limit) = step(plan) else {
+        return Ok(None);
+    };
+    let input = Arc::clone(plan.children()[0]);
+    let bound = above.bound().over(limit);
+    // Exact statistics may prove the input already has few enough rows. The
+    // bound is kept so a nested limit can still be combined with it.
+    let above = if limit_satisfied_by_input(&input, bound, stats_ctx)? {
+        Above::Enforced(bound.fetch)
+    } else {
+        Above::open(bound)
+    };
+    Ok(Some((input, above)))
 }
 
-/// Adds a limit to the plan, chooses between global and local limits based on
-/// skip value and the number of partitions.
-fn add_limit(
-    pushdown_plan: Arc<dyn ExecutionPlan>,
-    skip: usize,
-    fetch: usize,
-) -> Arc<dyn ExecutionPlan> {
-    if skip > 0 || pushdown_plan.output_partitioning().partition_count() == 1 {
-        add_global_limit(pushdown_plan, skip, Some(fetch))
-    } else {
-        Arc::new(LocalLimitExec::new(pushdown_plan, fetch + skip)) as _
+/// Applies `above` to `plan`, which is not a limit node. Returns the new plan
+/// and the bound its children receive.
+fn apply_bound(
+    plan: Arc<dyn ExecutionPlan>,
+    above: Above,
+) -> (Arc<dyn ExecutionPlan>, Above) {
+    let above = match plan.fetch() {
+        Some(fetch) => above.above_fetching_node(fetch),
+        None => above,
+    };
+    match (step(&plan), above) {
+        (_, Above::Nothing | Above::Enforced(None)) => (plan, Above::Nothing),
+        // Only an OFFSET: it is placed here, operators can't skip.
+        (_, Above::Open(bound)) if bound.fetch.is_none() => {
+            (limit_node(plan, bound), Above::Nothing)
+        }
+        (Step::Limit(_), _) => unreachable!("limit nodes are folded before apply_bound"),
+        (Step::Pass, above) => (plan, above),
+        (Step::Merge, Above::Open(bound)) => {
+            (place(plan, bound), Above::Enforced(bound.input_rows()))
+        }
+        (Step::Merge, Above::Enforced(fetch)) => (
+            plan.with_fetch(fetch).unwrap_or(plan),
+            Above::Enforced(fetch),
+        ),
+        (Step::Stop, Above::Open(bound)) => (place(plan, bound), Above::Nothing),
+        (Step::Stop, Above::Enforced(fetch)) => {
+            (plan.with_fetch(fetch).unwrap_or(plan), Above::Nothing)
+        }
     }
 }
 
-/// Adds a global limit to the plan.
-fn add_global_limit(
-    pushdown_plan: Arc<dyn ExecutionPlan>,
-    skip: usize,
+/// The state [`pushdown_limit_helper`] carries from one node to the next.
+#[deprecated(
+    since = "56.0.0",
+    note = "LimitPushdown no longer works one node at a time; run the `LimitPushdown` rule"
+)]
+#[derive(Default, Clone, Debug)]
+pub struct GlobalRequirements {
     fetch: Option<usize>,
-) -> Arc<dyn ExecutionPlan> {
-    Arc::new(GlobalLimitExec::new(pushdown_plan, skip, fetch)) as _
+    skip: usize,
+    satisfied: bool,
+}
+
+#[expect(deprecated)]
+impl From<GlobalRequirements> for Above {
+    fn from(state: GlobalRequirements) -> Self {
+        let bound = RowBound {
+            skip: state.skip,
+            fetch: state.fetch,
+        };
+        if state.satisfied && bound.skip == 0 {
+            Above::Enforced(bound.fetch)
+        } else {
+            Above::open(bound)
+        }
+    }
+}
+
+#[expect(deprecated)]
+impl From<Above> for GlobalRequirements {
+    fn from(above: Above) -> Self {
+        match above {
+            Above::Nothing => GlobalRequirements::default(),
+            Above::Open(bound) => GlobalRequirements {
+                fetch: bound.fetch,
+                skip: bound.skip,
+                satisfied: false,
+            },
+            Above::Enforced(fetch) => GlobalRequirements {
+                fetch,
+                skip: 0,
+                satisfied: true,
+            },
+        }
+    }
+}
+
+/// Applies the [`LimitPushdown`] rule to one node. A limit node is removed and
+/// [`TreeNodeRecursion::Stop`] is returned; call again on its input.
+///
+/// Computes statistics with a new [`StatisticsContext`] that has no statistics
+/// providers.
+#[deprecated(
+    since = "56.0.0",
+    note = "LimitPushdown no longer works one node at a time; run the `LimitPushdown` rule"
+)]
+#[expect(deprecated)]
+pub fn pushdown_limit_helper(
+    pushdown_plan: Arc<dyn ExecutionPlan>,
+    global_state: GlobalRequirements,
+) -> Result<(Transformed<Arc<dyn ExecutionPlan>>, GlobalRequirements)> {
+    let above = Above::from(global_state);
+    if let Some((input, above)) =
+        fold_limit(&pushdown_plan, above, &StatisticsContext::new())?
+    {
+        return Ok((
+            Transformed::new(input, true, TreeNodeRecursion::Stop),
+            above.into(),
+        ));
+    }
+    let original = Arc::clone(&pushdown_plan);
+    let (plan, below) = apply_bound(pushdown_plan, above);
+    let transformed = !Arc::ptr_eq(&original, &plan);
+    Ok((
+        Transformed::new_transformed(plan, transformed),
+        below.into(),
+    ))
+}
+
+/// Returns true if exact input statistics prove that applying the limit would
+/// not remove any rows.
+fn limit_satisfied_by_input(
+    plan: &Arc<dyn ExecutionPlan>,
+    bound: RowBound,
+    stats_ctx: &StatisticsContext,
+) -> Result<bool> {
+    let (0, Some(fetch)) = (bound.skip, bound.fetch) else {
+        return Ok(false);
+    };
+
+    if plan.output_partitioning().partition_count() != 1 {
+        return Ok(false);
+    }
+
+    let Some(num_rows) = limit_eliminable_exact_num_rows(plan, stats_ctx)? else {
+        return Ok(false);
+    };
+
+    Ok(num_rows <= fetch)
+}
+
+/// Returns exact row counts only from a conservative whitelist of operators
+/// whose row-count guarantees are strong enough to remove a limit.
+fn limit_eliminable_exact_num_rows(
+    plan: &Arc<dyn ExecutionPlan>,
+    stats_ctx: &StatisticsContext,
+) -> Result<Option<usize>> {
+    // Unwrap any wrapping ProjectionExec layers; projections preserve row count
+    // but may derive statistics in ways that are not trustworthy, so we peek
+    // through them to the underlying producer.
+    let mut current = plan;
+    while let Some(projection) = current.downcast_ref::<ProjectionExec>() {
+        current = projection.input();
+    }
+
+    if current.is::<EmptyExec>() {
+        return Ok(Some(0));
+    }
+
+    if current.is::<PlaceholderRowExec>() {
+        return Ok(Some(1));
+    }
+
+    if matches!(
+        stats_ctx
+            .compute_arc(current, &StatisticsArgs::new())?
+            .num_rows,
+        Precision::Exact(0)
+    ) {
+        return Ok(Some(0));
+    }
+
+    Ok(None)
 }
 
 // See tests in datafusion/core/tests/physical_optimizer

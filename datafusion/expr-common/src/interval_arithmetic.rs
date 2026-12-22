@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Interval arithmetic library
 
@@ -22,13 +9,15 @@ use std::fmt::{self, Display, Formatter};
 use std::ops::{AddAssign, SubAssign};
 
 use crate::operator::Operator;
-use crate::type_coercion::binary::{BinaryTypeCoercer, comparison_coercion_numeric};
+use crate::type_coercion::binary::{BinaryTypeCoercer, comparison_coercion};
 
 use arrow::compute::{CastOptions, cast_with_options};
 use arrow::datatypes::{
     DataType, IntervalDayTime, IntervalMonthDayNano, IntervalUnit,
+    MAX_DECIMAL32_FOR_EACH_PRECISION, MAX_DECIMAL64_FOR_EACH_PRECISION,
     MAX_DECIMAL128_FOR_EACH_PRECISION, MAX_DECIMAL256_FOR_EACH_PRECISION,
-    MIN_DECIMAL128_FOR_EACH_PRECISION, MIN_DECIMAL256_FOR_EACH_PRECISION, TimeUnit,
+    MIN_DECIMAL32_FOR_EACH_PRECISION, MIN_DECIMAL64_FOR_EACH_PRECISION,
+    MIN_DECIMAL128_FOR_EACH_PRECISION, MIN_DECIMAL256_FOR_EACH_PRECISION, TimeUnit, i256,
 };
 use datafusion_common::rounding::{alter_fp_rounding_mode, next_down, next_up};
 use datafusion_common::{
@@ -37,7 +26,14 @@ use datafusion_common::{
 };
 
 macro_rules! get_extreme_value {
-    ($extreme:ident, $value:expr) => {
+    (
+        $extreme:ident,
+        $DECIMAL32_ARRAY:ident,
+        $DECIMAL64_ARRAY:ident,
+        $DECIMAL128_ARRAY:ident,
+        $DECIMAL256_ARRAY:ident,
+        $value:expr
+    ) => {
         match $value {
             DataType::UInt8 => ScalarValue::UInt8(Some(u8::$extreme)),
             DataType::UInt16 => ScalarValue::UInt16(Some(u16::$extreme)),
@@ -49,6 +45,8 @@ macro_rules! get_extreme_value {
             DataType::Int64 => ScalarValue::Int64(Some(i64::$extreme)),
             DataType::Float32 => ScalarValue::Float32(Some(f32::$extreme)),
             DataType::Float64 => ScalarValue::Float64(Some(f64::$extreme)),
+            DataType::Date32 => ScalarValue::Date32(Some(i32::$extreme)),
+            DataType::Date64 => ScalarValue::Date64(Some(i64::$extreme)),
             DataType::Duration(TimeUnit::Second) => {
                 ScalarValue::DurationSecond(Some(i64::$extreme))
             }
@@ -82,19 +80,23 @@ macro_rules! get_extreme_value {
             DataType::Interval(IntervalUnit::MonthDayNano) => {
                 ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::$extreme))
             }
+            DataType::Decimal32(precision, scale) => ScalarValue::Decimal32(
+                Some($DECIMAL32_ARRAY[*precision as usize]),
+                *precision,
+                *scale,
+            ),
+            DataType::Decimal64(precision, scale) => ScalarValue::Decimal64(
+                Some($DECIMAL64_ARRAY[*precision as usize]),
+                *precision,
+                *scale,
+            ),
             DataType::Decimal128(precision, scale) => ScalarValue::Decimal128(
-                Some(
-                    paste::paste! {[<$extreme _DECIMAL128_FOR_EACH_PRECISION>]}
-                        [*precision as usize],
-                ),
+                Some($DECIMAL128_ARRAY[*precision as usize]),
                 *precision,
                 *scale,
             ),
             DataType::Decimal256(precision, scale) => ScalarValue::Decimal256(
-                Some(
-                    paste::paste! {[<$extreme _DECIMAL256_FOR_EACH_PRECISION>]}
-                        [*precision as usize],
-                ),
+                Some($DECIMAL256_ARRAY[*precision as usize]),
                 *precision,
                 *scale,
             ),
@@ -104,7 +106,15 @@ macro_rules! get_extreme_value {
 }
 
 macro_rules! value_transition {
-    ($bound:ident, $direction:expr, $value:expr) => {
+    (
+        $bound:ident,
+        $direction:expr,
+        $DECIMAL32_ARRAY:ident,
+        $DECIMAL64_ARRAY:ident,
+        $DECIMAL128_ARRAY:ident,
+        $DECIMAL256_ARRAY:ident,
+        $value:expr
+    ) => {
         match $value {
             UInt8(Some(value)) if value == u8::$bound => UInt8(None),
             UInt16(Some(value)) if value == u16::$bound => UInt16(None),
@@ -150,6 +160,28 @@ macro_rules! value_transition {
                 if value == arrow::datatypes::IntervalMonthDayNano::$bound =>
             {
                 IntervalMonthDayNano(None)
+            }
+            // Decimals saturate at the extreme value of their precision, not of
+            // the underlying integer type:
+            Decimal32(Some(value), precision, scale)
+                if value == $DECIMAL32_ARRAY[precision as usize] =>
+            {
+                Decimal32(None, precision, scale)
+            }
+            Decimal64(Some(value), precision, scale)
+                if value == $DECIMAL64_ARRAY[precision as usize] =>
+            {
+                Decimal64(None, precision, scale)
+            }
+            Decimal128(Some(value), precision, scale)
+                if value == $DECIMAL128_ARRAY[precision as usize] =>
+            {
+                Decimal128(None, precision, scale)
+            }
+            Decimal256(Some(value), precision, scale)
+                if value == $DECIMAL256_ARRAY[precision as usize] =>
+            {
+                Decimal256(None, precision, scale)
             }
             _ => next_value_helper::<$direction>($value),
         }
@@ -421,11 +453,23 @@ impl Interval {
     }
 
     /// Casts this interval to `data_type` using `cast_options`.
+    /// Numeric endpoints that fail to cast become unbounded,
+    /// regardless of `cast_options.safe`. Other cast errors are propagated.
     pub fn cast_to(
         &self,
         data_type: &DataType,
         cast_options: &CastOptions,
     ) -> Result<Self> {
+        // Estimated endpoints may overflow even when all runtime values fit.
+        let bound_options = CastOptions {
+            safe: true,
+            ..cast_options.clone()
+        };
+        let cast_options = if self.data_type().is_numeric() && data_type.is_numeric() {
+            &bound_options
+        } else {
+            cast_options
+        };
         Self::try_new(
             cast_scalar_value(&self.lower, data_type, cast_options)?,
             cast_scalar_value(&self.upper, data_type, cast_options)?,
@@ -650,31 +694,25 @@ impl Interval {
     /// Compute the intersection of this interval with the given interval.
     /// If the intersection is empty, return `None`.
     ///
-    /// NOTE: This function only works with intervals of the same data type.
-    ///       Attempting to compare intervals of different data types will lead
-    ///       to an error.
+    /// If the two intervals have different data types, both are coerced to a
+    /// common comparison type via [`comparison_coercion`] before computing the
+    /// intersection.
     pub fn intersect<T: Borrow<Self>>(&self, other: T) -> Result<Option<Self>> {
         let rhs = other.borrow();
-        let lhs_type = self.data_type();
-        let rhs_type = rhs.data_type();
-        assert_eq_or_internal_err!(
-            lhs_type,
-            rhs_type,
-            "Only intervals with the same data type are intersectable, lhs:{}, rhs:{}",
-            self.data_type(),
-            rhs.data_type()
-        );
+        let (lhs_owned, rhs_owned) = coerce_for_comparison(self, rhs)?;
+        let lhs = lhs_owned.as_ref().unwrap_or(self);
+        let rhs = rhs_owned.as_ref().unwrap_or(rhs);
 
         // If it is evident that the result is an empty interval, short-circuit
         // and directly return `None`.
-        if (!(self.lower.is_null() || rhs.upper.is_null()) && self.lower > rhs.upper)
-            || (!(self.upper.is_null() || rhs.lower.is_null()) && self.upper < rhs.lower)
+        if (!(lhs.lower.is_null() || rhs.upper.is_null()) && lhs.lower > rhs.upper)
+            || (!(lhs.upper.is_null() || rhs.lower.is_null()) && lhs.upper < rhs.lower)
         {
             return Ok(None);
         }
 
-        let lower = max_of_bounds(&self.lower, &rhs.lower);
-        let upper = min_of_bounds(&self.upper, &rhs.upper);
+        let lower = max_lower_bound(&lhs.lower, &rhs.lower);
+        let upper = min_upper_bound(&lhs.upper, &rhs.upper);
 
         // New lower and upper bounds must always construct a valid interval.
         debug_assert!(
@@ -687,35 +725,17 @@ impl Interval {
 
     /// Compute the union of this interval with the given interval.
     ///
-    /// NOTE: This function only works with intervals of the same data type.
-    ///       Attempting to compare intervals of different data types will lead
-    ///       to an error.
+    /// If the two intervals have different data types, both are coerced to a
+    /// common comparison type via [`comparison_coercion`] before computing the
+    /// union.
     pub fn union<T: Borrow<Self>>(&self, other: T) -> Result<Self> {
         let rhs = other.borrow();
-        let lhs_type = self.data_type();
-        let rhs_type = rhs.data_type();
-        assert_eq_or_internal_err!(
-            lhs_type,
-            rhs_type,
-            "Cannot calculate the union of intervals with different data types, lhs:{}, rhs:{}",
-            self.data_type(),
-            rhs.data_type()
-        );
+        let (lhs_owned, rhs_owned) = coerce_for_comparison(self, rhs)?;
+        let lhs = lhs_owned.as_ref().unwrap_or(self);
+        let rhs = rhs_owned.as_ref().unwrap_or(rhs);
 
-        let lower = if self.lower.is_null()
-            || (!rhs.lower.is_null() && self.lower <= rhs.lower)
-        {
-            self.lower.clone()
-        } else {
-            rhs.lower.clone()
-        };
-        let upper = if self.upper.is_null()
-            || (!rhs.upper.is_null() && self.upper >= rhs.upper)
-        {
-            self.upper.clone()
-        } else {
-            rhs.upper.clone()
-        };
+        let lower = min_lower_bound(&lhs.lower, &rhs.lower);
+        let upper = max_upper_bound(&lhs.upper, &rhs.upper);
 
         // New lower and upper bounds must always construct a valid interval.
         debug_assert!(
@@ -734,7 +754,7 @@ impl Interval {
             (self.lower.clone(), self.upper.clone(), rhs.clone())
         } else {
             let maybe_common_type =
-                comparison_coercion_numeric(&self.data_type(), &rhs.data_type());
+                comparison_coercion(&self.data_type(), &rhs.data_type());
             assert_or_internal_err!(
                 maybe_common_type.is_some(),
                 "Data types must be compatible for containment checks, lhs:{}, rhs:{}",
@@ -758,22 +778,16 @@ impl Interval {
     /// disjoint with `other` by returning `[true, true]`, `[false, true]` or
     /// `[false, false]` respectively.
     ///
-    /// NOTE: This function only works with intervals of the same data type.
-    ///       Attempting to compare intervals of different data types will lead
-    ///       to an error.
+    /// If the two intervals have different data types, both are coerced to a
+    /// common comparison type via [`comparison_coercion`] before checking
+    /// containment.
     pub fn contains<T: Borrow<Self>>(&self, other: T) -> Result<Self> {
         let rhs = other.borrow();
-        let lhs_type = self.data_type();
-        let rhs_type = rhs.data_type();
-        assert_eq_or_internal_err!(
-            lhs_type,
-            rhs_type,
-            "Interval data types must match for containment checks, lhs:{}, rhs:{}",
-            self.data_type(),
-            rhs.data_type()
-        );
+        let (lhs_owned, rhs_owned) = coerce_for_comparison(self, rhs)?;
+        let lhs = lhs_owned.as_ref().unwrap_or(self);
+        let rhs = rhs_owned.as_ref().unwrap_or(rhs);
 
-        match self.intersect(rhs)? {
+        match lhs.intersect(rhs)? {
             Some(intersection) => {
                 if &intersection == rhs {
                     Ok(Self::TRUE)
@@ -834,36 +848,29 @@ impl Interval {
     /// Note that this represents all possible values the product can take if
     /// one can choose single values arbitrarily from each of the operands.
     ///
-    /// NOTE: This function only works with intervals of the same data type.
-    ///       Attempting to compare intervals of different data types will lead
-    ///       to an error.
+    /// If the two intervals have different data types, both are coerced to a
+    /// common type via [`BinaryTypeCoercer`] before computing the product.
     pub fn mul<T: Borrow<Self>>(&self, other: T) -> Result<Self> {
         let rhs = other.borrow();
-        let dt = self.data_type();
-        let rhs_type = rhs.data_type();
-        assert_eq_or_internal_err!(
-            dt.clone(),
-            rhs_type.clone(),
-            "Intervals must have the same data type for multiplication, lhs:{}, rhs:{}",
-            dt.clone(),
-            rhs_type.clone()
-        );
+        let (lhs_owned, rhs_owned, dt) = coerce_operands(self, rhs, &Operator::Multiply)?;
+        let lhs_ref = lhs_owned.as_ref().unwrap_or(self);
+        let rhs_ref = rhs_owned.as_ref().unwrap_or(rhs);
 
         let zero = ScalarValue::new_zero(&dt)?;
 
         let result = match (
-            self.contains_value(&zero)?,
-            rhs.contains_value(&zero)?,
+            lhs_ref.contains_value(&zero)?,
+            rhs_ref.contains_value(&zero)?,
             dt.is_unsigned_integer(),
         ) {
-            (true, true, false) => mul_helper_multi_zero_inclusive(&dt, self, rhs),
+            (true, true, false) => mul_helper_multi_zero_inclusive(&dt, lhs_ref, rhs_ref),
             (true, false, false) => {
-                mul_helper_single_zero_inclusive(&dt, self, rhs, &zero)
+                mul_helper_single_zero_inclusive(&dt, lhs_ref, rhs_ref, &zero)
             }
             (false, true, false) => {
-                mul_helper_single_zero_inclusive(&dt, rhs, self, &zero)
+                mul_helper_single_zero_inclusive(&dt, rhs_ref, lhs_ref, &zero)
             }
-            _ => mul_helper_zero_exclusive(&dt, self, rhs, &zero),
+            _ => mul_helper_zero_exclusive(&dt, lhs_ref, rhs_ref, &zero),
         };
         Ok(result)
     }
@@ -874,42 +881,40 @@ impl Interval {
     /// all possible values the quotient can take if one can choose single values
     /// arbitrarily from each of the operands.
     ///
-    /// NOTE: This function only works with intervals of the same data type.
-    ///       Attempting to compare intervals of different data types will lead
-    ///       to an error.
+    /// If the two intervals have different data types, both are coerced to a
+    /// common type via [`BinaryTypeCoercer`] before computing the quotient.
     ///
     /// **TODO**: Once interval sets are supported, cases where the divisor contains
     ///           zero should result in an interval set, not the universal set.
     pub fn div<T: Borrow<Self>>(&self, other: T) -> Result<Self> {
         let rhs = other.borrow();
-        let dt = self.data_type();
-        let rhs_type = rhs.data_type();
-        assert_eq_or_internal_err!(
-            dt.clone(),
-            rhs_type.clone(),
-            "Intervals must have the same data type for division, lhs:{}, rhs:{}",
-            dt.clone(),
-            rhs_type.clone()
-        );
+        let (lhs_owned, rhs_owned, dt) = coerce_operands(self, rhs, &Operator::Divide)?;
+        let lhs_ref = lhs_owned.as_ref().unwrap_or(self);
+        let rhs_ref = rhs_owned.as_ref().unwrap_or(rhs);
 
         let zero = ScalarValue::new_zero(&dt)?;
         // We want 0 to be approachable from both negative and positive sides.
         let zero_point = match &dt {
-            DataType::Float32 | DataType::Float64 => Self::new(zero.clone(), zero),
-            _ => Self::new(prev_value(zero.clone()), next_value(zero)),
+            DataType::Float32 | DataType::Float64 => {
+                Self::new(zero.clone(), zero.clone())
+            }
+            _ => Self::new(prev_value(zero.clone()), next_value(zero.clone())),
         };
 
+        // The helpers treat intervals with a finite upper bound <= 0 as non-positive.
         // Exit early with an unbounded interval if zero is strictly inside the
         // right hand side:
-        if rhs.contains(&zero_point)? == Self::TRUE && !dt.is_unsigned_integer() {
+        if rhs_ref.contains(&zero_point)? == Self::TRUE && !dt.is_unsigned_integer() {
             Self::make_unbounded(&dt)
         }
         // At this point, we know that only one endpoint of the right hand side
         // can be zero.
-        else if self.contains(&zero_point)? == Self::TRUE && !dt.is_unsigned_integer() {
-            Ok(div_helper_lhs_zero_inclusive(&dt, self, rhs, &zero_point))
+        else if lhs_ref.contains(&zero_point)? == Self::TRUE
+            && !dt.is_unsigned_integer()
+        {
+            Ok(div_helper_lhs_zero_inclusive(&dt, lhs_ref, rhs_ref, &zero))
         } else {
-            Ok(div_helper_zero_exclusive(&dt, self, rhs, &zero_point))
+            Ok(div_helper_zero_exclusive(&dt, lhs_ref, rhs_ref, &zero))
         }
     }
 
@@ -933,8 +938,19 @@ impl Interval {
     ///   when the calculated cardinality does not fit in an `u64`.
     pub fn cardinality(&self) -> Option<u64> {
         let data_type = self.data_type();
-        if data_type.is_integer() {
-            self.upper.distance(&self.lower).map(|diff| diff as u64)
+        if data_type.is_integer()
+            || matches!(
+                data_type,
+                DataType::Date32
+                    | DataType::Date64
+                    | DataType::Timestamp(_, _)
+                    | DataType::Decimal32(_, _)
+                    | DataType::Decimal64(_, _)
+                    | DataType::Decimal128(_, _)
+                    | DataType::Decimal256(_, _)
+            )
+        {
+            self.upper.distance_u64(&self.lower)
         } else if data_type.is_floating() {
             // Negative numbers are sorted in the reverse order. To
             // always have a positive difference after the subtraction,
@@ -965,7 +981,7 @@ impl Interval {
             // Cardinality calculations are not implemented for this data type yet:
             None
         }
-        .map(|result| result + 1)
+        .and_then(|result| result.checked_add(1))
     }
 
     /// Reflects an [`Interval`] around the point zero.
@@ -997,6 +1013,70 @@ impl From<&ScalarValue> for Interval {
     fn from(value: &ScalarValue) -> Self {
         Self::new(value.to_owned(), value.to_owned())
     }
+}
+
+/// Coerces two intervals to a common comparison type so that lower/upper
+/// bounds from each can be compared directly.
+///
+/// Returns `(coerced_lhs, coerced_rhs)` where each is `Some(...)` if a cast
+/// was required and `None` otherwise. Returns an internal error if the two
+/// types cannot be unified for comparison.
+fn coerce_for_comparison(
+    lhs: &Interval,
+    rhs: &Interval,
+) -> Result<(Option<Interval>, Option<Interval>)> {
+    let lhs_type = lhs.data_type();
+    let rhs_type = rhs.data_type();
+    if lhs_type == rhs_type {
+        return Ok((None, None));
+    }
+    let maybe_common = comparison_coercion(&lhs_type, &rhs_type);
+    assert_or_internal_err!(
+        maybe_common.is_some(),
+        "Data types must be compatible for interval comparison, lhs:{}, rhs:{}",
+        lhs_type,
+        rhs_type
+    );
+    let common = maybe_common.expect("checked for Some");
+    let cast_options = CastOptions::default();
+    let new_lhs = (lhs_type != common)
+        .then(|| lhs.cast_to(&common, &cast_options))
+        .transpose()?;
+    let new_rhs = (rhs_type != common)
+        .then(|| rhs.cast_to(&common, &cast_options))
+        .transpose()?;
+    Ok((new_lhs, new_rhs))
+}
+
+/// Coerces two intervals to a common type for the given binary `op` so that
+/// downstream interval helpers can operate on a single, consistent data type.
+///
+/// Returns `(coerced_lhs, coerced_rhs, common_type)`. Each `coerced_*` is
+/// `Some(...)` when a cast was required, and `None` when the original interval
+/// already had the common type (the caller should use the original in that
+/// case). The returned `common_type` is the type both (possibly cast) operands
+/// share, taken from [`BinaryTypeCoercer::get_result_type`] — this mirrors
+/// what arrow's numeric kernels would produce when computing the operation.
+fn coerce_operands(
+    lhs: &Interval,
+    rhs: &Interval,
+    op: &Operator,
+) -> Result<(Option<Interval>, Option<Interval>, DataType)> {
+    let lhs_type = lhs.data_type();
+    let rhs_type = rhs.data_type();
+    if lhs_type == rhs_type {
+        return Ok((None, None, lhs_type));
+    }
+    let common_type =
+        BinaryTypeCoercer::new(&lhs_type, op, &rhs_type).get_result_type()?;
+    let cast_options = CastOptions::default();
+    let new_lhs = (lhs_type != common_type)
+        .then(|| lhs.cast_to(&common_type, &cast_options))
+        .transpose()?;
+    let new_rhs = (rhs_type != common_type)
+        .then(|| rhs.cast_to(&common_type, &cast_options))
+        .transpose()?;
+    Ok((new_lhs, new_rhs, common_type))
 }
 
 /// Applies the given binary operator the `lhs` and `rhs` arguments.
@@ -1162,10 +1242,24 @@ fn handle_overflow<const UPPER: bool>(
     match (UPPER, positive_sign) {
         (true, true) | (false, false) => ScalarValue::try_from(dt).unwrap(),
         (true, false) => {
-            get_extreme_value!(MIN, dt)
+            get_extreme_value!(
+                MIN,
+                MIN_DECIMAL32_FOR_EACH_PRECISION,
+                MIN_DECIMAL64_FOR_EACH_PRECISION,
+                MIN_DECIMAL128_FOR_EACH_PRECISION,
+                MIN_DECIMAL256_FOR_EACH_PRECISION,
+                dt
+            )
         }
         (false, true) => {
-            get_extreme_value!(MAX, dt)
+            get_extreme_value!(
+                MAX,
+                MAX_DECIMAL32_FOR_EACH_PRECISION,
+                MAX_DECIMAL64_FOR_EACH_PRECISION,
+                MAX_DECIMAL128_FOR_EACH_PRECISION,
+                MAX_DECIMAL256_FOR_EACH_PRECISION,
+                dt
+            )
         }
     }
 }
@@ -1174,14 +1268,30 @@ fn handle_overflow<const UPPER: bool>(
 // used without caution.
 fn next_value(value: ScalarValue) -> ScalarValue {
     use ScalarValue::*;
-    value_transition!(MAX, true, value)
+    value_transition!(
+        MAX,
+        true,
+        MAX_DECIMAL32_FOR_EACH_PRECISION,
+        MAX_DECIMAL64_FOR_EACH_PRECISION,
+        MAX_DECIMAL128_FOR_EACH_PRECISION,
+        MAX_DECIMAL256_FOR_EACH_PRECISION,
+        value
+    )
 }
 
 // This function should remain private since it may corrupt the an interval if
 // used without caution.
 fn prev_value(value: ScalarValue) -> ScalarValue {
     use ScalarValue::*;
-    value_transition!(MIN, false, value)
+    value_transition!(
+        MIN,
+        false,
+        MIN_DECIMAL32_FOR_EACH_PRECISION,
+        MIN_DECIMAL64_FOR_EACH_PRECISION,
+        MIN_DECIMAL128_FOR_EACH_PRECISION,
+        MIN_DECIMAL256_FOR_EACH_PRECISION,
+        value
+    )
 }
 
 trait OneTrait: Sized + std::ops::Add + std::ops::Sub {
@@ -1191,6 +1301,12 @@ macro_rules! impl_OneTrait{
     ($($m:ty),*) => {$( impl OneTrait for $m  { fn one() -> Self { 1 as $m } })*}
 }
 impl_OneTrait! {u8, u16, u32, u64, i8, i16, i32, i64, i128}
+
+impl OneTrait for i256 {
+    fn one() -> Self {
+        i256::ONE
+    }
+}
 
 impl OneTrait for IntervalDayTime {
     fn one() -> Self {
@@ -1246,6 +1362,23 @@ fn next_value_helper<const INC: bool>(value: ScalarValue) -> ScalarValue {
         UInt16(Some(val)) => UInt16(Some(increment_decrement::<INC, u16>(val))),
         UInt32(Some(val)) => UInt32(Some(increment_decrement::<INC, u32>(val))),
         UInt64(Some(val)) => UInt64(Some(increment_decrement::<INC, u64>(val))),
+        // Decimals step by one unit in the last place, keeping precision and scale:
+        Decimal32(Some(val), precision, scale) => {
+            Decimal32(Some(increment_decrement::<INC, i32>(val)), precision, scale)
+        }
+        Decimal64(Some(val), precision, scale) => {
+            Decimal64(Some(increment_decrement::<INC, i64>(val)), precision, scale)
+        }
+        Decimal128(Some(val), precision, scale) => Decimal128(
+            Some(increment_decrement::<INC, i128>(val)),
+            precision,
+            scale,
+        ),
+        Decimal256(Some(val), precision, scale) => Decimal256(
+            Some(increment_decrement::<INC, i256>(val)),
+            precision,
+            scale,
+        ),
         DurationSecond(Some(val)) => {
             DurationSecond(Some(increment_decrement::<INC, i64>(val)))
         }
@@ -1287,9 +1420,17 @@ fn next_value_helper<const INC: bool>(value: ScalarValue) -> ScalarValue {
     }
 }
 
-/// Returns the greater of the given interval bounds. Assumes that a `NULL`
-/// value represents `NEG_INF`.
-fn max_of_bounds(first: &ScalarValue, second: &ScalarValue) -> ScalarValue {
+/// Returns the lesser of two lower bounds, treating `NULL` as `NEG_INF`.
+fn min_lower_bound(first: &ScalarValue, second: &ScalarValue) -> ScalarValue {
+    if first.is_null() || (!second.is_null() && first <= second) {
+        first.clone()
+    } else {
+        second.clone()
+    }
+}
+
+/// Returns the greater of two lower bounds, treating `NULL` as `NEG_INF`.
+fn max_lower_bound(first: &ScalarValue, second: &ScalarValue) -> ScalarValue {
     if !first.is_null() && (second.is_null() || first >= second) {
         first.clone()
     } else {
@@ -1297,10 +1438,18 @@ fn max_of_bounds(first: &ScalarValue, second: &ScalarValue) -> ScalarValue {
     }
 }
 
-/// Returns the lesser of the given interval bounds. Assumes that a `NULL`
-/// value represents `INF`.
-fn min_of_bounds(first: &ScalarValue, second: &ScalarValue) -> ScalarValue {
+/// Returns the lesser of two upper bounds, treating `NULL` as `INF`.
+fn min_upper_bound(first: &ScalarValue, second: &ScalarValue) -> ScalarValue {
     if !first.is_null() && (second.is_null() || first <= second) {
+        first.clone()
+    } else {
+        second.clone()
+    }
+}
+
+/// Returns the greater of two upper bounds, treating `NULL` as `INF`.
+fn max_upper_bound(first: &ScalarValue, second: &ScalarValue) -> ScalarValue {
+    if first.is_null() || (!second.is_null() && first >= second) {
         first.clone()
     } else {
         second.clone()
@@ -1423,13 +1572,14 @@ fn mul_helper_multi_zero_inclusive(
     {
         return Interval::make_unbounded(dt).unwrap();
     }
-    // Since unbounded cases are handled above, we can safely
-    // use the utility functions here to eliminate code duplication.
-    let lower = min_of_bounds(
+    // Even finite inputs can produce unbounded endpoints through overflow.
+    // When combining the products, NULL lower bounds represent NEG_INF and
+    // NULL upper bounds represent INF, so either must dominate finite bounds.
+    let lower = min_lower_bound(
         &mul_bounds::<false>(dt, &lhs.lower, &rhs.upper),
         &mul_bounds::<false>(dt, &rhs.lower, &lhs.upper),
     );
-    let upper = max_of_bounds(
+    let upper = max_upper_bound(
         &mul_bounds::<true>(dt, &lhs.upper, &rhs.upper),
         &mul_bounds::<true>(dt, &lhs.lower, &rhs.lower),
     );
@@ -1574,10 +1724,10 @@ fn div_helper_lhs_zero_inclusive(
     dt: &DataType,
     lhs: &Interval,
     rhs: &Interval,
-    zero_point: &Interval,
+    zero: &ScalarValue,
 ) -> Interval {
     // With the following interval bounds, there is no possibility to create an invalid interval.
-    if rhs.upper <= zero_point.lower && !rhs.upper.is_null() {
+    if rhs.upper <= *zero && !rhs.upper.is_null() {
         // <-------=====0=====------->
         // <--======----0------------>
         let lower = div_bounds::<false>(dt, &lhs.upper, &rhs.upper);
@@ -1593,12 +1743,12 @@ fn div_helper_lhs_zero_inclusive(
 }
 
 /// Divides the left-hand side interval by the right-hand side interval when
-/// neither interval contains zero.
+/// neither interval straddles zero (zero endpoints are allowed).
 ///
 /// This function takes in two intervals (`lhs` and `rhs`) as arguments and
 /// returns their quotient (whose data type is known to be `dt`). It is
-/// specifically designed to handle intervals that do not contain zero within
-/// their ranges. Returns an error if the division of bounds fails.
+/// specifically designed to handle intervals that do not straddle zero.
+/// Returns an error if the division of bounds fails.
 ///
 /// ``` text
 /// Left-hand side:  <--======----0------------>
@@ -1627,11 +1777,11 @@ fn div_helper_zero_exclusive(
     dt: &DataType,
     lhs: &Interval,
     rhs: &Interval,
-    zero_point: &Interval,
+    zero: &ScalarValue,
 ) -> Interval {
     let (lower, upper) = match (
-        lhs.upper <= zero_point.lower && !lhs.upper.is_null(),
-        rhs.upper <= zero_point.lower && !rhs.upper.is_null(),
+        lhs.upper <= *zero && !lhs.upper.is_null(),
+        rhs.upper <= *zero && !rhs.upper.is_null(),
     ) {
         // With the following interval bounds, there is no possibility to create an invalid interval.
         (true, true) => (
@@ -1672,6 +1822,104 @@ pub fn cardinality_ratio(initial_interval: &Interval, final_interval: &Interval)
             (final_interval as f64) / (initial_interval as f64)
         }
         _ => 1.0,
+    }
+}
+
+/// Estimates the selectivity of a comparison between two independent, uniformly
+/// distributed discrete intervals.
+///
+/// The estimate is the fraction of pairs from the Cartesian product of the two
+/// inclusive intervals that satisfy `op`. Currently, only ordered comparisons
+/// between intervals of the same primitive integer type are supported. Returns
+/// `None` when the assumptions do not apply or the calculation cannot be
+/// performed safely.
+pub fn comparison_selectivity(
+    op: &Operator,
+    left: &Interval,
+    right: &Interval,
+) -> Result<Option<f64>> {
+    let probability = match op {
+        Operator::Lt => strict_less_selectivity(left, right),
+        Operator::LtEq => strict_less_selectivity(right, left).map(|p| 1.0 - p),
+        Operator::Gt => strict_less_selectivity(right, left),
+        Operator::GtEq => strict_less_selectivity(left, right).map(|p| 1.0 - p),
+        _ => None,
+    };
+    Ok(probability.map(|p| p.clamp(0.0, 1.0)))
+}
+
+fn strict_less_selectivity(left: &Interval, right: &Interval) -> Option<f64> {
+    if left.data_type() != right.data_type() {
+        return None;
+    }
+
+    let left_lower = integer_value(left.lower())?;
+    let left_upper = integer_value(left.upper())?;
+    let right_lower = integer_value(right.lower())?;
+    let right_upper = integer_value(right.upper())?;
+
+    if left_upper < right_lower {
+        return Some(1.0);
+    }
+    if left_lower >= right_upper {
+        return Some(0.0);
+    }
+
+    let left_count = inclusive_integer_count(left_lower, left_upper)?;
+    let right_count = inclusive_integer_count(right_lower, right_upper)?;
+    let total_pairs = left_count.checked_mul(right_count)?;
+
+    // For each right value y, the number of matching left values is
+    // clamp(y - left_lower, 0, left_count). Sum the linear and constant
+    // portions separately without enumerating the intervals.
+    let partial_lower = right_lower.max(left_lower.checked_add(1)?);
+    let partial_upper = right_upper.min(left_upper);
+    let partial_pairs = if partial_lower <= partial_upper {
+        let count = inclusive_integer_count(partial_lower, partial_upper)?;
+        let first = u128::try_from(partial_lower.checked_sub(left_lower)?).ok()?;
+        let last = u128::try_from(partial_upper.checked_sub(left_lower)?).ok()?;
+        arithmetic_series_sum(first, last, count)?
+    } else {
+        0
+    };
+
+    let full_lower = right_lower.max(left_upper.checked_add(1)?);
+    let full_values = if full_lower <= right_upper {
+        inclusive_integer_count(full_lower, right_upper)?
+    } else {
+        0
+    };
+    let full_pairs = full_values.checked_mul(left_count)?;
+    let matching_pairs = partial_pairs.checked_add(full_pairs)?;
+
+    Some((matching_pairs as f64) / (total_pairs as f64))
+}
+
+fn inclusive_integer_count(lower: i128, upper: i128) -> Option<u128> {
+    let distance = upper.checked_sub(lower)?;
+    u128::try_from(distance).ok()?.checked_add(1)
+}
+
+fn arithmetic_series_sum(first: u128, last: u128, count: u128) -> Option<u128> {
+    let endpoints = first.checked_add(last)?;
+    if count.is_multiple_of(2) {
+        (count / 2).checked_mul(endpoints)
+    } else {
+        count.checked_mul(endpoints / 2)
+    }
+}
+
+fn integer_value(value: &ScalarValue) -> Option<i128> {
+    match value {
+        ScalarValue::Int8(Some(value)) => Some(i128::from(*value)),
+        ScalarValue::Int16(Some(value)) => Some(i128::from(*value)),
+        ScalarValue::Int32(Some(value)) => Some(i128::from(*value)),
+        ScalarValue::Int64(Some(value)) => Some(i128::from(*value)),
+        ScalarValue::UInt8(Some(value)) => Some(i128::from(*value)),
+        ScalarValue::UInt16(Some(value)) => Some(i128::from(*value)),
+        ScalarValue::UInt32(Some(value)) => Some(i128::from(*value)),
+        ScalarValue::UInt64(Some(value)) => Some(i128::from(*value)),
+        _ => None,
     }
 }
 
@@ -2202,15 +2450,349 @@ impl NullableInterval {
 mod tests {
     use crate::{
         interval_arithmetic::{
-            Interval, handle_overflow, next_value, prev_value, satisfy_greater,
+            Interval, cast_scalar_value, comparison_selectivity, handle_overflow,
+            next_value, prev_value, satisfy_greater,
         },
         operator::Operator,
     };
 
     use crate::interval_arithmetic::NullableInterval;
-    use arrow::datatypes::DataType;
+    use arrow::compute::CastOptions;
+    use arrow::datatypes::{
+        DataType, MAX_DECIMAL128_FOR_EACH_PRECISION, MIN_DECIMAL128_FOR_EACH_PRECISION,
+        i256,
+    };
     use datafusion_common::rounding::{next_down, next_up};
     use datafusion_common::{Result, ScalarValue};
+
+    #[test]
+    fn test_numeric_cast_out_of_range_bounds() {
+        for safe in [false, true] {
+            let options = CastOptions {
+                safe,
+                ..Default::default()
+            };
+            for source in [
+                DataType::Int64,
+                DataType::Float64,
+                DataType::Decimal128(10, 0),
+            ] {
+                for (lower, upper, expected_lower, expected_upper) in [
+                    (Some(-129i64), Some(42), None, Some(42i8)),
+                    (Some(-42), Some(128), Some(-42), None),
+                    (Some(-129), Some(128), None, None),
+                    (Some(-128), Some(127), Some(-128i8), Some(127i8)),
+                    (Some(128), Some(129), None, None),
+                    (Some(-130), Some(-129), None, None),
+                    (None, Some(42), None, Some(42)),
+                    (Some(-42), None, Some(-42), None),
+                ] {
+                    let input = Interval::make(lower, upper)
+                        .unwrap()
+                        .cast_to(&source, &options)
+                        .unwrap();
+                    assert_eq!(
+                        input.cast_to(&DataType::Int8, &options).unwrap(),
+                        Interval::make(expected_lower, expected_upper).unwrap(),
+                        "{source}: {input}, safe={safe}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_numeric_cast_bounds_across_types() {
+        for safe in [false, true] {
+            let options = CastOptions {
+                safe,
+                ..Default::default()
+            };
+            // Cover unsigned, floating-point and decimal sources and targets.
+            for source in [
+                DataType::Int64,
+                DataType::UInt64,
+                DataType::Float64,
+                DataType::Decimal128(10, 2),
+                DataType::Decimal256(30, 3),
+            ] {
+                let input = Interval::make(Some(42i64), Some(1000))
+                    .unwrap()
+                    .cast_to(&source, &options)
+                    .unwrap();
+                for target in
+                    [DataType::Int8, DataType::UInt8, DataType::Decimal128(3, 1)]
+                {
+                    let lower = ScalarValue::Int64(Some(42)).cast_to(&target).unwrap();
+                    assert_eq!(
+                        input.cast_to(&target, &options).unwrap(),
+                        Interval::try_new(lower, ScalarValue::try_from(&target).unwrap())
+                            .unwrap(),
+                        "{source} -> {target}, safe={safe}"
+                    );
+                }
+            }
+            assert_eq!(
+                Interval::make(Some(-1i64), Some(42))
+                    .unwrap()
+                    .cast_to(&DataType::UInt8, &options)
+                    .unwrap(),
+                Interval::make(Some(0u8), Some(42)).unwrap()
+            );
+
+            // Fractional inputs retain truncation, including with one overflowing bound.
+            for lower in [-129.5f64, -42.5] {
+                for source in [DataType::Float64, DataType::Decimal128(10, 2)] {
+                    let input = Interval::make(Some(lower), Some(42.5))
+                        .unwrap()
+                        .cast_to(&source, &options)
+                        .unwrap();
+                    let expected_lower = if lower < -128.0 { None } else { Some(-42i8) };
+                    assert_eq!(
+                        input.cast_to(&DataType::Int8, &options).unwrap(),
+                        Interval::make(expected_lower, Some(42)).unwrap()
+                    );
+                }
+            }
+            // Float overflow is normalized by Interval::try_new.
+            assert_eq!(
+                Interval::make(Some(0.0f64), Some(f64::MAX))
+                    .unwrap()
+                    .cast_to(&DataType::Float32, &options)
+                    .unwrap(),
+                Interval::make(Some(0.0f32), None).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn test_numeric_cast_bounds_contain_values() {
+        let types = [
+            DataType::Int8,
+            DataType::Int16,
+            DataType::Int32,
+            DataType::Int64,
+            DataType::UInt8,
+            DataType::UInt16,
+            DataType::UInt32,
+            DataType::UInt64,
+            DataType::Float32,
+            DataType::Float64,
+            DataType::Decimal128(3, 0),
+            DataType::Decimal128(10, 2),
+            DataType::Decimal128(20, -2),
+            DataType::Decimal256(30, 3),
+        ];
+        let samples = [
+            i64::MIN,
+            -16777217,
+            -65537,
+            -129,
+            -128,
+            -1,
+            0,
+            1,
+            42,
+            127,
+            128,
+            255,
+            256,
+            65536,
+            16777217,
+            i64::MAX,
+        ];
+        let safe_options = CastOptions {
+            safe: true,
+            ..Default::default()
+        };
+        let cast = |value: &ScalarValue, target: &DataType| {
+            cast_scalar_value(value, target, &safe_options)
+        };
+        for source in &types {
+            let mut values = samples
+                .iter()
+                .map(|value| cast(&ScalarValue::from(*value), source))
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+            values.retain(|value| !value.is_null());
+            for target in &types {
+                let converted = values
+                    .iter()
+                    .map(|value| cast(value, target))
+                    .collect::<Result<Vec<_>>>()
+                    .unwrap();
+                for safe in [false, true] {
+                    let options = CastOptions {
+                        safe,
+                        ..Default::default()
+                    };
+                    for start in 0..values.len() {
+                        for end in start..values.len() {
+                            let input = Interval::try_new(
+                                values[start].clone(),
+                                values[end].clone(),
+                            )
+                            .unwrap();
+                            let bounds = input.cast_to(target, &options).unwrap();
+                            for value in &converted[start..=end] {
+                                if !value.is_null() {
+                                    assert!(
+                                        (bounds.lower.is_null()
+                                            || bounds.lower <= *value)
+                                            && (bounds.upper.is_null()
+                                                || *value <= bounds.upper),
+                                        "{source} -> {target}, {input} -> {bounds}, value={value}, safe={safe}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_non_numeric_cast_retains_error_policy() {
+        let strict = CastOptions {
+            safe: false,
+            ..Default::default()
+        };
+        let safe = CastOptions {
+            safe: true,
+            ..strict.clone()
+        };
+        // Exercise failures at either endpoint, preserving the valid opposite bound.
+        for (lower, upper, expected_lower, expected_upper) in [
+            ("not a number", "not a number", None, None),
+            ("1", "not a number", Some(1i8), None),
+            ("!", "42", None, Some(42i8)),
+        ] {
+            let input = Interval::try_new(
+                ScalarValue::Utf8(Some(lower.into())),
+                ScalarValue::Utf8(Some(upper.into())),
+            )
+            .unwrap();
+            assert!(input.cast_to(&DataType::Int8, &strict).is_err());
+            assert_eq!(
+                input.cast_to(&DataType::Int8, &safe).unwrap(),
+                Interval::make(expected_lower, expected_upper).unwrap()
+            );
+        }
+        let numeric = Interval::make(Some(0i64), Some(1)).unwrap();
+        assert!(
+            numeric
+                .cast_to(&DataType::Struct(Default::default()), &safe)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_comparison_selectivity_overlapping_integer_intervals() -> Result<()> {
+        let interval = Interval::make(Some(1_i32), Some(50_i32))?;
+
+        let cases = [
+            (Operator::Lt, 0.49),
+            (Operator::LtEq, 0.51),
+            (Operator::Gt, 0.49),
+            (Operator::GtEq, 0.51),
+        ];
+        for (op, expected) in cases {
+            let actual = comparison_selectivity(&op, &interval, &interval)?.unwrap();
+            assert!((actual - expected).abs() < f64::EPSILON);
+            assert!((0.0..=1.0).contains(&actual));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_comparison_selectivity_disjoint_and_single_value_intervals() -> Result<()> {
+        let low = Interval::make(Some(1_i32), Some(10_i32))?;
+        let high = Interval::make(Some(20_i32), Some(30_i32))?;
+        assert_eq!(
+            comparison_selectivity(&Operator::Lt, &low, &high)?,
+            Some(1.0)
+        );
+        assert_eq!(
+            comparison_selectivity(&Operator::Gt, &low, &high)?,
+            Some(0.0)
+        );
+
+        let one = Interval::make(Some(7_i32), Some(7_i32))?;
+        assert_eq!(
+            comparison_selectivity(&Operator::Lt, &one, &one)?,
+            Some(0.0)
+        );
+        assert_eq!(
+            comparison_selectivity(&Operator::LtEq, &one, &one)?,
+            Some(1.0)
+        );
+        assert_eq!(
+            comparison_selectivity(&Operator::Gt, &one, &one)?,
+            Some(0.0)
+        );
+        assert_eq!(
+            comparison_selectivity(&Operator::GtEq, &one, &one)?,
+            Some(1.0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_comparison_selectivity_unsupported_inputs() -> Result<()> {
+        let bounded = Interval::make(Some(1_i32), Some(50_i32))?;
+        assert_eq!(
+            comparison_selectivity(&Operator::Eq, &bounded, &bounded)?,
+            None
+        );
+
+        let unbounded = Interval::make(None, Some(50_i32))?;
+        assert_eq!(
+            comparison_selectivity(&Operator::Lt, &unbounded, &bounded)?,
+            None
+        );
+
+        let strings = Interval::try_new(
+            ScalarValue::Utf8(Some("a".to_owned())),
+            ScalarValue::Utf8(Some("z".to_owned())),
+        )?;
+        assert_eq!(
+            comparison_selectivity(&Operator::Lt, &strings, &strings)?,
+            None
+        );
+
+        let unsigned = Interval::make(Some(1_u32), Some(50_u32))?;
+        assert_eq!(
+            comparison_selectivity(&Operator::Lt, &bounded, &unsigned)?,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_comparison_selectivity_probability_bounds() -> Result<()> {
+        for left_lower in -3_i32..=3 {
+            for left_upper in left_lower..=3 {
+                for right_lower in -3_i32..=3 {
+                    for right_upper in right_lower..=3 {
+                        let left = Interval::make(Some(left_lower), Some(left_upper))?;
+                        let right = Interval::make(Some(right_lower), Some(right_upper))?;
+                        for op in
+                            [Operator::Lt, Operator::LtEq, Operator::Gt, Operator::GtEq]
+                        {
+                            let probability =
+                                comparison_selectivity(&op, &left, &right)?.unwrap();
+                            assert!(
+                                (0.0..=1.0).contains(&probability),
+                                "{left:?} {op} {right:?} produced {probability}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_next_prev_value() -> Result<()> {
@@ -2295,6 +2877,124 @@ mod tests {
             assert_eq!(next_value(inf.clone()), inf);
             assert_eq!(prev_value(inf.clone()), inf);
         });
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_next_prev_value_decimal() {
+        use ScalarValue::*;
+
+        // Decimals step by one unit in the last place, keeping precision and scale:
+        let cases = vec![
+            (Decimal32(Some(2400), 9, 2), Decimal32(Some(2401), 9, 2)),
+            (Decimal64(Some(2400), 18, 2), Decimal64(Some(2401), 18, 2)),
+            (Decimal128(Some(2400), 15, 2), Decimal128(Some(2401), 15, 2)),
+            (
+                Decimal256(Some(i256::from(2400)), 40, 2),
+                Decimal256(Some(i256::from(2401)), 40, 2),
+            ),
+            (Decimal128(Some(-1), 3, 2), Decimal128(Some(0), 3, 2)),
+        ];
+        for (value, next) in cases {
+            assert_eq!(next_value(value.clone()), next);
+            assert_eq!(prev_value(next), value);
+        }
+
+        // Values at the extremes of their precision (e.g. -9.99 and 9.99 for
+        // precision 3, scale 2) become unbounded:
+        let d128_max = MAX_DECIMAL128_FOR_EACH_PRECISION[38];
+        let d128_min = MIN_DECIMAL128_FOR_EACH_PRECISION[38];
+        let cases = vec![
+            (
+                Decimal32(Some(-999), 3, 2),
+                Decimal32(Some(999), 3, 2),
+                Decimal32(Some(-998), 3, 2),
+                Decimal32(Some(998), 3, 2),
+                Decimal32(None, 3, 2),
+            ),
+            (
+                Decimal64(Some(-999), 3, 2),
+                Decimal64(Some(999), 3, 2),
+                Decimal64(Some(-998), 3, 2),
+                Decimal64(Some(998), 3, 2),
+                Decimal64(None, 3, 2),
+            ),
+            (
+                Decimal128(Some(-999), 3, 2),
+                Decimal128(Some(999), 3, 2),
+                Decimal128(Some(-998), 3, 2),
+                Decimal128(Some(998), 3, 2),
+                Decimal128(None, 3, 2),
+            ),
+            (
+                Decimal256(Some(i256::from(-999)), 3, 2),
+                Decimal256(Some(i256::from(999)), 3, 2),
+                Decimal256(Some(i256::from(-998)), 3, 2),
+                Decimal256(Some(i256::from(998)), 3, 2),
+                Decimal256(None, 3, 2),
+            ),
+            (
+                Decimal128(Some(d128_min), 38, 0),
+                Decimal128(Some(d128_max), 38, 0),
+                Decimal128(Some(d128_min + 1), 38, 0),
+                Decimal128(Some(d128_max - 1), 38, 0),
+                Decimal128(None, 38, 0),
+            ),
+        ];
+        for (min, max, after_min, before_max, inf) in cases {
+            assert_eq!(next_value(max.clone()), inf);
+            assert_eq!(prev_value(max), before_max);
+
+            assert_eq!(prev_value(min.clone()), inf);
+            assert_eq!(next_value(min), after_min);
+
+            assert_eq!(next_value(inf.clone()), inf);
+            assert_eq!(prev_value(inf.clone()), inf);
+        }
+    }
+
+    #[test]
+    fn test_satisfy_strict_comparison_decimal() -> Result<()> {
+        use ScalarValue::*;
+
+        // x in [0.00, 50.00], constraint 24.00 > x tightens x to [0.00, 23.99]:
+        let x =
+            Interval::try_new(Decimal128(Some(0), 15, 2), Decimal128(Some(5000), 15, 2))?;
+        let literal = Interval::try_new(
+            Decimal128(Some(2400), 15, 2),
+            Decimal128(Some(2400), 15, 2),
+        )?;
+        let (_, x_lt) = satisfy_greater(&literal, &x, true)?.unwrap();
+        assert_eq!(
+            x_lt,
+            Interval::try_new(Decimal128(Some(0), 15, 2), Decimal128(Some(2399), 15, 2))?
+        );
+
+        // Constraint x > 24.00 tightens x to [24.01, 50.00]:
+        let (x_gt, _) = satisfy_greater(&x, &literal, true)?.unwrap();
+        assert_eq!(
+            x_gt,
+            Interval::try_new(
+                Decimal128(Some(2401), 15, 2),
+                Decimal128(Some(5000), 15, 2),
+            )?
+        );
+
+        // Non-strict comparisons keep the closed bound:
+        let (_, x_le) = satisfy_greater(&literal, &x, false)?.unwrap();
+        assert_eq!(
+            x_le,
+            Interval::try_new(Decimal128(Some(0), 15, 2), Decimal128(Some(2400), 15, 2))?
+        );
+
+        // A strict bound at the precision's extreme conservatively becomes
+        // unbounded instead of stepping past it (x > 9.99 for Decimal128(3, 2)):
+        let x = Interval::make_unbounded(&DataType::Decimal128(3, 2))?;
+        let max =
+            Interval::try_new(Decimal128(Some(999), 3, 2), Decimal128(Some(999), 3, 2))?;
+        let (x_gt, _) = satisfy_greater(&x, &max, true)?.unwrap();
+        assert_eq!(x_gt, Interval::make_unbounded(&DataType::Decimal128(3, 2))?);
 
         Ok(())
     }
@@ -3227,6 +3927,31 @@ mod tests {
                 ScalarValue::Float64(Some(next_up(100.))),
                 false,
             ),
+            // These bounds used to lose their fraction, putting 1 inside them
+            (
+                Interval::try_new(
+                    ScalarValue::Decimal32(Some(150), 9, 2),
+                    ScalarValue::Decimal32(Some(250), 9, 2),
+                )?,
+                ScalarValue::Int64(Some(1)),
+                false,
+            ),
+            (
+                Interval::try_new(
+                    ScalarValue::Decimal32(Some(150), 9, 2),
+                    ScalarValue::Decimal32(Some(250), 9, 2),
+                )?,
+                ScalarValue::Int64(Some(2)),
+                true,
+            ),
+            (
+                Interval::try_new(
+                    ScalarValue::Decimal32(Some(150), 9, 2),
+                    ScalarValue::Decimal32(Some(250), 9, 2),
+                )?,
+                ScalarValue::Int64(Some(3)),
+                false,
+            ),
         ];
 
         for (interval, value, expected) in possible_cases {
@@ -3423,6 +4148,29 @@ mod tests {
     }
 
     #[test]
+    fn test_mul_zero_inclusive_overflow() -> Result<()> {
+        // Both operands contain zero. Overflow in either candidate endpoint
+        // must not be hidden by the other, finite candidate.
+        let cases = [
+            ((0_i8, 20_i8), (-3, 7), (Some(-60_i8), None)),
+            ((-20, 0), (-7, 3), (Some(-60), None)),
+            ((-20, 0), (-3, 7), (None, Some(60))),
+            ((0, 20), (-7, 3), (None, Some(60))),
+            ((-20, 20), (-7, 7), (None, None)),
+            ((-3, 3), (-7, 7), (Some(-21), Some(21))),
+            ((0, 0), (i8::MIN, i8::MAX), (Some(0), Some(0))),
+        ];
+        for ((lo, hi), (rlo, rhi), (expected_lo, expected_hi)) in cases {
+            let lhs = Interval::make(Some(lo), Some(hi))?;
+            let rhs = Interval::make(Some(rlo), Some(rhi))?;
+            let expected = Interval::make(expected_lo, expected_hi)?;
+            assert_eq!(lhs.mul(&rhs)?, expected, "{lhs:?} * {rhs:?}");
+            assert_eq!(rhs.mul(&lhs)?, expected, "{rhs:?} * {lhs:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_mul() -> Result<()> {
         let cases = vec![
             (
@@ -3586,8 +4334,122 @@ mod tests {
     }
 
     #[test]
+    fn test_div_small_integer_intervals_contain_runtime_results() -> Result<()> {
+        // Include zero at either endpoint, inside the range, and as a singleton.
+        for lo in -3_i64..=3 {
+            for hi in lo..=3 {
+                for rlo in -3_i64..=3 {
+                    for rhi in rlo..=3 {
+                        let lhs = Interval::make(Some(lo), Some(hi))?;
+                        let rhs = Interval::make(Some(rlo), Some(rhi))?;
+                        let result = lhs.div(&rhs)?;
+                        for a in lo..=hi {
+                            for b in rlo..=rhi {
+                                if b != 0 {
+                                    assert!(
+                                        result.contains_value(ScalarValue::Int64(
+                                            Some(a / b)
+                                        ))?,
+                                        "{lhs:?} / {rhs:?} = {result:?} excludes {a} / {b}",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_div() -> Result<()> {
         let cases = vec![
+            (
+                Interval::make(Some(-3_i64), Some(0_i64))?,
+                Interval::make(Some(-2_i64), Some(-1_i64))?,
+                Interval::make(Some(0_i64), Some(3_i64))?,
+            ),
+            (
+                Interval::make(Some(-3_i64), Some(0_i64))?,
+                Interval::make(Some(1_i64), Some(2_i64))?,
+                Interval::make(Some(-3_i64), Some(0_i64))?,
+            ),
+            (
+                Interval::make(Some(0_i64), Some(3_i64))?,
+                Interval::make(Some(-2_i64), Some(-1_i64))?,
+                Interval::make(Some(-3_i64), Some(0_i64))?,
+            ),
+            (
+                Interval::make(Some(0_i64), Some(3_i64))?,
+                Interval::make(Some(1_i64), Some(2_i64))?,
+                Interval::make(Some(0_i64), Some(3_i64))?,
+            ),
+            (
+                Interval::make(Some(-3_i64), Some(-1_i64))?,
+                Interval::make(Some(-3_i64), Some(0_i64))?,
+                Interval::make(Some(0_i64), None)?,
+            ),
+            (
+                Interval::make(Some(1_i64), Some(3_i64))?,
+                Interval::make(Some(-3_i64), Some(0_i64))?,
+                Interval::make(None, Some(0_i64))?,
+            ),
+            (
+                Interval::make(Some(-3_i64), Some(-1_i64))?,
+                Interval::make(Some(0_i64), Some(3_i64))?,
+                Interval::make(None, Some(0_i64))?,
+            ),
+            (
+                Interval::make(Some(1_i64), Some(3_i64))?,
+                Interval::make(Some(0_i64), Some(3_i64))?,
+                Interval::make(Some(0_i64), None)?,
+            ),
+            (
+                Interval::make(Some(-6_i64), Some(6_i64))?,
+                Interval::make(Some(-3_i64), Some(0_i64))?,
+                Interval::make::<i64>(None, None)?,
+            ),
+            (
+                Interval::make(Some(-6_i64), Some(6_i64))?,
+                Interval::make(Some(0_i64), Some(3_i64))?,
+                Interval::make::<i64>(None, None)?,
+            ),
+            (
+                Interval::make(Some(0_i64), Some(0_i64))?,
+                Interval::make(Some(0_i64), Some(0_i64))?,
+                Interval::make::<i64>(None, None)?,
+            ),
+            (
+                Interval::make(Some(0_u32), Some(0_u32))?,
+                Interval::make(Some(0_u32), Some(5_u32))?,
+                Interval::make(Some(0_u32), Some(0_u32))?,
+            ),
+            (
+                Interval::make(Some(0_u32), Some(0_u32))?,
+                Interval::make(Some(0_u32), Some(0_u32))?,
+                Interval::make::<u32>(None, None)?,
+            ),
+            (
+                Interval::make(Some(0_u32), Some(5_u32))?,
+                Interval::make(Some(0_u32), Some(5_u32))?,
+                Interval::make(Some(0_u32), None)?,
+            ),
+            (
+                Interval::make(Some(1_u32), Some(5_u32))?,
+                Interval::make(Some(0_u32), Some(5_u32))?,
+                Interval::make(Some(0_u32), None)?,
+            ),
+            (
+                Interval::make(Some(0_u64), Some(0_u64))?,
+                Interval::make(Some(0_u64), Some(5_u64))?,
+                Interval::make(Some(0_u64), Some(0_u64))?,
+            ),
+            (
+                Interval::make(Some(0_u64), Some(0_u64))?,
+                Interval::make(Some(0_u64), Some(0_u64))?,
+                Interval::make::<u64>(None, None)?,
+            ),
             (
                 Interval::make(Some(100_i64), Some(200_i64))?,
                 Interval::make(Some(1_i64), Some(2_i64))?,
@@ -3765,7 +4627,7 @@ mod tests {
             ),
         ];
         for case in cases {
-            let result = case.0.div(case.1)?;
+            let result = case.0.div(&case.1)?;
             if case.0.data_type().is_floating() {
                 assert!(
                     result.lower().is_null() && case.2.lower().is_null()
@@ -3776,9 +4638,137 @@ mod tests {
                         || result.upper().ge(case.2.upper())
                 );
             } else {
-                assert_eq!(result, case.2);
+                assert_eq!(result, case.2, "{:?} / {:?}", case.0, case.1);
             }
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_mul_div_mismatched_operand_types() -> Result<()> {
+        // Regression test: previously `Interval::div` and `Interval::mul`
+        // asserted that both operands had identical data types. That broke
+        // interval propagation for queries like `numeric / count(*)` where
+        // the operands end up as different `Decimal128` precisions/scales.
+        // Now both operations coerce to a common type via `BinaryTypeCoercer`.
+
+        // `Decimal128(38, 10)` / `Decimal128(20, 0)` — the shape produced when
+        // dividing an unqualified `NUMERIC` by an `Int64` (e.g. `count(*)`).
+        let lhs = Interval::try_new(
+            ScalarValue::Decimal128(Some(0), 38, 10),
+            ScalarValue::Decimal128(Some(100_000_000_000), 38, 10), // 10.0
+        )?;
+        let rhs = Interval::try_new(
+            ScalarValue::Decimal128(Some(1), 20, 0),
+            ScalarValue::Decimal128(Some(10), 20, 0),
+        )?;
+        let div_result = lhs.div(&rhs)?;
+        assert!(matches!(div_result.data_type(), DataType::Decimal128(_, _)));
+        let mul_result = lhs.mul(&rhs)?;
+        assert!(matches!(mul_result.data_type(), DataType::Decimal128(_, _)));
+
+        // Cross-type Decimal128 / Int64 also goes through coercion.
+        let int_rhs = Interval::make(Some(1_i64), Some(10_i64))?;
+        let div_int = lhs.div(&int_rhs)?;
+        assert!(matches!(div_int.data_type(), DataType::Decimal128(_, _)));
+        let mul_int = lhs.mul(&int_rhs)?;
+        assert!(matches!(mul_int.data_type(), DataType::Decimal128(_, _)));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_intersect_mismatched_decimal_types() -> Result<()> {
+        // Regression test: previously `Interval::intersect` asserted that both
+        // operands had identical data types. Now it coerces via
+        // `comparison_coercion`, which for `Decimal128(38, 10)` and
+        // `Decimal128(20, 0)` produces `Decimal128(38, 10)`.
+
+        // Overlapping intervals: [0.0, 10.0] ∩ [5, 20] = [5.0, 10.0]
+        let lhs = Interval::try_new(
+            ScalarValue::Decimal128(Some(0), 38, 10),
+            ScalarValue::Decimal128(Some(100_000_000_000), 38, 10), // 10.0
+        )?;
+        let rhs = Interval::try_new(
+            ScalarValue::Decimal128(Some(5), 20, 0),
+            ScalarValue::Decimal128(Some(20), 20, 0),
+        )?;
+        let intersected = lhs.intersect(&rhs)?.expect("intervals overlap");
+        let expected = Interval::try_new(
+            ScalarValue::Decimal128(Some(50_000_000_000), 38, 10), // 5.0
+            ScalarValue::Decimal128(Some(100_000_000_000), 38, 10), // 10.0
+        )?;
+        assert_eq!(intersected, expected);
+        assert_eq!(intersected.data_type(), DataType::Decimal128(38, 10));
+
+        // Disjoint intervals across mismatched precisions: [0.0, 3.0] ∩ [5, 20] = ∅
+        let lhs_disjoint = Interval::try_new(
+            ScalarValue::Decimal128(Some(0), 38, 10),
+            ScalarValue::Decimal128(Some(30_000_000_000), 38, 10), // 3.0
+        )?;
+        assert_eq!(lhs_disjoint.intersect(&rhs)?, None);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_union_mismatched_decimal_types() -> Result<()> {
+        // [0.0, 3.0] ∪ [5, 20] (mismatched precision/scale) = [0.0, 20.0]
+        let lhs = Interval::try_new(
+            ScalarValue::Decimal128(Some(0), 38, 10),
+            ScalarValue::Decimal128(Some(30_000_000_000), 38, 10), // 3.0
+        )?;
+        let rhs = Interval::try_new(
+            ScalarValue::Decimal128(Some(5), 20, 0),
+            ScalarValue::Decimal128(Some(20), 20, 0),
+        )?;
+        let unioned = lhs.union(&rhs)?;
+        let expected = Interval::try_new(
+            ScalarValue::Decimal128(Some(0), 38, 10),
+            ScalarValue::Decimal128(Some(200_000_000_000), 38, 10), // 20.0
+        )?;
+        assert_eq!(unioned, expected);
+        assert_eq!(unioned.data_type(), DataType::Decimal128(38, 10));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_contains_mismatched_decimal_types() -> Result<()> {
+        // `contains` should return TRUE when the lhs is a strict superset of
+        // rhs after coercion, TRUE_OR_FALSE when they merely overlap, and
+        // FALSE when they are disjoint — even with mismatched Decimal128
+        // precision/scale.
+        let rhs = Interval::try_new(
+            ScalarValue::Decimal128(Some(5), 20, 0),
+            ScalarValue::Decimal128(Some(10), 20, 0),
+        )?;
+
+        // Superset: [0.0, 20.0] ⊇ [5, 10] → TRUE
+        let superset = Interval::try_new(
+            ScalarValue::Decimal128(Some(0), 38, 10),
+            ScalarValue::Decimal128(Some(200_000_000_000), 38, 10), // 20.0
+        )?;
+        assert_eq!(superset.contains(&rhs)?, Interval::TRUE);
+
+        // Overlap (not superset): [0.0, 7.0] ∩ [5, 10] = [5.0, 7.0] → TRUE_OR_FALSE
+        let overlap = Interval::try_new(
+            ScalarValue::Decimal128(Some(0), 38, 10),
+            ScalarValue::Decimal128(Some(70_000_000_000), 38, 10), // 7.0
+        )?;
+        assert_eq!(overlap.contains(&rhs)?, Interval::TRUE_OR_FALSE);
+
+        // Disjoint: [0.0, 3.0] ∩ [5, 10] = ∅ → FALSE
+        let disjoint = Interval::try_new(
+            ScalarValue::Decimal128(Some(0), 38, 10),
+            ScalarValue::Decimal128(Some(30_000_000_000), 38, 10), // 3.0
+        )?;
+        assert_eq!(disjoint.contains(&rhs)?, Interval::FALSE);
+
+        // Cross-type with Int64: [0.0, 20.0] ⊇ [5, 10] → TRUE
+        let int_rhs = Interval::make(Some(5_i64), Some(10_i64))?;
+        assert_eq!(superset.contains(&int_rhs)?, Interval::TRUE);
 
         Ok(())
     }
@@ -3846,6 +4836,24 @@ mod tests {
             result,
             ScalarValue::Decimal128(Some(99999999999999999999999999999999999999), 38, 35)
         );
+
+        // Test Decimal32/Decimal64 underflow handling:
+        let op = Operator::Minus;
+        let dt = DataType::Decimal32(3, 2);
+        let lhs = ScalarValue::Decimal32(Some(-999), 3, 2);
+        let rhs = ScalarValue::Decimal32(Some(1), 3, 2);
+        let result = handle_overflow::<true>(&dt, op, &lhs, &rhs);
+        assert_eq!(result, ScalarValue::Decimal32(Some(-999), 3, 2));
+        let result = handle_overflow::<false>(&dt, op, &lhs, &rhs);
+        assert_eq!(result, ScalarValue::Decimal32(None, 3, 2));
+
+        let dt = DataType::Decimal64(3, 2);
+        let lhs = ScalarValue::Decimal64(Some(-999), 3, 2);
+        let rhs = ScalarValue::Decimal64(Some(1), 3, 2);
+        let result = handle_overflow::<true>(&dt, op, &lhs, &rhs);
+        assert_eq!(result, ScalarValue::Decimal64(Some(-999), 3, 2));
+        let result = handle_overflow::<false>(&dt, op, &lhs, &rhs);
+        assert_eq!(result, ScalarValue::Decimal64(None, 3, 2));
 
         Ok(())
     }
@@ -3952,6 +4960,53 @@ mod tests {
         )?;
         assert_eq!(interval.cardinality().unwrap(), 2);
 
+        // Temporal types
+        let interval = Interval::try_new(
+            ScalarValue::Date32(Some(0)),
+            ScalarValue::Date32(Some(10)),
+        )?;
+        assert_eq!(interval.cardinality().unwrap(), 11);
+
+        let interval = Interval::try_new(
+            ScalarValue::Date64(Some(1000)),
+            ScalarValue::Date64(Some(5000)),
+        )?;
+        assert_eq!(interval.cardinality().unwrap(), 4001);
+
+        let interval = Interval::try_new(
+            ScalarValue::TimestampSecond(Some(100), None),
+            ScalarValue::TimestampSecond(Some(200), None),
+        )?;
+        assert_eq!(interval.cardinality().unwrap(), 101);
+
+        let interval = Interval::try_new(
+            ScalarValue::TimestampNanosecond(Some(1_000_000_000), None),
+            ScalarValue::TimestampNanosecond(Some(2_000_000_000), None),
+        )?;
+        assert_eq!(interval.cardinality().unwrap(), 1_000_000_001);
+
+        // Decimal types
+        let interval = Interval::try_new(
+            ScalarValue::Decimal128(Some(100), 10, 2),
+            ScalarValue::Decimal128(Some(110), 10, 2),
+        )?;
+        assert_eq!(interval.cardinality().unwrap(), 11);
+        Ok(())
+    }
+
+    #[test]
+    fn test_cardinality_full_integer_range_does_not_overflow() -> Result<()> {
+        let interval = Interval::try_new(
+            ScalarValue::Int64(Some(i64::MIN)),
+            ScalarValue::Int64(Some(i64::MAX)),
+        )?;
+        assert_eq!(interval.cardinality(), None);
+
+        let interval = Interval::try_new(
+            ScalarValue::UInt64(Some(0)),
+            ScalarValue::UInt64(Some(u64::MAX)),
+        )?;
+        assert_eq!(interval.cardinality(), None);
         Ok(())
     }
 
@@ -4218,12 +5273,8 @@ mod tests {
     }
 
     macro_rules! capture_mode_change {
-        ($TYPE:ty) => {
-            paste::item! {
-                capture_mode_change_helper!([<capture_mode_change_ $TYPE>],
-                                            [<create_interval_ $TYPE>],
-                                            $TYPE);
-            }
+        ($TYPE:ty, $TEST_FN_NAME:ident, $CREATE_FN_NAME:ident) => {
+            capture_mode_change_helper!($TEST_FN_NAME, $CREATE_FN_NAME, $TYPE);
         };
     }
 
@@ -4251,8 +5302,8 @@ mod tests {
         };
     }
 
-    capture_mode_change!(f32);
-    capture_mode_change!(f64);
+    capture_mode_change!(f32, capture_mode_change_f32, create_interval_f32);
+    capture_mode_change!(f64, capture_mode_change_f64, create_interval_f64);
 
     #[cfg(all(
         any(target_arch = "x86_64", target_arch = "aarch64"),
@@ -4581,7 +5632,7 @@ mod tests {
         ];
 
         for case in cases {
-            assert_eq!(case.0.not().unwrap(), case.1, "Failed for NOT {}", case.0,);
+            assert_eq!(case.0.not().unwrap(), case.1, "Failed for NOT {}", case.0);
         }
         Ok(())
     }
@@ -4602,7 +5653,7 @@ mod tests {
 
         for (interval, expected) in test_cases {
             let result = interval.is_certainly_true();
-            assert_eq!(result, expected, "Failed for interval: {interval}",);
+            assert_eq!(result, expected, "Failed for interval: {interval}");
         }
     }
 
@@ -4622,7 +5673,7 @@ mod tests {
 
         for (interval, expected) in test_cases {
             let result = interval.is_true().unwrap();
-            assert_eq!(result, expected, "Failed for interval: {interval}",);
+            assert_eq!(result, expected, "Failed for interval: {interval}");
         }
     }
 
@@ -4642,7 +5693,7 @@ mod tests {
 
         for (interval, expected) in test_cases {
             let result = interval.is_certainly_false();
-            assert_eq!(result, expected, "Failed for interval: {interval}",);
+            assert_eq!(result, expected, "Failed for interval: {interval}");
         }
     }
 
@@ -4662,7 +5713,7 @@ mod tests {
 
         for (interval, expected) in test_cases {
             let result = interval.is_false().unwrap();
-            assert_eq!(result, expected, "Failed for interval: {interval}",);
+            assert_eq!(result, expected, "Failed for interval: {interval}");
         }
     }
 
@@ -4682,7 +5733,7 @@ mod tests {
 
         for (interval, expected) in test_cases {
             let result = interval.is_certainly_unknown();
-            assert_eq!(result, expected, "Failed for interval: {interval}",);
+            assert_eq!(result, expected, "Failed for interval: {interval}");
         }
     }
 
@@ -4702,7 +5753,7 @@ mod tests {
 
         for (interval, expected) in test_cases {
             let result = interval.is_unknown().unwrap();
-            assert_eq!(result, expected, "Failed for interval: {interval}",);
+            assert_eq!(result, expected, "Failed for interval: {interval}");
         }
     }
 

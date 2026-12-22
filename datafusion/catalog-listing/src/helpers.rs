@@ -1,37 +1,28 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Helper functions for the table implementation
 
-use std::mem;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use datafusion_catalog::Session;
-use datafusion_common::{HashMap, Result, ScalarValue, assert_or_internal_err};
-use datafusion_datasource::ListingTableUrl;
+use datafusion_common::{
+    HashMap, Result, ScalarValue, TableReference, assert_or_internal_err, internal_err,
+    plan_err,
+};
 use datafusion_datasource::PartitionedFile;
+use datafusion_datasource::{FileExtensions, ListingTableUrl};
 use datafusion_expr::{BinaryExpr, Operator, lit, utils};
 
 use arrow::{
-    array::AsArray,
-    datatypes::{DataType, Field},
+    array::{Array, AsArray},
+    datatypes::{DataType, Field, Metadata},
     record_batch::RecordBatch,
 };
 use datafusion_expr::execution_props::ExecutionProps;
+use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use futures::stream::FuturesUnordered;
 use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use log::{debug, trace};
@@ -42,6 +33,10 @@ use datafusion_expr::{Expr, Volatility};
 use datafusion_physical_expr::create_physical_expr;
 use object_store::path::Path;
 use object_store::{ObjectMeta, ObjectStore};
+use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
+
+const PARTITION_VALUE_ENCODE_SET: &AsciiSet =
+    &CONTROLS.add(b' ').add(b'%').add(b'/').add(b'?').add(b'#');
 
 /// Check whether the given expression can be resolved using only the columns `col_names`.
 /// This means that if this function returns true:
@@ -85,12 +80,26 @@ pub fn expr_applicable_for_cols(col_names: &[&str], expr: &Expr) -> bool {
         | Expr::ScalarSubquery(_)
         | Expr::SetComparison(_)
         | Expr::GroupingSet(_)
-        | Expr::Case(_) => Ok(TreeNodeRecursion::Continue),
+        | Expr::Case(_)
+        | Expr::Lambda(_)
+        | Expr::LambdaVariable(_) => Ok(TreeNodeRecursion::Continue),
 
         Expr::ScalarFunction(scalar_function) => {
             match scalar_function.func.signature().volatility {
                 Volatility::Immutable => Ok(TreeNodeRecursion::Continue),
                 // TODO: Stable functions could be `applicable`, but that would require access to the context
+                // https://github.com/apache/datafusion/issues/21690
+                Volatility::Stable | Volatility::Volatile => {
+                    is_applicable = false;
+                    Ok(TreeNodeRecursion::Stop)
+                }
+            }
+        }
+        Expr::HigherOrderFunction(hof) => {
+            match hof.func.signature().volatility {
+                Volatility::Immutable => Ok(TreeNodeRecursion::Continue),
+                // TODO: Stable functions could be `applicable`, but that would require access to the context
+                // https://github.com/apache/datafusion/issues/21690
                 Volatility::Stable | Volatility::Volatile => {
                     is_applicable = false;
                     Ok(TreeNodeRecursion::Stop)
@@ -102,11 +111,9 @@ pub fn expr_applicable_for_cols(col_names: &[&str], expr: &Expr) -> bool {
         // - AGGREGATE and WINDOW should not end up in filter conditions, except maybe in some edge cases
         // - Can `Wildcard` be considered as a `Literal`?
         // - ScalarVariable could be `applicable`, but that would require access to the context
-        // TODO: remove the next line after `Expr::Wildcard` is removed
-        #[expect(deprecated)]
+        //   https://github.com/apache/datafusion/issues/21690
         Expr::AggregateFunction { .. }
         | Expr::WindowFunction { .. }
-        | Expr::Wildcard { .. }
         | Expr::Unnest { .. }
         | Expr::Placeholder(_) => {
             is_applicable = false;
@@ -119,41 +126,6 @@ pub fn expr_applicable_for_cols(col_names: &[&str], expr: &Expr) -> bool {
 
 /// The maximum number of concurrent listing requests
 const CONCURRENCY_LIMIT: usize = 100;
-
-/// Partition the list of files into `n` groups
-#[deprecated(since = "47.0.0", note = "use `FileGroup::split_files` instead")]
-pub fn split_files(
-    mut partitioned_files: Vec<PartitionedFile>,
-    n: usize,
-) -> Vec<Vec<PartitionedFile>> {
-    if partitioned_files.is_empty() {
-        return vec![];
-    }
-
-    // ObjectStore::list does not guarantee any consistent order and for some
-    // implementations such as LocalFileSystem, it may be inconsistent. Thus
-    // Sort files by path to ensure consistent plans when run more than once.
-    partitioned_files.sort_by(|a, b| a.path().cmp(b.path()));
-
-    // effectively this is div with rounding up instead of truncating
-    let chunk_size = partitioned_files.len().div_ceil(n);
-    let mut chunks = Vec::with_capacity(n);
-    let mut current_chunk = Vec::with_capacity(chunk_size);
-    for file in partitioned_files.drain(..) {
-        current_chunk.push(file);
-        if current_chunk.len() == chunk_size {
-            let full_chunk =
-                mem::replace(&mut current_chunk, Vec::with_capacity(chunk_size));
-            chunks.push(full_chunk);
-        }
-    }
-
-    if !current_chunk.is_empty() {
-        chunks.push(current_chunk)
-    }
-
-    chunks
-}
 
 #[derive(Debug)]
 pub struct Partition {
@@ -252,14 +224,15 @@ fn populate_partition_values<'a>(
         match op {
             Operator::Eq => match (left.as_ref(), right.as_ref()) {
                 (Expr::Column(Column { name, .. }), Expr::Literal(val, _))
-                | (Expr::Literal(val, _), Expr::Column(Column { name, .. })) => {
+                | (Expr::Literal(val, _), Expr::Column(Column { name, .. }))
                     if partition_values
                         .insert(name, PartitionValue::Single(val.to_string()))
-                        .is_some()
-                    {
-                        partition_values.insert(name, PartitionValue::Multi);
-                    }
+                        .is_some() =>
+                {
+                    partition_values.insert(name, PartitionValue::Multi);
                 }
+                (Expr::Column(Column { .. }), Expr::Literal(_, _))
+                | (Expr::Literal(_, _), Expr::Column(Column { .. })) => {}
                 _ => {}
             },
             Operator::And => {
@@ -284,13 +257,22 @@ pub fn evaluate_partition_prefix<'a>(
         return None;
     }
 
-    let mut parts = vec![];
+    let mut parts = Vec::with_capacity(partition_cols.len());
     for (p, _) in partition_cols {
         match partition_values.get(p.as_str()) {
             Some(PartitionValue::Single(val)) => {
                 // if a partition only has a single literal value, then it can be added to the
                 // prefix
-                parts.push(format!("{p}={val}"));
+                let encoded = encode_partition_value(val);
+                if encoded != val.as_str() {
+                    // The same decoded value can be represented by both raw and
+                    // percent-encoded partition directories. Prefix pruning is
+                    // an optimization, so stop before this partition rather
+                    // than listing only one spelling and potentially skipping
+                    // valid rows.
+                    break;
+                }
+                parts.push(format!("{p}={encoded}"));
             }
             _ => {
                 // break on the first unconstrainted partition to create a common prefix
@@ -307,7 +289,11 @@ pub fn evaluate_partition_prefix<'a>(
     }
 }
 
-fn filter_partitions(
+fn encode_partition_value(value: &str) -> Cow<'_, str> {
+    utf8_percent_encode(value, PARTITION_VALUE_ENCODE_SET).into()
+}
+
+pub fn filter_partitioned_file(
     pf: PartitionedFile,
     filters: &[Expr],
     df_schema: &DFSchema,
@@ -328,39 +314,68 @@ fn filter_partitions(
 
     let filter = utils::conjunction(filters.iter().cloned()).unwrap_or_else(|| lit(true));
     let props = ExecutionProps::new();
-    let expr = create_physical_expr(&filter, df_schema, &props)?;
+    let expr = create_physical_expr(
+        &filter,
+        df_schema,
+        &props,
+        &PhysicalPlanningContext::default(),
+    )?;
 
     // Since we're only operating on a single file, our batch and resulting "array" holds only one
-    // value indicating if the input file matches the provided filters
+    // value indicating if the input file matches the provided filters. A NULL is not a match:
+    // a null partition value makes that reachable, as `part = 1` is NULL for a null partition.
     let matches = expr.evaluate(&batch)?.into_array(1)?;
-    if matches.as_boolean().value(0) {
+    let matches = matches.as_boolean();
+    if matches.is_valid(0) && matches.value(0) {
         return Ok(Some(pf));
     }
 
     Ok(None)
 }
 
+/// Returns `Ok(None)` when the file is not inside a valid partition path
+/// (e.g. a stale file in the table root directory), as there is no value to
+/// assign for non-partitioned files.
+///
+/// A partition directory named `null_partition_name` is read as NULL; see
+/// [`ExecutionOptions::listing_table_hive_default_partition_name`].
+///
+/// [`ExecutionOptions::listing_table_hive_default_partition_name`]: datafusion_common::config::ExecutionOptions::listing_table_hive_default_partition_name
 fn try_into_partitioned_file(
     object_meta: ObjectMeta,
     partition_cols: &[(String, DataType)],
     table_path: &ListingTableUrl,
-) -> Result<PartitionedFile> {
+    null_partition_name: &str,
+    strict: bool,
+) -> Result<Option<PartitionedFile>> {
+    if strict {
+        check_partition_directories(table_path, &object_meta.location, partition_cols)?;
+    }
+
     let cols = partition_cols.iter().map(|(name, _)| name.as_str());
     let parsed = parse_partitions_for_path(table_path, &object_meta.location, cols);
 
+    let Some(parsed) = parsed else {
+        // parse_partitions_for_path already logs a debug message
+        return Ok(None);
+    };
+
     let partition_values = parsed
         .into_iter()
-        .flatten()
         .zip(partition_cols)
         .map(|(parsed, (_, datatype))| {
-            ScalarValue::try_from_string(parsed.to_string(), datatype)
+            if !null_partition_name.is_empty() && parsed == null_partition_name {
+                return ScalarValue::try_new_null(datatype);
+            }
+            ScalarValue::try_from_string(parsed.into_owned(), datatype)
         })
         .collect::<Result<Vec<_>>>()?;
 
     let mut pf: PartitionedFile = object_meta.into();
     pf.partition_values = partition_values;
+    pf.table_reference.clone_from(table_path.get_table_ref());
 
-    Ok(pf)
+    Ok(Some(pf))
 }
 
 /// Discover the partitions on the given path and prune out files
@@ -375,6 +390,10 @@ pub async fn pruned_partition_list<'a>(
     file_extension: &'a str,
     partition_cols: &'a [(String, DataType)],
 ) -> Result<BoxStream<'a, Result<PartitionedFile>>> {
+    let strict = ctx
+        .config_options()
+        .execution
+        .listing_table_strict_partitions;
     let prefix = if !partition_cols.is_empty() {
         evaluate_partition_prefix(partition_cols, filters)
     } else {
@@ -393,47 +412,177 @@ pub async fn pruned_partition_list<'a>(
             table_path
         );
 
-        // if no partition col => simply list all the files
-        Ok(objects.map_ok(|object_meta| object_meta.into()).boxed())
+        // if no partition col => list all the files
+        Ok(objects
+            .try_filter_map(move |object_meta| {
+                let checked = if strict {
+                    check_partition_directories(
+                        table_path,
+                        &object_meta.location,
+                        partition_cols,
+                    )
+                } else {
+                    Ok(())
+                };
+                futures::future::ready(checked.and_then(|()| {
+                    object_meta_to_partitioned_file(
+                        object_meta,
+                        table_path.get_table_ref().as_ref(),
+                    )
+                }))
+            })
+            .boxed())
     } else {
         let df_schema = DFSchema::from_unqualified_fields(
             partition_cols
                 .iter()
                 .map(|(n, d)| Field::new(n, d.clone(), true))
                 .collect(),
-            Default::default(),
+            Metadata::new(),
         )?;
 
+        let null_partition_name = ctx
+            .config_options()
+            .execution
+            .listing_table_hive_default_partition_name
+            .as_str();
+
         Ok(objects
-            .map_ok(|object_meta| {
-                try_into_partitioned_file(object_meta, partition_cols, table_path)
+            .try_filter_map(move |object_meta| {
+                futures::future::ready(try_into_partitioned_file(
+                    object_meta,
+                    partition_cols,
+                    table_path,
+                    null_partition_name,
+                    strict,
+                ))
             })
             .try_filter_map(move |pf| {
-                futures::future::ready(
-                    pf.and_then(|pf| filter_partitions(pf, filters, &df_schema)),
-                )
+                futures::future::ready(filter_partitioned_file(pf, filters, &df_schema))
             })
             .boxed())
     }
 }
 
+fn check_partition_directories(
+    table_path: &ListingTableUrl,
+    file_path: &Path,
+    partition_cols: &[(String, DataType)],
+) -> Result<()> {
+    let Some(segments) = table_path.strip_prefix(file_path) else {
+        return internal_err!(
+            "File '{file_path}' is not under table path '{table_path}'"
+        );
+    };
+    let mut dirs: Vec<&str> = segments.collect();
+    dirs.pop();
+    let mut dirs = dirs.into_iter();
+    for (col, _) in partition_cols {
+        let reason = match dirs.next() {
+            Some(dir) if partition_dir_value(dir, col).is_some() => {
+                continue;
+            }
+            Some(dir) => {
+                format!("directory '{dir}' does not match partition column '{col}'")
+            }
+            None => format!("it is not under a directory for partition column '{col}'"),
+        };
+        return strict_partitions_err(table_path, file_path, partition_cols, &reason);
+    }
+    match dirs.find(|d| d.contains('=')) {
+        Some(dir) => strict_partitions_err(
+            table_path,
+            file_path,
+            partition_cols,
+            &format!("directory '{dir}' is not a declared partition column"),
+        ),
+        None => Ok(()),
+    }
+}
+
+fn strict_partitions_err<T>(
+    table_path: &ListingTableUrl,
+    file_path: &Path,
+    partition_cols: &[(String, DataType)],
+    reason: &str,
+) -> Result<T> {
+    let cols: Vec<&str> = partition_cols
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    plan_err!(
+        "File '{file_path}' in table '{table_path}' does not match partition columns {cols:?}: {reason}. \
+        Set datafusion.execution.listing_table_strict_partitions = false to skip such files"
+    )
+}
+
+/// Returns the raw value of `dir` if it is the `col=value` directory for `col`.
+///
+/// `col` may itself contain `=`, so this must not split `dir` at its first `=`.
+pub(crate) fn partition_dir_value<'a>(dir: &'a str, col: &str) -> Option<&'a str> {
+    dir.strip_prefix(col)?.strip_prefix('=')
+}
+
+fn object_meta_to_partitioned_file(
+    object_meta: ObjectMeta,
+    table_ref: Option<&TableReference>,
+) -> Result<Option<PartitionedFile>> {
+    Ok(Some(PartitionedFile {
+        object_meta,
+        arrow_schema: None,
+        partition_values: vec![],
+        range: None,
+        statistics: None,
+        ordering: None,
+        extensions: FileExtensions::new(),
+        metadata_size_hint: None,
+        table_reference: table_ref.cloned(),
+    }))
+}
+
 /// Extract the partition values for the given `file_path` (in the given `table_path`)
-/// associated to the partitions defined by `table_partition_cols`
+/// associated to the partitions defined by `table_partition_cols`.
+///
+/// Partition values are percent-decoded to match Hive-style object-store paths
+/// that encode special characters in path segments.
+///
+/// The final path component is always treated as a filename, even if it contains
+/// `=`. Each requested partition column must match a `name=value` directory in
+/// order; this returns `None` if any of those directories is missing or mismatched,
+/// or if `file_path` is outside `table_path`.
+///
+/// For example, columns `year` and `month` match `year=2024/month=01/data.parquet`,
+/// but not `year=2024/month=01.parquet`: the latter is missing the month directory.
+/// A `key=value` filename inside a complete partition path remains valid.
 pub fn parse_partitions_for_path<'a, I>(
     table_path: &ListingTableUrl,
     file_path: &'a Path,
     table_partition_cols: I,
-) -> Option<Vec<&'a str>>
+) -> Option<Vec<Cow<'a, str>>>
 where
     I: IntoIterator<Item = &'a str>,
 {
-    let subpath = table_path.strip_prefix(file_path)?;
+    let mut subpath = table_path.strip_prefix(file_path)?.peekable();
 
     let mut part_values = vec![];
-    for (part, expected_partition) in subpath.zip(table_partition_cols) {
-        match part.split_once('=') {
-            Some((name, val)) if name == expected_partition => part_values.push(val),
-            _ => {
+    for expected_partition in table_partition_cols {
+        let part = subpath.next()?;
+        // A partition value must come from a directory, never the filename.
+        if subpath.peek().is_none() {
+            debug!(
+                "Ignoring file: file_path='{file_path}', table_path='{table_path}', missing partition directory '{expected_partition}'",
+            );
+            return None;
+        }
+        match partition_dir_value(part, expected_partition) {
+            Some(val) => {
+                // Preserve the original value if percent-decoding produces invalid UTF-8.
+                let decoded = percent_decode_str(val)
+                    .decode_utf8()
+                    .unwrap_or(Cow::Borrowed(val));
+                part_values.push(decoded);
+            }
+            None => {
                 debug!(
                     "Ignoring file: file_path='{file_path}', table_path='{table_path}', part='{part}', partition_col='{expected_partition}'",
                 );
@@ -458,11 +607,12 @@ pub fn describe_partition(partition: &Partition) -> (&str, usize, Vec<&str>) {
 
 #[cfg(test)]
 mod tests {
+    use datafusion_common::config::HIVE_DEFAULT_PARTITION_NAME;
     use datafusion_datasource::file_groups::FileGroup;
     use std::ops::Not;
 
     use super::*;
-    use datafusion_expr::{Expr, case, col, lit};
+    use datafusion_expr::{case, col};
 
     #[test]
     fn test_split_files() {
@@ -506,9 +656,21 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_partitions_for_path_with_too_few_directories() {
+        assert_eq!(
+            None,
+            parse_partitions_for_path(
+                &ListingTableUrl::parse("file:///bucket/mytable").unwrap(),
+                &Path::from("bucket/mytable/mypartition=v1/otherpartition=v2.csv"),
+                vec!["mypartition", "otherpartition", "thirdpartition"]
+            )
+        );
+    }
+
+    #[test]
     fn test_parse_partitions_for_path() {
         assert_eq!(
-            Some(vec![]),
+            Some(vec![] as Vec<Cow<'_, str>>),
             parse_partitions_for_path(
                 &ListingTableUrl::parse("file:///bucket/mytable").unwrap(),
                 &Path::from("bucket/mytable/file.csv"),
@@ -532,7 +694,7 @@ mod tests {
             )
         );
         assert_eq!(
-            Some(vec!["v1"]),
+            Some(vec![Cow::Borrowed("v1")]),
             parse_partitions_for_path(
                 &ListingTableUrl::parse("file:///bucket/mytable").unwrap(),
                 &Path::from("bucket/mytable/mypartition=v1/file.csv"),
@@ -540,11 +702,87 @@ mod tests {
             )
         );
         assert_eq!(
-            Some(vec!["v1"]),
+            None,
+            parse_partitions_for_path(
+                &ListingTableUrl::parse("file:///bucket/mytable").unwrap(),
+                &Path::from("bucket/mytable/mypartition=v1.csv"),
+                vec!["mypartition"]
+            )
+        );
+        assert_eq!(
+            None,
+            parse_partitions_for_path(
+                &ListingTableUrl::parse("file:///bucket/mytable").unwrap(),
+                &Path::from("bucket/mytable/mypartition=v1/otherpartition=v2.csv"),
+                vec!["mypartition", "otherpartition"]
+            )
+        );
+        assert_eq!(
+            Some(vec![Cow::Borrowed("v1")]),
+            parse_partitions_for_path(
+                &ListingTableUrl::parse("file:///bucket/mytable").unwrap(),
+                &Path::from("bucket/mytable/mypartition=v1/mypartition=ignored.csv"),
+                vec!["mypartition"]
+            )
+        );
+        for (path, column, expected) in [
+            (
+                "bucket/mytable/mypartition=v%2F1/file.csv",
+                "mypartition",
+                "v/1",
+            ),
+            (
+                "bucket/mytable/name=John%20Doe/file.csv",
+                "name",
+                "John Doe",
+            ),
+            (
+                "bucket/mytable/mypartition=test%20dir%2Ffile/file.csv",
+                "mypartition",
+                "test dir/file",
+            ),
+            (
+                "bucket/mytable/mypartition=%C3%A9/file.csv",
+                "mypartition",
+                "é",
+            ),
+            (
+                "bucket/mytable/mypartition=%FF/file.csv",
+                "mypartition",
+                "%FF",
+            ),
+        ] {
+            assert_eq!(
+                Some(vec![Cow::Borrowed(expected)]),
+                parse_partitions_for_path(
+                    &ListingTableUrl::parse("file:///bucket/mytable").unwrap(),
+                    &Path::parse(path).unwrap(),
+                    vec![column]
+                )
+            );
+        }
+        assert_eq!(
+            Some(vec![Cow::Borrowed("v1")]),
             parse_partitions_for_path(
                 &ListingTableUrl::parse("file:///bucket/mytable/").unwrap(),
                 &Path::from("bucket/mytable/mypartition=v1/file.csv"),
                 vec!["mypartition"]
+            )
+        );
+        assert_eq!(
+            None,
+            parse_partitions_for_path(
+                &ListingTableUrl::parse("file:///bucket/mytable").unwrap(),
+                &Path::from("bucket/mytable/mypartition2=v1/file.csv"),
+                vec!["mypartition"]
+            )
+        );
+        assert_eq!(
+            Some(vec![Cow::Borrowed("x=y")]),
+            parse_partitions_for_path(
+                &ListingTableUrl::parse("file:///bucket/mytable").unwrap(),
+                &Path::from("bucket/mytable/a=b=x=y/file.csv"),
+                vec!["a=b"]
             )
         );
         // Only hive style partitioning supported for now:
@@ -557,7 +795,7 @@ mod tests {
             )
         );
         assert_eq!(
-            Some(vec!["v1", "v2"]),
+            Some(vec![Cow::Borrowed("v1"), Cow::Borrowed("v2")]),
             parse_partitions_for_path(
                 &ListingTableUrl::parse("file:///bucket/mytable").unwrap(),
                 &Path::from("bucket/mytable/mypartition=v1/otherpartition=v2/file.csv"),
@@ -565,13 +803,372 @@ mod tests {
             )
         );
         assert_eq!(
-            Some(vec!["v1"]),
+            Some(vec![Cow::Borrowed("v1")]),
             parse_partitions_for_path(
                 &ListingTableUrl::parse("file:///bucket/mytable").unwrap(),
                 &Path::from("bucket/mytable/mypartition=v1/otherpartition=v2/file.csv"),
                 vec!["mypartition"]
             )
         );
+    }
+
+    #[test]
+    fn test_try_into_partitioned_file_valid_partition() {
+        let table_path = ListingTableUrl::parse("file:///bucket/mytable").unwrap();
+        let partition_cols = vec![("year_month".to_string(), DataType::Utf8)];
+        let meta = ObjectMeta {
+            location: Path::from("bucket/mytable/year_month=2024-01/data.parquet"),
+            last_modified: chrono::Utc::now(),
+            size: 100,
+            e_tag: None,
+            version: None,
+        };
+
+        let result = try_into_partitioned_file(
+            meta,
+            &partition_cols,
+            &table_path,
+            HIVE_DEFAULT_PARTITION_NAME,
+            false,
+        )
+        .unwrap();
+        assert!(result.is_some());
+        let pf = result.unwrap();
+        assert_eq!(pf.partition_values.len(), 1);
+        assert_eq!(
+            pf.partition_values[0],
+            ScalarValue::Utf8(Some("2024-01".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_try_into_partitioned_file_decodes_partition_value() {
+        let table_path = ListingTableUrl::parse("file:///bucket/mytable").unwrap();
+        let partition_cols = vec![("category".to_string(), DataType::Utf8)];
+        let meta = ObjectMeta {
+            location: Path::parse(
+                "bucket/mytable/category=Electronics%2FComputers/data.parquet",
+            )
+            .unwrap(),
+            last_modified: chrono::Utc::now(),
+            size: 100,
+            e_tag: None,
+            version: None,
+        };
+
+        let result = try_into_partitioned_file(
+            meta,
+            &partition_cols,
+            &table_path,
+            HIVE_DEFAULT_PARTITION_NAME,
+            false,
+        )
+        .unwrap();
+        assert!(result.is_some());
+        let pf = result.unwrap();
+        assert_eq!(pf.partition_values.len(), 1);
+        assert_eq!(
+            pf.partition_values[0],
+            ScalarValue::Utf8(Some("Electronics/Computers".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_try_into_partitioned_file_null_partition() {
+        let table_path = ListingTableUrl::parse("file:///bucket/mytable").unwrap();
+        // A type the placeholder cannot be parsed as, which is how this used to fail.
+        let partition_cols = vec![("day".to_string(), DataType::Date32)];
+        let meta = ObjectMeta {
+            location: Path::from(
+                "bucket/mytable/day=__HIVE_DEFAULT_PARTITION__/data.parquet",
+            ),
+            last_modified: chrono::Utc::now(),
+            size: 100,
+            e_tag: None,
+            version: None,
+        };
+
+        let pf = try_into_partitioned_file(
+            meta,
+            &partition_cols,
+            &table_path,
+            HIVE_DEFAULT_PARTITION_NAME,
+            false,
+        )
+        .unwrap()
+        .expect("file should be listed");
+
+        assert_eq!(pf.partition_values, vec![ScalarValue::Date32(None)]);
+    }
+
+    #[test]
+    fn test_try_into_partitioned_file_null_partition_name_not_matched() {
+        let table_path = ListingTableUrl::parse("file:///bucket/mytable").unwrap();
+        let partition_cols = vec![("category".to_string(), DataType::Utf8)];
+        let meta = ObjectMeta {
+            location: Path::from(
+                "bucket/mytable/category=__HIVE_DEFAULT_PARTITION__/data.parquet",
+            ),
+            last_modified: chrono::Utc::now(),
+            size: 100,
+            e_tag: None,
+            version: None,
+        };
+
+        // The empty name turns the mapping off, leaving the directory name as the value.
+        let pf = try_into_partitioned_file(meta, &partition_cols, &table_path, "", false)
+            .unwrap()
+            .expect("file should be listed");
+
+        assert_eq!(
+            pf.partition_values,
+            vec![ScalarValue::Utf8(Some(
+                "__HIVE_DEFAULT_PARTITION__".to_string()
+            ))]
+        );
+    }
+
+    #[test]
+    fn test_try_into_partitioned_file_root_file_skipped() {
+        // File in root directory (not inside any partition path) should be
+        // skipped — this is the case where a stale file exists from before
+        // hive partitioning was added.
+        let table_path = ListingTableUrl::parse("file:///bucket/mytable").unwrap();
+        let partition_cols = vec![("year_month".to_string(), DataType::Utf8)];
+        let meta = ObjectMeta {
+            location: Path::from("bucket/mytable/data.parquet"),
+            last_modified: chrono::Utc::now(),
+            size: 100,
+            e_tag: None,
+            version: None,
+        };
+
+        let result = try_into_partitioned_file(
+            meta,
+            &partition_cols,
+            &table_path,
+            HIVE_DEFAULT_PARTITION_NAME,
+            false,
+        )
+        .unwrap();
+        assert!(
+            result.is_none(),
+            "Files outside partition structure should be skipped"
+        );
+    }
+
+    #[test]
+    fn test_try_into_partitioned_file_wrong_partition_name() {
+        // File in a directory that doesn't match the expected partition column
+        let table_path = ListingTableUrl::parse("file:///bucket/mytable").unwrap();
+        let partition_cols = vec![("year_month".to_string(), DataType::Utf8)];
+        let meta = ObjectMeta {
+            location: Path::from("bucket/mytable/wrong_col=2024-01/data.parquet"),
+            last_modified: chrono::Utc::now(),
+            size: 100,
+            e_tag: None,
+            version: None,
+        };
+
+        let result = try_into_partitioned_file(
+            meta,
+            &partition_cols,
+            &table_path,
+            HIVE_DEFAULT_PARTITION_NAME,
+            false,
+        )
+        .unwrap();
+        assert!(
+            result.is_none(),
+            "Files with wrong partition column name should be skipped"
+        );
+    }
+
+    #[test]
+    fn test_try_into_partitioned_file_multiple_partitions() {
+        let table_path = ListingTableUrl::parse("file:///bucket/mytable").unwrap();
+        let partition_cols = vec![
+            ("year".to_string(), DataType::Utf8),
+            ("month".to_string(), DataType::Utf8),
+        ];
+        let meta = ObjectMeta {
+            location: Path::from("bucket/mytable/year=2024/month=01/data.parquet"),
+            last_modified: chrono::Utc::now(),
+            size: 100,
+            e_tag: None,
+            version: None,
+        };
+
+        let result = try_into_partitioned_file(
+            meta,
+            &partition_cols,
+            &table_path,
+            HIVE_DEFAULT_PARTITION_NAME,
+            false,
+        )
+        .unwrap();
+        assert!(result.is_some());
+        let pf = result.unwrap();
+        assert_eq!(pf.partition_values.len(), 2);
+        assert_eq!(
+            pf.partition_values[0],
+            ScalarValue::Utf8(Some("2024".to_string()))
+        );
+        assert_eq!(
+            pf.partition_values[1],
+            ScalarValue::Utf8(Some("01".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_try_into_partitioned_file_partial_partition_skipped() {
+        // File has first partition but not second — should be skipped
+        let table_path = ListingTableUrl::parse("file:///bucket/mytable").unwrap();
+        let partition_cols = vec![
+            ("year".to_string(), DataType::Utf8),
+            ("month".to_string(), DataType::Utf8),
+        ];
+        for filename in ["data.parquet", "month=02.parquet"] {
+            let meta = ObjectMeta {
+                location: Path::from(format!("bucket/mytable/year=2024/{filename}")),
+                last_modified: chrono::Utc::now(),
+                size: 100,
+                e_tag: None,
+                version: None,
+            };
+
+            let result = try_into_partitioned_file(
+                meta,
+                &partition_cols,
+                &table_path,
+                HIVE_DEFAULT_PARTITION_NAME,
+                false,
+            )
+            .unwrap();
+            assert!(
+                result.is_none(),
+                "A filename must not supply the missing month partition: {filename}"
+            );
+        }
+    }
+
+    fn strict_partitioned_file(
+        location: &str,
+        partition_cols: &[&str],
+    ) -> Result<Option<PartitionedFile>> {
+        let table_path = ListingTableUrl::parse("file:///bucket/mytable").unwrap();
+        let partition_cols: Vec<_> = partition_cols
+            .iter()
+            .map(|name| (name.to_string(), DataType::Utf8))
+            .collect();
+        let meta = ObjectMeta {
+            location: Path::from(location),
+            last_modified: chrono::Utc::now(),
+            size: 100,
+            e_tag: None,
+            version: None,
+        };
+        try_into_partitioned_file(
+            meta,
+            &partition_cols,
+            &table_path,
+            HIVE_DEFAULT_PARTITION_NAME,
+            true,
+        )
+    }
+
+    #[test]
+    fn test_try_into_partitioned_file_strict_valid_partition() {
+        let pf = strict_partitioned_file(
+            "bucket/mytable/year=2024/month=01/data.parquet",
+            &["year", "month"],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            pf.partition_values,
+            vec![
+                ScalarValue::Utf8(Some("2024".to_string())),
+                ScalarValue::Utf8(Some("01".to_string()))
+            ]
+        );
+    }
+
+    #[test]
+    fn test_try_into_partitioned_file_strict_errors_instead_of_skipping() {
+        for (location, partition_cols, reason) in [
+            (
+                "bucket/mytable/data.parquet",
+                &["year_month"][..],
+                "it is not under a directory for partition column 'year_month'",
+            ),
+            (
+                "bucket/mytable/wrong_col=2024-01/data.parquet",
+                &["year_month"][..],
+                "directory 'wrong_col=2024-01' does not match partition column 'year_month'",
+            ),
+            (
+                "bucket/mytable/year=2024/data.parquet",
+                &["year", "month"][..],
+                "it is not under a directory for partition column 'month'",
+            ),
+            (
+                "bucket/mytable/year=2024/month=02.parquet",
+                &["year", "month"][..],
+                "it is not under a directory for partition column 'month'",
+            ),
+            (
+                "bucket/mytable/month=01/year=2024/data.parquet",
+                &["year", "month"][..],
+                "directory 'month=01' does not match partition column 'year'",
+            ),
+            (
+                "bucket/mytable/year=2024/month=01/data.parquet",
+                &["year"][..],
+                "directory 'month=01' is not a declared partition column",
+            ),
+        ] {
+            let err = strict_partitioned_file(location, partition_cols).unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains(location), "{message}");
+            assert!(message.contains(reason), "{message}");
+            assert!(
+                message.contains("datafusion.execution.listing_table_strict_partitions"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_check_partition_directories() {
+        let table_path = ListingTableUrl::parse("file:///bucket/mytable").unwrap();
+        let year = [("year".to_string(), DataType::Utf8)];
+        for (location, partition_cols, ok) in [
+            ("bucket/mytable/data.parquet", &[][..], true),
+            ("bucket/mytable/subdir/data.parquet", &[][..], true),
+            ("bucket/mytable/year=2024/data.parquet", &[][..], false),
+            ("bucket/mytable/year=2024/data.parquet", &year[..], true),
+            ("bucket/mytable/month=01/data.parquet", &year[..], false),
+            ("bucket/mytable/2024/data.parquet", &year[..], false),
+            (
+                "bucket/mytable/year=2024/subdir/data.parquet",
+                &year[..],
+                true,
+            ),
+            (
+                "bucket/mytable/year=2024/month=01/data.parquet",
+                &year[..],
+                false,
+            ),
+            ("bucket/mytable/year=2024/a=b.parquet", &year[..], true),
+        ] {
+            let result = check_partition_directories(
+                &table_path,
+                &Path::from(location),
+                partition_cols,
+            );
+            assert_eq!(result.is_ok(), ok, "{location}: {result:?}");
+        }
     }
 
     #[test]
@@ -624,6 +1221,27 @@ mod tests {
 
         assert_eq!(
             evaluate_partition_prefix(partitions, &[lit("foo").eq(col("a"))]),
+            Some(Path::from("a=foo")),
+        );
+
+        assert_eq!(
+            evaluate_partition_prefix(
+                partitions,
+                &[col("a").eq(lit("Electronics/Computers"))],
+            ),
+            None,
+        );
+
+        assert_eq!(
+            evaluate_partition_prefix(partitions, &[col("a").eq(lit("John Doe"))]),
+            None,
+        );
+
+        assert_eq!(
+            evaluate_partition_prefix(
+                partitions,
+                &[col("a").eq(lit("foo")).and(col("b").eq(lit("John Doe")))],
+            ),
             Some(Path::from("a=foo")),
         );
 

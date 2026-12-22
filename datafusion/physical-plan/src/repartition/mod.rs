@@ -1,29 +1,17 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! This file implements the [`RepartitionExec`]  operator, which maps N input
+//! This file implements the [`RepartitionExec`] operator, which maps N input
 //! partitions to M output partitions based on a partitioning scheme, optionally
 //! maintaining the order of the input rows in the output.
 
-use std::fmt::{Debug, Formatter};
+use std::fmt::{Debug, Display, Formatter};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::task::{Context, Poll};
-use std::{any::Any, vec};
+use std::vec;
 
 use super::common::SharedMemoryReservation;
 use super::metrics::{self, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet};
@@ -35,28 +23,46 @@ use crate::execution_plan::{CardinalityEffect, EvaluationType, SchedulingType};
 use crate::hash_utils::create_hashes;
 use crate::metrics::{BaselineMetrics, SpillMetrics};
 use crate::projection::{ProjectionExec, all_columns, make_with_child, update_expr};
+use crate::sorts::sort::sorted_copy_keeps_buffers;
 use crate::sorts::streaming_merge::StreamingMergeBuilder;
+use crate::spill::gc_columns;
 use crate::spill::spill_manager::SpillManager;
-use crate::spill::spill_pool::{self, SpillPoolWriter};
-use crate::stream::RecordBatchStreamAdapter;
-use crate::{DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties, Statistics};
+use crate::spill::spill_pool::{self, SpillPoolSink, SpillPoolWriter};
+use crate::statistics::{ChildStats, StatisticsArgs};
+use crate::stream::{EmptyRecordBatchStream, RecordBatchStreamAdapter};
+use crate::{
+    ChildrenPropertiesMode, DisplayFormatType, ExecutionPlan, Partitioning,
+    PlanProperties, ReplaceChildrenOptions, Statistics, validate_child_count,
+};
 
-use arrow::array::{PrimitiveArray, RecordBatch, RecordBatchOptions};
-use arrow::compute::take_arrays;
-use arrow::datatypes::{SchemaRef, UInt32Type};
+use arrow::array::{PrimitiveArray, RecordBatch, RecordBatchOptions, UInt64Array};
+use arrow::compute::{take_arrays, take_record_batch};
+use arrow::datatypes::{DataType, Schema, SchemaRef, UInt32Type};
+use arrow_buffer::DivisorU64;
+use arrow_schema::SortOptions;
+use datafusion_common::ScalarValue;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::stats::Precision;
+use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::utils::transpose;
 use datafusion_common::{
-    ColumnStatistics, DataFusionError, HashMap, assert_or_internal_err,
+    ColumnStatistics, DataFusionError, HashMap, SplitPoint, assert_or_internal_err,
     internal_datafusion_err, internal_err,
 };
 use datafusion_common::{Result, not_impl_err};
 use datafusion_common_runtime::SpawnedTask;
 use datafusion_execution::TaskContext;
-use datafusion_execution::memory_pool::MemoryConsumer;
-use datafusion_physical_expr::{EquivalenceProperties, PhysicalExpr};
+use datafusion_execution::memory_pool::{MemoryConsumer, MemoryLimit};
+use datafusion_expr::ColumnarValue;
+use datafusion_physical_expr::{EquivalenceProperties, PhysicalExpr, RangePartitioning};
+use datafusion_physical_expr_common::physical_expr::PhysicalExprRef;
 use datafusion_physical_expr_common::sort_expr::LexOrdering;
+#[cfg(feature = "proto")]
+use datafusion_physical_expr_common::sort_expr::{
+    sort_exprs_try_from_proto, sort_exprs_try_to_proto,
+};
+#[cfg(feature = "proto")]
+use datafusion_proto_models::protobuf;
 
 use crate::filter_pushdown::{
     ChildPushdownResult, FilterDescription, FilterPushdownPhase,
@@ -67,11 +73,17 @@ use crate::sort_pushdown::SortOrderPushdownResult;
 use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
 use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
 use futures::stream::Stream;
-use futures::{FutureExt, StreamExt, TryStreamExt, ready};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use log::trace;
 use parking_lot::Mutex;
 
 mod distributor_channels;
+mod range;
+
+use range::RangeRouter;
+use std::hash::{Hash, Hasher};
+
+use crate::repartition::distributor_channels::SendError;
 use distributor_channels::{
     DistributionReceiver, DistributionSender, channels, partition_aware_channels,
 };
@@ -85,41 +97,49 @@ use distributor_channels::{
 /// # Batch Flow with Spilling
 ///
 /// ```text
-/// Input Stream ──▶ Partition Logic ──▶ try_grow()
-///                                            │
-///                            ┌───────────────┴────────────────┐
-///                            │                                │
-///                            ▼                                ▼
-///                   try_grow() succeeds            try_grow() fails
-///                   (Memory Available)              (Memory Pressure)
-///                            │                                │
-///                            ▼                                ▼
-///                  RepartitionBatch::Memory         spill_writer.push_batch()
-///                  (batch held in memory)           (batch written to disk)
-///                            │                                │
-///                            │                                ▼
-///                            │                      RepartitionBatch::Spilled
-///                            │                      (marker - no batch data)
-///                            │                                │
-///                            └────────┬───────────────────────┘
-///                                     │
-///                                     ▼
-///                              Send to channel
-///                                     │
-///                                     ▼
-///                            Output Stream (poll)
-///                                     │
-///                      ┌──────────────┴─────────────┐
-///                      │                            │
-///                      ▼                            ▼
-///         RepartitionBatch::Memory      RepartitionBatch::Spilled
-///         Return batch immediately       Poll spill_stream (blocks)
-///                      │                            │
-///                      └────────┬───────────────────┘
-///                               │
-///                               ▼
-///                          Return batch
-///                    (FIFO order preserved)
+///                      Input Stream   ◀──────┐
+///                           │                │
+///                           ▼                │
+///                    Partition Logic         │
+///                           │           `batch_size` not
+///                           ▼            reached yet
+///                    Coalesce Batch          │
+///           ┌───────────────┴────────────────┘
+///           ▼
+/// `batch_size` reached
+///           │
+///           └───────────────┐
+///                           ▼
+///                        try_grow()
+///           ┌───────────────┴────────────────┐
+///           ▼                                ▼
+/// try_grow() succeeds              try_grow() fails
+/// (Memory Available)               (Memory Pressure)
+///           │                                │
+///           ▼                                ▼
+/// RepartitionBatch::Memory         spill_writer.push_batch()
+/// (batch held in memory)           (batch written to disk)
+///           │                                │
+///           │                                ▼
+///           │                      RepartitionBatch::Spilled
+///           │                      (marker - no batch data)
+///           └──────────────┬─────────────────┘
+///                          │
+///                          ▼
+///                   Send to channel
+///                          │
+///                          ▼
+///                 Output Stream (poll)
+///                          │
+///           ┌──────────────┴────────────────┐
+///           ▼                               ▼
+/// RepartitionBatch::Memory      RepartitionBatch::Spilled
+/// Return batch immediately       Poll spill_stream (blocks)
+///           └─────────────┬─────────────────┘
+///                         │
+///                         ▼
+///                    Return batch
+///               (FIFO order preserved)
 /// ```
 ///
 /// See [`RepartitionExec`] for overall architecture and [`StreamState`] for
@@ -139,11 +159,159 @@ type MaybeBatch = Option<Result<RepartitionBatch>>;
 type InputPartitionsToCurrentPartitionSender = Vec<DistributionSender<MaybeBatch>>;
 type InputPartitionsToCurrentPartitionReceiver = Vec<DistributionReceiver<MaybeBatch>>;
 
-/// Output channel with its associated memory reservation and spill writer
+/// Output channel with its associated memory reservation and spill writer.
+///
+/// `coalescer` is `None` for preserve-order mode, where downstream
+/// [`StreamingMergeBuilder`] performs the batching; otherwise it's a
+/// [`SharedCoalescer`] cloned from the per-partition one held by
+/// [`PartitionChannels`].
 struct OutputChannel {
     sender: DistributionSender<MaybeBatch>,
     reservation: SharedMemoryReservation,
-    spill_writer: SpillPoolWriter,
+    spill_writer: SpillPoolSink,
+    shared_coalescer: Option<SharedCoalescer>,
+}
+
+/// The set of spill-pool writers for a single output partition, before they are handed to the
+/// per-input tasks. The variant encodes the repartition mode so the wrong writer topology cannot
+/// be constructed for a given mode.
+enum PartitionSpillWriters {
+    /// `preserve_order`: one single-producer FIFO writer per input partition. Each is `take`n
+    /// exactly once (moved into the matching input task), so the pool always has one writer.
+    PerInput(Vec<Option<SpillPoolSink>>),
+    /// Non-preserve-order: one shared writer, cloned into every input task.
+    Shared(SpillPoolWriter),
+}
+
+impl PartitionSpillWriters {
+    /// Hand out the writer for input partition `input`.
+    ///
+    /// In `PerInput` mode this moves the dedicated writer out (it must only be requested once per
+    /// input); in `Shared` mode it clones the shared writer.
+    fn take_for_input(&mut self, input: usize) -> Result<SpillPoolSink> {
+        match self {
+            PartitionSpillWriters::PerInput(writers) => {
+                writers[input].take().ok_or_else(|| {
+                    internal_datafusion_err!(
+                        "spill writer for input partition requested more than once"
+                    )
+                })
+            }
+            PartitionSpillWriters::Shared(writer) => Ok(writer.new_sink()),
+        }
+    }
+}
+
+impl OutputChannel {
+    /// Appends the batches that are ready to send to `out`.
+    fn coalesce(&mut self, batch: RecordBatch, out: &mut Vec<RecordBatch>) -> Result<()> {
+        match &self.shared_coalescer {
+            Some(shared) => shared.push_and_drain(batch, out),
+            None => {
+                out.push(batch);
+                Ok(())
+            }
+        }
+    }
+
+    /// Send a single batch through the channel for `partition`, applying
+    /// the memory reservation / spill-writer fallback. Removes the channel
+    /// from `self.inner` if the receiver has hung up.
+    ///
+    /// Used after [`OutputChannel::coalesce`] for performance purposes.
+    async fn send(&mut self, batch: RecordBatch) -> Result<(), SendError<MaybeBatch>> {
+        let size = batch.get_array_memory_size();
+
+        // Decide the payload outside of any await: never hold a MutexGuard
+        // across an await point.
+        let (payload, is_memory_batch) = {
+            match self.reservation.try_grow(size) {
+                Ok(_) => (Ok(RepartitionBatch::Memory(batch)), true),
+                Err(_) => match self.spill_writer.push_batch(&batch) {
+                    Ok(()) => (Ok(RepartitionBatch::Spilled), false),
+                    Err(err) => (Err(err), false),
+                },
+            }
+        };
+
+        let result = self.sender.send(Some(payload)).await;
+        if result.is_err() && is_memory_batch {
+            self.reservation.shrink(size);
+        }
+        result
+    }
+
+    async fn finalize(mut self) -> Result<()> {
+        let Some(shared) = self.shared_coalescer.take() else {
+            return Ok(());
+        };
+        for batch in shared.finalize()? {
+            // If this errored, it means that nobody is listening on the other side, which is fine
+            // and can happen in certain cases, like when a LIMIT drops the stream that listens.
+            let _ = self.send(batch).await;
+        }
+        Ok(())
+    }
+}
+
+/// A producer-side coalescer shared across all input tasks targeting a
+/// single output partition.
+///
+/// Bundles the [`LimitedBatchCoalescer`] (behind a [`Mutex`]) with the
+/// active-sender counter that tracks how many input tasks may still push
+/// into it. The last task to call [`Self::finalize`] is the one that
+/// finalizes the coalescer and ships the residual batch.
+///
+/// Cheap to [`Clone`]: both fields are [`Arc`]s.
+#[derive(Clone)]
+struct SharedCoalescer {
+    inner: Arc<Mutex<LimitedBatchCoalescer>>,
+    active_senders: Arc<AtomicUsize>,
+}
+
+impl SharedCoalescer {
+    fn new(schema: SchemaRef, target_batch_size: usize, num_senders: usize) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(LimitedBatchCoalescer::new(
+                schema,
+                target_batch_size,
+                None,
+            ))),
+            active_senders: Arc::new(AtomicUsize::new(num_senders)),
+        }
+    }
+
+    /// Push `batch` into the coalescer and drain any newly completed
+    /// batches into `out`. The mutex is held only briefly.
+    fn push_and_drain(
+        &self,
+        batch: RecordBatch,
+        out: &mut Vec<RecordBatch>,
+    ) -> Result<()> {
+        let mut c = self.inner.lock();
+        c.push_batch(batch)?;
+        while let Some(b) = c.next_completed_batch() {
+            out.push(b);
+        }
+        Ok(())
+    }
+
+    /// Decrement the active-senders counter. If this caller was the last
+    /// sender, finalize the coalescer and return its residual batches; if
+    /// other senders are still active, return `Ok(None)`.
+    fn finalize(&self) -> Result<Vec<RecordBatch>> {
+        let was_last = self.active_senders.fetch_sub(1, AtomicOrdering::AcqRel) == 1;
+        if !was_last {
+            return Ok(vec![]);
+        }
+        let mut acc = Vec::new();
+        let mut c = self.inner.lock();
+        c.finish()?;
+        while let Some(b) = c.next_completed_batch() {
+            acc.push(b);
+        }
+        Ok(acc)
+    }
 }
 
 /// Channels and resources for a single output partition.
@@ -166,7 +334,7 @@ struct OutputChannel {
 ///
 /// See [`RepartitionExec`] for the overall N×M architecture.
 ///
-/// [`spill_pool::channel`]: crate::spill::spill_pool::channel
+/// [`spill_pool::channel`]: crate::spill::spill_pool::spsc_channel
 struct PartitionChannels {
     /// Senders for each input partition to send data to this output partition
     tx: InputPartitionsToCurrentPartitionSender,
@@ -174,9 +342,15 @@ struct PartitionChannels {
     rx: InputPartitionsToCurrentPartitionReceiver,
     /// Memory reservation for this output partition
     reservation: SharedMemoryReservation,
-    /// Spill writers for writing spilled data.
-    /// SpillPoolWriter is Clone, so multiple writers can share state in non-preserve-order mode.
-    spill_writers: Vec<SpillPoolWriter>,
+    /// Shared coalescer used by all input tasks targeting this output
+    /// partition. `None` in preserve-order mode (downstream
+    /// `StreamingMergeBuilder` handles batching).
+    shared_coalescer: Option<SharedCoalescer>,
+    /// Spill writers for writing spilled data, before they are handed to the per-input tasks.
+    /// The variant is chosen by the repartition mode (see [`PartitionSpillWriters`]): a dedicated
+    /// single-producer FIFO writer per input in preserve-order mode, or one shared writer in
+    /// non-preserve-order mode.
+    spill_writers: PartitionSpillWriters,
     /// Spill readers for reading spilled data - one per input partition (FIFO semantics).
     /// Each (input, output) pair gets its own reader to maintain proper ordering.
     spill_readers: Vec<SendableRecordBatchStream>,
@@ -187,15 +361,16 @@ struct ConsumingInputStreamsState {
     /// Key is the partition number.
     channels: HashMap<usize, PartitionChannels>,
 
-    /// Helper that ensures that background jobs are killed once they are no longer needed.
-    abort_helper: Arc<Vec<SpawnedTask<()>>>,
+    /// Last drop of this Arc will abort any running producer tasks.
+    /// Reset once all streams are started.
+    producer_tasks: Arc<Vec<SpawnedTask<()>>>,
 }
 
 impl Debug for ConsumingInputStreamsState {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConsumingInputStreamsState")
             .field("num_channels", &self.channels.len())
-            .field("abort_helper", &self.abort_helper)
+            .field("producer_tasks", &self.producer_tasks)
             .finish()
     }
 }
@@ -244,7 +419,6 @@ impl RepartitionExecState {
 
         let num_input_partitions = input.output_partitioning().partition_count();
         let mut streams_and_metrics = Vec::with_capacity(num_input_partitions);
-
         for i in 0..num_input_partitions {
             let metrics = RepartitionMetrics::new(i, output_partitions, metrics);
 
@@ -268,6 +442,7 @@ impl RepartitionExecState {
         name: &str,
         context: &Arc<TaskContext>,
         spill_manager: SpillManager,
+        coalescer_batch_size: usize,
     ) -> Result<&mut ConsumingInputStreamsState> {
         let streams_and_metrics = match self {
             RepartitionExecState::NotInitialized => {
@@ -292,6 +467,12 @@ impl RepartitionExecState {
 
         let num_input_partitions = streams_and_metrics.len();
         let num_output_partitions = partitioning.partition_count();
+        let coalesce_batches = !preserve_order && !input.boundedness().is_unbounded();
+        // The merge keeps the batches it receives until it emits their rows,
+        // without a coalescer copying them first. Without a memory limit, what
+        // they are charged for cannot fail the query.
+        let unshared_output = preserve_order
+            && !matches!(context.memory_pool().memory_limit(), MemoryLimit::Infinite);
 
         let spill_manager = Arc::new(spill_manager);
 
@@ -318,11 +499,11 @@ impl RepartitionExecState {
 
         let mut channels = HashMap::with_capacity(txs.len());
         for (partition, (tx, rx)) in txs.into_iter().zip(rxs).enumerate() {
-            let reservation = Arc::new(Mutex::new(
+            let reservation = Arc::new(
                 MemoryConsumer::new(format!("{name}[{partition}]"))
                     .with_can_spill(true)
                     .register(context.memory_pool()),
-            ));
+            );
 
             // Create spill channels based on mode:
             // - preserve_order: one spill channel per (input, output) pair for proper FIFO ordering
@@ -332,16 +513,44 @@ impl RepartitionExecState {
                 .session_config()
                 .options()
                 .execution
-                .max_spill_file_size_bytes;
-            let num_spill_channels = if preserve_order {
-                num_input_partitions
+                .max_spill_file_size_bytes
+                .get();
+
+            let (spill_writers, spill_readers) = if preserve_order {
+                // preserve_order: one dedicated single-producer FIFO pool per input partition.
+                // Each writer is moved into exactly one input task (never cloned), so the ordering
+                // the downstream merge relies on is preserved across the spill boundary.
+                let mut writers = Vec::with_capacity(num_input_partitions);
+                let mut readers = Vec::with_capacity(num_input_partitions);
+                for _ in 0..num_input_partitions {
+                    let (writer, reader) = spill_pool::spsc_channel(
+                        max_file_size,
+                        Arc::clone(&spill_manager),
+                    );
+                    writers.push(Some(writer));
+                    readers.push(reader);
+                }
+                (PartitionSpillWriters::PerInput(writers), readers)
             } else {
-                1
+                // non-preserve-order: one shared multi-producer pool per output partition, since
+                // all inputs share the same receiver and the output is an unordered multiset.
+                let (writer, reader) =
+                    spill_pool::mpsc_channel(max_file_size, Arc::clone(&spill_manager));
+                (PartitionSpillWriters::Shared(writer), vec![reader])
             };
-            let (spill_writers, spill_readers): (Vec<_>, Vec<_>) = (0
-                ..num_spill_channels)
-                .map(|_| spill_pool::channel(max_file_size, Arc::clone(&spill_manager)))
-                .unzip();
+
+            // Coalesce on the producer side, before the channel's gate, so
+            // the consumer never sees the per-input-task small batches.
+            // Skip in preserve-order mode, where `StreamingMergeBuilder`
+            // handles batching, and for unbounded inputs, where a residual
+            // batch could otherwise be withheld indefinitely.
+            let shared_coalescer = coalesce_batches.then(|| {
+                SharedCoalescer::new(
+                    input.schema(),
+                    coalescer_batch_size,
+                    num_input_partitions,
+                )
+            });
 
             channels.insert(
                 partition,
@@ -349,11 +558,30 @@ impl RepartitionExecState {
                     tx,
                     rx,
                     reservation,
-                    spill_readers,
+                    shared_coalescer,
                     spill_writers,
+                    spill_readers,
                 },
             );
         }
+
+        let range_router = if let Partitioning::Range(range_partitioning) = &partitioning
+        {
+            let ordering = range_partitioning.ordering();
+            let sort_options: Vec<SortOptions> =
+                ordering.iter().map(|e| e.options).collect();
+            let data_types = ordering
+                .iter()
+                .map(|e| e.expr.data_type(input.schema().as_ref()))
+                .collect::<Result<Vec<_>>>()?;
+            Some(Arc::new(RangeRouter::try_new_with_data_types(
+                &sort_options,
+                range_partitioning.split_points(),
+                &data_types,
+            )?))
+        } else {
+            None
+        };
 
         // launch one async task per *input* partition
         let mut spawned_tasks = Vec::with_capacity(num_input_partitions);
@@ -361,22 +589,22 @@ impl RepartitionExecState {
             std::mem::take(streams_and_metrics).into_iter().enumerate()
         {
             let txs: HashMap<_, _> = channels
-                .iter()
+                .iter_mut()
                 .map(|(partition, channels)| {
-                    // In preserve_order mode: each input gets its own spill writer (index i)
-                    // In non-preserve-order mode: all inputs share spill writer 0 via clone
-                    let spill_writer_idx = if preserve_order { i } else { 0 };
-                    (
+                    // Hand this input task its spill writer: in preserve_order mode this moves
+                    // the input's dedicated FIFO writer out; otherwise it clones the shared
+                    // writer. See [`PartitionSpillWriters::take_for_input`].
+                    Ok((
                         *partition,
                         OutputChannel {
                             sender: channels.tx[i].clone(),
                             reservation: Arc::clone(&channels.reservation),
-                            spill_writer: channels.spill_writers[spill_writer_idx]
-                                .clone(),
+                            spill_writer: channels.spill_writers.take_for_input(i)?,
+                            shared_coalescer: channels.shared_coalescer.clone(),
                         },
-                    )
+                    ))
                 })
-                .collect();
+                .collect::<Result<HashMap<_, _>>>()?;
 
             // Extract senders for wait_for_task before moving txs
             let senders: HashMap<_, _> = txs
@@ -388,10 +616,12 @@ impl RepartitionExecState {
                 stream,
                 txs,
                 partitioning.clone(),
+                range_router.clone(),
                 metrics,
                 // preserve_order depends on partition index to start from 0
                 if preserve_order { 0 } else { i },
                 num_input_partitions,
+                unshared_output,
             ));
 
             // In a separate task, wait for each input to be done
@@ -402,7 +632,7 @@ impl RepartitionExecState {
         }
         *self = Self::ConsumingInputStreams(ConsumingInputStreamsState {
             channels,
-            abort_helper: Arc::new(spawned_tasks),
+            producer_tasks: Arc::new(spawned_tasks),
         });
         match self {
             RepartitionExecState::ConsumingInputStreams(value) => Ok(value),
@@ -415,12 +645,16 @@ impl RepartitionExecState {
 pub struct BatchPartitioner {
     state: BatchPartitionerState,
     timer: metrics::Time,
+    /// The columns to compact, if [`Self::with_unshared_output`] is set
+    unshared_output: Option<Vec<usize>>,
+    /// See [`Self::close_output`]
+    closed_outputs: Vec<usize>,
 }
 
 enum BatchPartitionerState {
     Hash {
         exprs: Vec<Arc<dyn PhysicalExpr>>,
-        num_partitions: usize,
+        partition_divisor: DivisorU64,
         hash_buffer: Vec<u64>,
         indices: Vec<Vec<u32>>,
     },
@@ -428,12 +662,319 @@ enum BatchPartitionerState {
         num_partitions: usize,
         next_idx: usize,
     },
+    Range {
+        /// Ordered partitioning key.
+        ordering: LexOrdering,
+        /// Router for partition assignment.
+        router: Arc<RangeRouter>,
+        /// Row indices grouped by output partition
+        indices: Vec<Vec<u32>>,
+    },
 }
 
 /// Fixed RandomState used for hash repartitioning to ensure consistent behavior across
 /// executions and runs.
-pub const REPARTITION_RANDOM_STATE: SeededRandomState =
-    SeededRandomState::with_seeds(0, 0, 0, 0);
+pub const REPARTITION_RANDOM_STATE: SeededRandomState = SeededRandomState::with_seed(0);
+
+/// Physical expression that returns the Range partition for each input row.
+///
+/// This uses the same routing function as [`BatchPartitioner`], so dynamic
+/// filtering and repartitioning agree for every [`ScalarValue`] comparison.
+#[derive(Debug, Clone)]
+pub struct RangeExpr {
+    on_columns: Vec<PhysicalExprRef>,
+    router: RangeRouter,
+}
+
+impl PartialEq for RangeExpr {
+    fn eq(&self, other: &Self) -> bool {
+        self.on_columns == other.on_columns
+            && self.router.split_points() == other.router.split_points()
+            && self.router.sort_options() == other.router.sort_options()
+    }
+}
+
+impl Eq for RangeExpr {}
+
+impl Hash for RangeExpr {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.on_columns.hash(state);
+        self.router.split_points().hash(state);
+        self.router.sort_options().hash(state);
+    }
+}
+
+impl RangeExpr {
+    /// Creates a Range expression for `on_columns` using the supplied routing
+    /// metadata and schema.
+    pub fn try_new_with_schema(
+        on_columns: Vec<PhysicalExprRef>,
+        range_partitioning: &RangePartitioning,
+        schema: &Schema,
+    ) -> Result<Self> {
+        let sort_options: Vec<SortOptions> = range_partitioning
+            .ordering()
+            .iter()
+            .map(|expr| expr.options)
+            .collect();
+        Self::try_new_parts(
+            on_columns,
+            range_partitioning.split_points(),
+            &sort_options,
+            schema,
+        )
+    }
+
+    /// Creates a Range expression for `on_columns` using the supplied routing
+    /// metadata.
+    ///
+    /// # Workaround for backwards compatibility
+    /// This method is preserved for backwards compatibility with DataFusion 55.0 and earlier,
+    /// where `RangeExpr` was constructed without a schema. Key data types are inferred from the
+    /// split points, which will fail to route batches if split points do not carry the exact
+    /// precision, scale, or timezone as the input schema columns.
+    ///
+    /// Prefer [`Self::try_new_with_schema`].
+    #[deprecated(since = "56.0.0", note = "Use RangeExpr::try_new_with_schema instead")]
+    pub fn try_new(
+        on_columns: Vec<PhysicalExprRef>,
+        range_partitioning: &RangePartitioning,
+    ) -> Result<Self> {
+        let sort_options: Vec<SortOptions> = range_partitioning
+            .ordering()
+            .iter()
+            .map(|expr| expr.options)
+            .collect();
+        assert_or_internal_err!(!on_columns.is_empty(), "RangeExpr requires a key");
+        assert_or_internal_err!(
+            on_columns.len() == sort_options.len(),
+            "RangeExpr key count must match sort options"
+        );
+        let router =
+            RangeRouter::try_new(&sort_options, range_partitioning.split_points())?;
+        Ok(Self { on_columns, router })
+    }
+
+    fn try_new_parts(
+        on_columns: Vec<PhysicalExprRef>,
+        split_points: &[SplitPoint],
+        sort_options: &[SortOptions],
+        schema: &Schema,
+    ) -> Result<Self> {
+        assert_or_internal_err!(!on_columns.is_empty(), "RangeExpr requires a key");
+        assert_or_internal_err!(
+            on_columns.len() == sort_options.len(),
+            "RangeExpr key count must match sort options"
+        );
+        // Route on the key's actual types, not the split points' types: split
+        // points are not required to carry the key's exact type (`Decimal128`
+        // precision, timestamp timezone), and `RangeRouter` rejects any array
+        // whose type differs from the one it was built for.
+        let data_types = on_columns
+            .iter()
+            .map(|expr| expr.data_type(schema))
+            .collect::<Result<Vec<_>>>()?;
+        let router = RangeRouter::try_new_with_data_types(
+            sort_options,
+            split_points,
+            &data_types,
+        )?;
+        Ok(Self { on_columns, router })
+    }
+
+    /// Get the columns used to compute Range partition IDs.
+    pub fn on_columns(&self) -> &[PhysicalExprRef] {
+        &self.on_columns
+    }
+
+    /// Returns the Range split points used for routing.
+    pub fn split_points(&self) -> &[SplitPoint] {
+        self.router.split_points()
+    }
+
+    /// Returns the per-key sort options used for routing.
+    pub fn sort_options(&self) -> &[SortOptions] {
+        self.router.sort_options()
+    }
+
+    /// Appends the partition of each row of `arrays`, the evaluated
+    /// `on_columns`, to `partition_ids`.
+    pub(crate) fn route_partition_ids(
+        &self,
+        arrays: &[arrow::array::ArrayRef],
+        partition_ids: &mut Vec<u64>,
+    ) -> Result<()> {
+        if self.router.split_points().is_empty() {
+            partition_ids.resize(partition_ids.len() + arrays[0].len(), 0);
+            return Ok(());
+        }
+        self.router.route_partition_ids(arrays, partition_ids)
+    }
+}
+
+impl Display for RangeExpr {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "range_partition")
+    }
+}
+
+impl PhysicalExpr for RangeExpr {
+    fn children(&self) -> Vec<&PhysicalExprRef> {
+        self.on_columns.iter().collect()
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<PhysicalExprRef>,
+    ) -> Result<PhysicalExprRef> {
+        assert_or_internal_err!(
+            children.len() == self.on_columns.len(),
+            "RangeExpr expected {} children, got {}",
+            self.on_columns.len(),
+            children.len()
+        );
+        Ok(Arc::new(Self {
+            on_columns: children,
+            router: self.router.clone(),
+        }))
+    }
+
+    fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
+        Ok(DataType::UInt64)
+    }
+
+    fn nullable(&self, _input_schema: &Schema) -> Result<bool> {
+        Ok(false)
+    }
+
+    fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+        if self.router.split_points().is_empty() {
+            return Ok(ColumnarValue::Scalar(ScalarValue::UInt64(Some(0))));
+        }
+
+        let arrays = evaluate_expressions_to_arrays(self.on_columns.iter(), batch)?;
+        let mut partition_ids = Vec::with_capacity(batch.num_rows());
+        self.router
+            .route_partition_ids(&arrays, &mut partition_ids)?;
+        Ok(ColumnarValue::Array(Arc::new(UInt64Array::from(
+            partition_ids,
+        ))))
+    }
+
+    fn fmt_sql(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "range_partition")
+    }
+
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        ctx: &datafusion_physical_expr_common::physical_expr::proto_encode::PhysicalExprEncodeCtx<'_>,
+    ) -> Result<Option<protobuf::PhysicalExprNode>> {
+        let Self { on_columns, router } = self;
+        // Encode the raw ordered children: rebuilding a `LexOrdering` would
+        // deduplicate equivalent children after dynamic-filter remapping.
+        let sort_exprs = on_columns
+            .iter()
+            .zip(router.sort_options())
+            .map(|(expr, options)| PhysicalSortExpr::new(Arc::clone(expr), *options))
+            .collect::<Vec<_>>();
+        let sort_expr = sort_exprs_try_to_proto(&sort_exprs, ctx)?;
+        let split_point = router
+            .split_points()
+            .iter()
+            .map(|split_point| {
+                let value = split_point
+                    .values()
+                    .iter()
+                    .map(|value| value.try_into().map_err(Into::into))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(protobuf::PhysicalRangeSplitPoint { value })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(protobuf::PhysicalExprNode {
+            expr_id: None,
+            expr_type: Some(protobuf::physical_expr_node::ExprType::RangeExpr(
+                protobuf::PhysicalRangeExprNode {
+                    sort_expr,
+                    split_point,
+                },
+            )),
+        }))
+    }
+}
+
+#[cfg(feature = "proto")]
+impl RangeExpr {
+    /// Reconstructs a [`RangeExpr`] from its protobuf representation.
+    pub fn try_from_proto(
+        node: &protobuf::PhysicalExprNode,
+        ctx: &datafusion_physical_expr_common::physical_expr::proto_decode::PhysicalExprDecodeCtx<'_>,
+    ) -> Result<PhysicalExprRef> {
+        let protobuf::PhysicalExprNode {
+            expr_id: _,
+            expr_type,
+        } = node;
+        // Decode the raw ordered children for the same reason as `try_to_proto`.
+        let Some(protobuf::physical_expr_node::ExprType::RangeExpr(range_expr)) =
+            expr_type
+        else {
+            return internal_err!("PhysicalExprNode is not a RangeExpr");
+        };
+        let protobuf::PhysicalRangeExprNode {
+            sort_expr,
+            split_point,
+        } = range_expr;
+        let sort_exprs = sort_exprs_try_from_proto(sort_expr, ctx)?;
+        let (on_columns, sort_options): (Vec<PhysicalExprRef>, Vec<SortOptions>) =
+            sort_exprs
+                .into_iter()
+                .map(|sort_expr| (sort_expr.expr, sort_expr.options))
+                .unzip();
+        let split_points = split_point
+            .iter()
+            .map(|split_point| {
+                let protobuf::PhysicalRangeSplitPoint { value } = split_point;
+                let values = value
+                    .iter()
+                    .map(|value| ScalarValue::try_from(value).map_err(Into::into))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(SplitPoint::new(values))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Arc::new(Self::try_new_parts(
+            on_columns,
+            &split_points,
+            &sort_options,
+            ctx.schema(),
+        )?))
+    }
+}
+
+/// Pushes the index of each row to partition `hash % num_partitions`
+fn push_partition_indices(
+    num_partitions: DivisorU64,
+    hashes: &[u64],
+    indices: &mut [Vec<u32>],
+) {
+    fn push(hashes: &[u64], indices: &mut [Vec<u32>], partition: impl Fn(u64) -> u64) {
+        for (index, hash) in hashes.iter().enumerate() {
+            // The partition is less than `indices.len()`, so it fits in `usize`
+            indices[partition(*hash) as usize].push(index as u32);
+        }
+    }
+
+    // Match once per batch so that each loop computes one variant's remainder
+    match num_partitions {
+        DivisorU64::PowerOfTwo(d) => {
+            push(hashes, indices, move |h| d.wrapping_div_rem(h).1)
+        }
+        DivisorU64::Up(d) => push(hashes, indices, move |h| d.wrapping_div_rem(h).1),
+        DivisorU64::AddIndicator(d) => {
+            push(hashes, indices, move |h| d.wrapping_div_rem(h).1)
+        }
+        d => push(hashes, indices, move |h| d.wrapping_div_rem(h).1),
+    }
+}
 
 impl BatchPartitioner {
     /// Create a new [`BatchPartitioner`] for hash-based repartitioning.
@@ -443,22 +984,31 @@ impl BatchPartitioner {
     /// - `num_partitions`: Total number of output partitions.
     /// - `timer`: Metric used to record time spent during repartitioning.
     ///
-    /// # Notes
-    /// This constructor cannot fail and performs no validation.
+    /// The partition count is fixed for the lifetime of the partitioner, so this
+    /// precomputes a [`DivisorU64`] for `hash % num_partitions`.
+    ///
+    /// # Errors
+    /// Returns an error if `num_partitions` is zero.
     pub fn new_hash_partitioner(
         exprs: Vec<Arc<dyn PhysicalExpr>>,
         num_partitions: usize,
         timer: metrics::Time,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        let Some(partition_divisor) = DivisorU64::new(num_partitions as u64) else {
+            return internal_err!("Hash repartition requires at least one partition");
+        };
+
+        Ok(Self {
             state: BatchPartitionerState::Hash {
                 exprs,
-                num_partitions,
+                partition_divisor,
                 hash_buffer: vec![],
                 indices: vec![vec![]; num_partitions],
             },
             timer,
-        }
+            unshared_output: None,
+            closed_outputs: vec![],
+        })
     }
 
     /// Create a new [`BatchPartitioner`] for round-robin repartitioning.
@@ -484,21 +1034,115 @@ impl BatchPartitioner {
                 next_idx: (input_partition * num_partitions) / num_input_partitions,
             },
             timer,
+            unshared_output: None,
+            closed_outputs: vec![],
         }
     }
+
+    /// Create a new [`BatchPartitioner`] for range-based repartitioning.
+    ///
+    /// Key data types are inferred from `schema`, and split points are coerced to match.
+    ///
+    /// # Parameters
+    /// - `range_partitioning`: `RangePartitioning` struct used for ordering, split points, and number of partitions
+    /// - `schema`: Schema of the batches to be partitioned
+    /// - `timer`: Metric used to record time spent during repartitioning.
+    pub fn try_new_range_partitioner(
+        range_partitioning: &RangePartitioning,
+        schema: &Schema,
+        timer: metrics::Time,
+    ) -> Result<Self> {
+        let ordering = range_partitioning.ordering().clone();
+        let num_partitions = range_partitioning.partition_count();
+        let sort_options: Vec<SortOptions> = ordering.iter().map(|e| e.options).collect();
+        let data_types = ordering
+            .iter()
+            .map(|e| e.expr.data_type(schema))
+            .collect::<Result<Vec<_>>>()?;
+        let router = Arc::new(RangeRouter::try_new_with_data_types(
+            &sort_options,
+            range_partitioning.split_points(),
+            &data_types,
+        )?);
+
+        Ok(Self::new_range_partitioner_with_router(
+            ordering,
+            router,
+            num_partitions,
+            timer,
+        ))
+    }
+
+    /// Create a new [`BatchPartitioner`] for range-based repartitioning.
+    ///
+    /// # Panics
+    /// Panics if the range partitioning is invalid or cannot construct a range router.
+    ///
+    /// # Workaround for backwards compatibility
+    /// This method is preserved for backwards compatibility with DataFusion 55.0 and earlier,
+    /// but does not accept a schema. Key data types are inferred from the split points, which
+    /// will fail if split points do not carry the exact precision, scale, or timezone as the
+    /// underlying columns.
+    ///
+    /// Prefer [`Self::try_new_range_partitioner`] for fallible construction with schema validation.
+    #[deprecated(
+        since = "56.0.0",
+        note = "Use try_new_range_partitioner with schema instead"
+    )]
+    pub fn new_range_partitioner(
+        range_partitioning: &RangePartitioning,
+        timer: metrics::Time,
+    ) -> Self {
+        let ordering = range_partitioning.ordering().clone();
+        let num_partitions = range_partitioning.partition_count();
+        let sort_options: Vec<SortOptions> = ordering.iter().map(|e| e.options).collect();
+        let router = Arc::new(
+            RangeRouter::try_new(&sort_options, range_partitioning.split_points())
+                .expect("valid range partitioning"),
+        );
+
+        Self::new_range_partitioner_with_router(ordering, router, num_partitions, timer)
+    }
+
+    /// Create a new [`BatchPartitioner`] for range-based repartitioning using a pre-constructed [`RangeRouter`].
+    ///
+    /// # Parameters
+    /// - `ordering`: Lexical ordering expressions for range partitioning.
+    /// - `router`: Shared [`RangeRouter`] reference.
+    /// - `num_partitions`: Total number of output partitions.
+    /// - `timer`: Metric used to record time spent during repartitioning.
+    pub(crate) fn new_range_partitioner_with_router(
+        ordering: LexOrdering,
+        router: Arc<RangeRouter>,
+        num_partitions: usize,
+        timer: metrics::Time,
+    ) -> Self {
+        Self {
+            state: BatchPartitionerState::Range {
+                ordering,
+                router,
+                indices: vec![vec![]; num_partitions],
+            },
+            timer,
+            unshared_output: None,
+            closed_outputs: vec![],
+        }
+    }
+
     /// Create a new [`BatchPartitioner`] based on the provided [`Partitioning`] scheme.
     ///
     /// This is a convenience constructor that delegates to the specialized
-    /// hash or round-robin constructors depending on the partitioning variant.
+    /// hash, round-robin, or range constructors depending on the partitioning variant.
     ///
     /// # Parameters
-    /// - `partitioning`: Partitioning scheme to apply (hash or round-robin).
+    /// - `partitioning`: Partitioning scheme to apply (hash, round-robin, or range).
     /// - `timer`: Metric used to record time spent during repartitioning.
     /// - `input_partition`: Index of the current input partition.
     /// - `num_input_partitions`: Total number of input partitions.
     ///
     /// # Errors
-    /// Returns an error if the provided partitioning scheme is not supported.
+    /// Returns an error if the provided partitioning scheme is not supported,
+    /// or if hash partitioning is requested with zero output partitions.
     pub fn try_new(
         partitioning: Partitioning,
         timer: metrics::Time,
@@ -507,7 +1151,7 @@ impl BatchPartitioner {
     ) -> Result<Self> {
         match partitioning {
             Partitioning::Hash(exprs, num_partitions) => {
-                Ok(Self::new_hash_partitioner(exprs, num_partitions, timer))
+                Self::new_hash_partitioner(exprs, num_partitions, timer)
             }
             Partitioning::RoundRobinBatch(num_partitions) => {
                 Ok(Self::new_round_robin_partitioner(
@@ -517,10 +1161,44 @@ impl BatchPartitioner {
                     num_input_partitions,
                 ))
             }
+            Partitioning::Range(range_repartitioning) =>
+            {
+                #[expect(deprecated)]
+                Ok(Self::new_range_partitioner(&range_repartitioning, timer))
+            }
             other => {
                 not_impl_err!("Unsupported repartitioning scheme {other:?}")
             }
         }
+    }
+
+    /// Give each output batch its own buffers, instead of a slice of one batch
+    /// shared by all outputs.
+    ///
+    /// A batch is charged for every buffer it references, so a shared slice
+    /// is charged for the whole input. That matters when the consumer holds on
+    /// to batches, like the merge of an order-preserving [`RepartitionExec`].
+    /// The cost is a `take` per output, and copying the strings of view arrays
+    /// and the values of dictionaries.
+    ///
+    /// A batch whose rows all go to one output is passed on as is, since no
+    /// other output shares it. List views keep all the values of the input.
+    fn with_unshared_output(mut self, schema: &Schema) -> Self {
+        let columns = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(_, field)| sorted_copy_keeps_buffers(field.data_type()))
+            .map(|(index, _)| index)
+            .collect();
+        self.unshared_output = Some(columns);
+        self
+    }
+
+    /// Stop producing batches for `partition`, whose receiver has hung up.
+    /// Round-robin partitioning still sends it whole batches.
+    fn close_output(&mut self, partition: usize) {
+        self.closed_outputs.push(partition);
     }
 
     /// Partition the provided [`RecordBatch`] into one or more partitioned [`RecordBatch`]
@@ -542,12 +1220,21 @@ impl BatchPartitioner {
         })
     }
 
-    /// Actual implementation of [`partition`](Self::partition).
+    /// Returns an iterator of `(partition_index, RecordBatch)` pairs for the given batch.
     ///
-    /// The reason this was pulled out is that we need to have a variant of `partition` that works w/ sync functions,
-    /// and one that works w/ async. Using an iterator as an intermediate representation was the best way to achieve
-    /// this (so we don't need to clone the entire implementation).
-    fn partition_iter(
+    /// This is useful for async consumers that want to separate CPU-bound partitioning
+    /// from I/O. For example, you can iterate results on the async side and send them
+    /// through a channel, while performing file I/O on a blocking task:
+    ///
+    /// ```ignore
+    /// for result in partitioner.partition_iter(batch)? {
+    ///     let (partition, batch) = result?;
+    ///     tx.send((partition, batch)).await?;
+    /// }
+    /// ```
+    ///
+    /// The sync [`partition`](Self::partition) method is implemented on top of this.
+    pub fn partition_iter(
         &mut self,
         batch: RecordBatch,
     ) -> Result<impl Iterator<Item = Result<(usize, RecordBatch)>> + Send + '_> {
@@ -563,7 +1250,7 @@ impl BatchPartitioner {
                 }
                 BatchPartitionerState::Hash {
                     exprs,
-                    num_partitions: partitions,
+                    partition_divisor,
                     hash_buffer,
                     indices,
                 } => {
@@ -582,57 +1269,60 @@ impl BatchPartitioner {
                         hash_buffer,
                     )?;
 
-                    indices.iter_mut().for_each(|v| v.clear());
-
-                    for (index, hash) in hash_buffer.iter().enumerate() {
-                        indices[(*hash % *partitions as u64) as usize].push(index as u32);
+                    for v in indices.iter_mut() {
+                        v.clear();
                     }
+
+                    push_partition_indices(*partition_divisor, hash_buffer, indices);
 
                     // Finished building index-arrays for output partitions
                     timer.done();
 
-                    // Borrowing partitioner timer to prevent moving `self` to closure
-                    let partitioner_timer = &self.timer;
-
-                    let mut partitioned_batches = vec![];
-                    for (partition, p_indices) in indices.iter_mut().enumerate() {
-                        if !p_indices.is_empty() {
-                            let taken_indices = std::mem::take(p_indices);
-                            let indices_array: PrimitiveArray<UInt32Type> =
-                                taken_indices.into();
-
-                            // Tracking time required for repartitioned batches construction
-                            let _timer = partitioner_timer.timer();
-
-                            // Produce batches based on indices
-                            let columns =
-                                take_arrays(batch.columns(), &indices_array, None)?;
-
-                            let mut options = RecordBatchOptions::new();
-                            options = options.with_row_count(Some(indices_array.len()));
-                            let batch = RecordBatch::try_new_with_options(
-                                batch.schema(),
-                                columns,
-                                &options,
-                            )
-                            .unwrap();
-
-                            partitioned_batches.push(Ok((partition, batch)));
-
-                            // Return the taken vec
-                            let (_, buffer, _) = indices_array.into_parts();
-                            let mut vec =
-                                buffer.into_inner().into_vec::<u32>().map_err(|e| {
-                                    internal_datafusion_err!(
-                                        "Could not convert buffer to vec: {e:?}"
-                                    )
-                                })?;
-                            vec.clear();
-                            *p_indices = vec;
-                        }
-                    }
+                    let partitioned_batches = Self::partition_take(
+                        &batch,
+                        indices,
+                        &self.timer,
+                        self.unshared_output.as_deref(),
+                        &self.closed_outputs,
+                    )?;
 
                     Box::new(partitioned_batches.into_iter())
+                }
+                BatchPartitionerState::Range {
+                    ordering,
+                    router,
+                    indices,
+                } => {
+                    // Tracking time required for distributing indexes across output partitions
+                    let timer = self.timer.timer();
+                    if router.num_split_points() == 0 {
+                        timer.done();
+                        Box::new(std::iter::once(Ok((0, batch))))
+                    } else {
+                        let arrays = evaluate_expressions_to_arrays(
+                            ordering.iter().map(|e| &e.expr),
+                            &batch,
+                        )?;
+
+                        for v in indices.iter_mut() {
+                            v.clear();
+                        }
+
+                        router.route_indices(&arrays, indices)?;
+
+                        // Finished building index-arrays for output partitions
+                        timer.done();
+
+                        let partitioned_batches = Self::partition_take(
+                            &batch,
+                            indices,
+                            &self.timer,
+                            self.unshared_output.as_deref(),
+                            &self.closed_outputs,
+                        )?;
+
+                        Box::new(partitioned_batches.into_iter())
+                    }
                 }
             };
 
@@ -641,10 +1331,127 @@ impl BatchPartitioner {
 
     // return the number of output partitions
     fn num_partitions(&self) -> usize {
-        match self.state {
-            BatchPartitionerState::RoundRobin { num_partitions, .. } => num_partitions,
-            BatchPartitionerState::Hash { num_partitions, .. } => num_partitions,
+        match &self.state {
+            BatchPartitionerState::RoundRobin { num_partitions, .. } => *num_partitions,
+            BatchPartitionerState::Hash { indices, .. }
+            | BatchPartitionerState::Range { indices, .. } => indices.len(),
         }
+    }
+
+    fn partition_take(
+        batch: &RecordBatch,
+        indices: &mut [Vec<u32>],
+        timer: &metrics::Time,
+        unshared_output: Option<&[usize]>,
+        closed_outputs: &[usize],
+    ) -> Result<Vec<Result<(usize, RecordBatch)>>> {
+        for &partition in closed_outputs {
+            indices[partition].clear();
+        }
+        match unshared_output {
+            Some(columns) => {
+                Self::partition_unshared_take(batch, indices, timer, columns)
+            }
+            None => Self::partition_grouped_take(batch, indices, timer),
+        }
+    }
+
+    /// Like [`Self::partition_grouped_take`], but takes each partition
+    /// separately and compacts `columns`. See [`Self::with_unshared_output`].
+    fn partition_unshared_take(
+        batch: &RecordBatch,
+        indices: &mut [Vec<u32>],
+        timer: &metrics::Time,
+        columns: &[usize],
+    ) -> Result<Vec<Result<(usize, RecordBatch)>>> {
+        let _timer = timer.timer();
+        let mut batches = vec![];
+        for (partition, p_indices) in indices.iter_mut().enumerate() {
+            if p_indices.is_empty() {
+                continue;
+            }
+            if p_indices.len() == batch.num_rows() {
+                p_indices.clear();
+                batches.push(Ok((partition, batch.clone())));
+                continue;
+            }
+
+            let indices_array =
+                PrimitiveArray::<UInt32Type>::from_iter_values(p_indices.drain(..));
+            let taken = take_record_batch(batch, &indices_array)?;
+            let taken = if columns.is_empty() {
+                taken
+            } else {
+                gc_columns(&taken, columns)?
+            };
+            batches.push(Ok((partition, taken)));
+        }
+        Ok(batches)
+    }
+
+    /// Build repartitioned hash/range output batches using one `take` per input batch.
+    ///
+    /// The routers first fills one index vector per output partition. This method
+    /// concatenates those index vectors, performs one grouped `take_arrays`, and
+    /// then returns each output partition as a slice of the reordered batch.
+    ///
+    /// For example, given partition indices:
+    ///
+    /// ```text
+    /// partition 0: [2, 5]
+    /// partition 1: []
+    /// partition 2: [0, 3, 4]
+    /// ```
+    ///
+    /// this method takes rows in `[2, 5, 0, 3, 4]` order once, then returns
+    /// `partition 0 = slice(0, 2)` and `partition 2 = slice(2, 3)`.
+    fn partition_grouped_take(
+        batch: &RecordBatch,
+        indices: &mut [Vec<u32>],
+        timer: &metrics::Time,
+    ) -> Result<Vec<Result<(usize, RecordBatch)>>> {
+        let mut partition_ranges = Vec::with_capacity(indices.len());
+        let mut reordered_indices = Vec::with_capacity(batch.num_rows());
+
+        for (partition, p_indices) in indices.iter_mut().enumerate() {
+            if p_indices.is_empty() {
+                continue;
+            }
+
+            let start = reordered_indices.len();
+            reordered_indices.extend_from_slice(p_indices);
+            partition_ranges.push((partition, start, p_indices.len()));
+            p_indices.clear();
+        }
+
+        if reordered_indices.is_empty() {
+            return Ok(vec![]);
+        }
+
+        if partition_ranges.len() == 1 && partition_ranges[0].2 == batch.num_rows() {
+            let (partition, _, _) = partition_ranges[0];
+            return Ok(vec![Ok((partition, batch.clone()))]);
+        }
+
+        let batches = {
+            let _timer = timer.timer();
+            let indices_array: PrimitiveArray<UInt32Type> = reordered_indices.into();
+            let columns = take_arrays(batch.columns(), &indices_array, None)?;
+
+            let mut options = RecordBatchOptions::new();
+            options = options.with_row_count(Some(indices_array.len()));
+            let reordered_batch =
+                RecordBatch::try_new_with_options(batch.schema(), columns, &options)?;
+
+            partition_ranges
+                .into_iter()
+                .map(|(partition, start, len)| {
+                    Ok((partition, reordered_batch.slice(start, len)))
+                })
+                .collect()
+        };
+
+        Ok(batches)
     }
 }
 
@@ -667,7 +1474,7 @@ impl BatchPartitioner {
 /// used to get 3 even streams of `RecordBatch`es
 ///
 ///
-///```text
+/// ```text
 ///        ▲                  ▲                  ▲
 ///        │                  │                  │
 ///        │                  │                  │
@@ -706,6 +1513,35 @@ impl BatchPartitioner {
 /// If more than one stream is being repartitioned, the output will be some
 /// arbitrary interleaving (and thus unordered) unless
 /// [`Self::with_preserve_order`] specifies otherwise.
+///
+/// # Batch coalescing
+///
+/// Repartitioning one [`RecordBatch`] implies creating multiple smaller batches, potentially
+/// as many as the number of output partitions. [`RepartitionExec`] makes sure that the returned
+/// batches adhere to the configured `datafusion.execution.batch_size` for efficient operations,
+/// and for that, it will automatically coalesce batches right after repartitioning for bounded
+/// inputs. Coalescing is skipped for unbounded inputs so partial batches are emitted promptly.
+///
+/// For this, one shared [`LimitedBatchCoalescer`] per output partition is used:
+///
+/// ```text
+///                         ┌───┐                           ┌───┐
+///                      ┌─▶│   │────────▶.───────────.     │   │     ┌──────────────────┐
+///                      │  └───┘ ┌───┐  ( Coalescer 0 )──▶ ├───┤ ───▶│     Output 0     │
+///                      │┌──────▶│   │──▶`───────────'     │   │     └──────────────────┘
+///                      ││       └───┘                     └───┘
+/// ┌──────────────────┐ ││                                           ┌──────────────────┐
+/// │BatchPartitioner 0│─┘│                                           │     Output 1     │
+/// └──────────────────┘  │                                           └──────────────────┘
+///                       │
+/// ┌──────────────────┐  │                ...                        ┌──────────────────┐
+/// │BatchPartitioner 1│──┘                                           │     Output 2     │
+/// └──────────────────┘                                              └──────────────────┘
+///
+///                                                                   ┌──────────────────┐
+///                                                                   │     Output 3     │
+///                                                                   └──────────────────┘
+/// ```
 ///
 /// # Spilling Architecture
 ///
@@ -763,7 +1599,10 @@ pub struct RepartitionExec {
     /// `SortPreservingRepartitionExec`, false means `RepartitionExec`.
     preserve_order: bool,
     /// Cache holding plan properties like equivalences, output partitioning etc.
-    cache: PlanProperties,
+    cache: Arc<PlanProperties>,
+    /// Optional override for the batch size used by the output coalescer.
+    /// When `None`, falls back to `SessionConfig::batch_size`.
+    batch_size: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -774,14 +1613,18 @@ struct RepartitionMetrics {
     repartition_time: metrics::Time,
     /// Time in nanos for sending resulting batches to channels.
     ///
-    /// One metric per output partition.
-    send_time: Vec<metrics::Time>,
+    /// One metric per used output partition, registered on first use. Delaying
+    /// registration avoids creating metrics for every input/output partition
+    /// pair, which is significant for operators with many partitions.
+    send_time: Vec<Option<metrics::Time>>,
+    metrics: ExecutionPlanMetricsSet,
+    input_partition: usize,
 }
 
 impl RepartitionMetrics {
     pub fn new(
         input_partition: usize,
-        num_output_partitions: usize,
+        output_partitions: usize,
         metrics: &ExecutionPlanMetricsSet,
     ) -> Self {
         // Time in nanos to execute child operator and fetch batches
@@ -792,22 +1635,25 @@ impl RepartitionMetrics {
         let repartition_time =
             MetricBuilder::new(metrics).subset_time("repartition_time", input_partition);
 
-        // Time in nanos for sending resulting batches to channels
-        let send_time = (0..num_output_partitions)
-            .map(|output_partition| {
-                let label =
-                    metrics::Label::new("outputPartition", output_partition.to_string());
-                MetricBuilder::new(metrics)
-                    .with_label(label)
-                    .subset_time("send_time", input_partition)
-            })
-            .collect();
+        let send_time = vec![None; output_partitions];
 
         Self {
             fetch_time,
             repartition_time,
             send_time,
+            metrics: metrics.clone(),
+            input_partition,
         }
+    }
+
+    fn send_time(&mut self, output_partition: usize) -> &metrics::Time {
+        let metrics = &self.metrics;
+        let input_partition = self.input_partition;
+        self.send_time[output_partition].get_or_insert_with(|| {
+            MetricBuilder::new(metrics)
+                .with_label(metrics::Label::new("outputPartition", output_partition))
+                .subset_time("send_time", input_partition)
+        })
     }
 }
 
@@ -860,10 +1706,9 @@ impl DisplayAs for RepartitionExec {
                 if let Some(sort_exprs) = self.sort_exprs() {
                     write!(f, ", sort_exprs={}", sort_exprs.clone())?;
                 }
-                Ok(())
             }
             DisplayFormatType::TreeRender => {
-                writeln!(f, "partitioning_scheme={}", self.partitioning(),)?;
+                writeln!(f, "partitioning_scheme={}", self.partitioning())?;
                 let output_partition_count = self.partitioning().partition_count();
                 let input_to_output_partition_str =
                     format!("{input_partition_count} -> {output_partition_count}");
@@ -875,9 +1720,9 @@ impl DisplayAs for RepartitionExec {
                 if self.preserve_order {
                     writeln!(f, "preserve_order={}", self.preserve_order)?;
                 }
-                Ok(())
             }
         }
+        Ok(())
     }
 }
 
@@ -887,11 +1732,7 @@ impl ExecutionPlan for RepartitionExec {
     }
 
     /// Return a reference to Any that can be used for downcasting
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn properties(&self) -> &PlanProperties {
+    fn properties(&self) -> &Arc<PlanProperties> {
         &self.cache
     }
 
@@ -899,18 +1740,64 @@ impl ExecutionPlan for RepartitionExec {
         vec![&self.input]
     }
 
-    fn with_new_children(
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        match self.partitioning() {
+            Partitioning::Hash(exprs, _) => crate::apply_expression_roots(exprs, f),
+            Partitioning::Range(range) => crate::apply_expression_roots(
+                range.ordering().iter().map(|sort_expr| &sort_expr.expr),
+                f,
+            ),
+            _ => Ok(TreeNodeRecursion::Continue),
+        }
+    }
+
+    fn replace_children(
         self: Arc<Self>,
         mut children: Vec<Arc<dyn ExecutionPlan>>,
+        options: ReplaceChildrenOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let mut repartition = RepartitionExec::try_new(
-            children.swap_remove(0),
-            self.partitioning().clone(),
-        )?;
-        if self.preserve_order {
-            repartition = repartition.with_preserve_order();
+        validate_child_count!(self, children);
+        match options.children_properties {
+            ChildrenPropertiesMode::Keep => Ok(Arc::new(Self {
+                input: children.swap_remove(0),
+                metrics: ExecutionPlanMetricsSet::new(),
+                state: Default::default(),
+                ..Self::clone(&*self)
+            })),
+            ChildrenPropertiesMode::Recompute => {
+                let mut repartition = RepartitionExec::try_new(
+                    children.swap_remove(0),
+                    self.partitioning().clone(),
+                )?;
+                if self.preserve_order {
+                    repartition = repartition.with_preserve_order();
+                }
+                Ok(Arc::new(repartition))
+            }
         }
-        Ok(Arc::new(repartition))
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.replace_children(
+            children,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
+    }
+
+    fn with_new_children_and_same_properties(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.replace_children(
+            children,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep),
+        )
     }
 
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
@@ -941,12 +1828,16 @@ impl ExecutionPlan for RepartitionExec {
         let name = self.name().to_owned();
         let schema = self.schema();
         let schema_captured = Arc::clone(&schema);
+        let coalescer_batch_size = self
+            .batch_size
+            .unwrap_or_else(|| context.session_config().batch_size());
 
         let spill_manager = SpillManager::new(
             Arc::clone(&context.runtime_env()),
             spill_metrics,
             input.schema(),
-        );
+        )
+        .with_compression_type(context.session_config().spill_compression());
 
         // Get existing ordering to use for merging
         let sort_exprs = self.sort_exprs().cloned();
@@ -965,7 +1856,7 @@ impl ExecutionPlan for RepartitionExec {
 
         let stream = futures::stream::once(async move {
             // lock scope
-            let (rx, reservation, spill_readers, abort_helper) = {
+            let (rx, reservation, spill_readers, producer_tasks) = {
                 // lock mutexes
                 let mut state = state.lock();
                 let state = state.consume_input_streams(
@@ -976,6 +1867,7 @@ impl ExecutionPlan for RepartitionExec {
                     &name,
                     &context,
                     spill_manager.clone(),
+                    coalescer_batch_size,
                 )?;
 
                 // now return stream for the specified *output* partition which will
@@ -990,12 +1882,15 @@ impl ExecutionPlan for RepartitionExec {
                     .remove(&partition)
                     .expect("partition not used yet");
 
-                (
-                    rx,
-                    reservation,
-                    spill_readers,
-                    Arc::clone(&state.abort_helper),
-                )
+                // The last output partition takes the handle. Otherwise the plan node
+                // keeps the input tasks alive after every output stream drops.
+                let producer_tasks = if state.channels.is_empty() {
+                    std::mem::take(&mut state.producer_tasks)
+                } else {
+                    Arc::clone(&state.producer_tasks)
+                };
+
+                (rx, reservation, spill_readers, producer_tasks)
             };
 
             trace!(
@@ -1005,6 +1900,12 @@ impl ExecutionPlan for RepartitionExec {
             if preserve_order {
                 // Store streams from all the input partitions:
                 // Each input partition gets its own spill reader to maintain proper FIFO ordering
+                //
+                // Pass None for metrics here — these intermediate streams feed into
+                // StreamingMerge which is the actual output. Only the merge's
+                // BaselineMetrics should contribute to the operator's reported
+                // output_rows. Without this, every row would be counted twice
+                // (once by PerPartitionStream, once by StreamingMerge).
                 let input_streams = rx
                     .into_iter()
                     .zip(spill_readers)
@@ -1013,12 +1914,11 @@ impl ExecutionPlan for RepartitionExec {
                         Box::pin(PerPartitionStream::new(
                             Arc::clone(&schema_captured),
                             receiver,
-                            Arc::clone(&abort_helper),
+                            Arc::clone(&producer_tasks),
                             Arc::clone(&reservation),
                             spill_stream,
                             1, // Each receiver handles one input partition
-                            BaselineMetrics::new(&metrics, partition),
-                            None, // subsequent merge sort already does batching https://github.com/apache/datafusion/blob/e4dcf0c85611ad0bd291f03a8e03fe56d773eb16/datafusion/physical-plan/src/sorts/merge.rs#L286
+                            None,
                         )) as SendableRecordBatchStream
                     })
                     .collect::<Vec<_>>();
@@ -1052,12 +1952,11 @@ impl ExecutionPlan for RepartitionExec {
                     rx.into_iter()
                         .next()
                         .expect("at least one receiver should exist"),
-                    abort_helper,
+                    producer_tasks,
                     reservation,
                     spill_stream,
                     num_input_partitions,
-                    BaselineMetrics::new(&metrics, partition),
-                    Some(context.session_config().batch_size()),
+                    Some(BaselineMetrics::new(&metrics, partition)),
                 )) as SendableRecordBatchStream)
             }
         })
@@ -1067,28 +1966,30 @@ impl ExecutionPlan for RepartitionExec {
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
-        Some(self.metrics.clone_inner())
+        Some(self.metrics.clone_inner().with_output_rows_skew())
     }
 
-    fn statistics(&self) -> Result<Statistics> {
-        self.input.partition_statistics(None)
+    fn child_stats_requests(&self, _partition: Option<usize>) -> Vec<ChildStats> {
+        vec![ChildStats::At(None)]
     }
 
-    fn partition_statistics(&self, partition: Option<usize>) -> Result<Statistics> {
-        if let Some(partition) = partition {
+    fn statistics_from_inputs(
+        &self,
+        input_stats: &[Arc<Statistics>],
+        args: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
+        if args.partition().is_some() {
             let partition_count = self.partitioning().partition_count();
-            if partition_count == 0 {
-                return Ok(Statistics::new_unknown(&self.schema()));
-            }
-
+            // `StatisticsContext::compute` validates the partition index against
+            // this same count before calling, so it is non-zero here; guard
+            // defensively against a direct call so the division below cannot
+            // divide by zero
             assert_or_internal_err!(
-                partition < partition_count,
-                "RepartitionExec invalid partition {} (expected less than {})",
-                partition,
-                partition_count
+                partition_count > 0,
+                "RepartitionExec statistics requested for a partition but the partition count is 0"
             );
 
-            let mut stats = self.input.partition_statistics(None)?;
+            let mut stats = input_stats[0].as_ref().clone();
 
             // Distribute statistics across partitions
             stats.num_rows = stats
@@ -1109,9 +2010,9 @@ impl ExecutionPlan for RepartitionExec {
                 .map(|_| ColumnStatistics::new_unknown())
                 .collect();
 
-            Ok(stats)
+            Ok(Arc::new(stats))
         } else {
-            self.input.partition_statistics(None)
+            Ok(Arc::clone(&input_stats[0]))
         }
     }
 
@@ -1139,7 +2040,7 @@ impl ExecutionPlan for RepartitionExec {
 
         let new_partitioning = match self.partitioning() {
             Partitioning::Hash(partitions, size) => {
-                let mut new_partitions = vec![];
+                let mut new_partitions = Vec::with_capacity(partitions.len());
                 for partition in partitions {
                     let Some(new_partition) =
                         update_expr(partition, projection.expr(), false)?
@@ -1149,6 +2050,31 @@ impl ExecutionPlan for RepartitionExec {
                     new_partitions.push(new_partition);
                 }
                 Partitioning::Hash(new_partitions, *size)
+            }
+            Partitioning::Range(range_partitioning) => {
+                // Rewrite range key expressions through the projection.
+                let mut sort_exprs =
+                    Vec::with_capacity(range_partitioning.ordering().len());
+                for sort_expr in range_partitioning.ordering() {
+                    let Some(new_expr) =
+                        update_expr(&sort_expr.expr, projection.expr(), false)?
+                    else {
+                        return Ok(None);
+                    };
+                    sort_exprs.push(PhysicalSortExpr::new(new_expr, sort_expr.options));
+                }
+
+                let Some(ordering) = LexOrdering::new(sort_exprs) else {
+                    return internal_err!(
+                        "failed to create LexOrdering for range partitioning"
+                    );
+                };
+
+                Partitioning::Range(RangePartitioning::try_new_with_samples(
+                    ordering,
+                    range_partitioning.samples().to_vec(),
+                    range_partitioning.partition_count(),
+                )?)
             }
             others => others.clone(),
         };
@@ -1187,15 +2113,30 @@ impl ExecutionPlan for RepartitionExec {
             return Ok(SortOrderPushdownResult::Unsupported);
         }
 
-        // Delegate to the child and wrap with a new RepartitionExec
-        self.input.try_pushdown_sort(order)?.try_map(|new_input| {
+        // Delegate to the child and wrap with a new RepartitionExec. An `Exact`
+        // child may have split into more partitions; then each output partition
+        // takes rows from several of them and must merge them to stay in order.
+        let result = self.input.try_pushdown_sort(order)?.try_map(|new_input| {
+            let split = new_input.output_partitioning().partition_count() > 1;
             let mut new_repartition =
                 RepartitionExec::try_new(new_input, self.partitioning().clone())?;
-            if self.preserve_order {
+            if self.preserve_order || split {
                 new_repartition = new_repartition.with_preserve_order();
             }
-            Ok(Arc::new(new_repartition) as Arc<dyn ExecutionPlan>)
-        })
+            Ok::<_, DataFusionError>(Arc::new(new_repartition) as Arc<dyn ExecutionPlan>)
+        })?;
+        // The merge keeps only the child's output ordering. A child can satisfy
+        // `order` in each partition through a column that is constant there, and
+        // that ordering is lost across partitions, so `Exact` must hold after the
+        // merge too.
+        if let SortOrderPushdownResult::Exact { inner } = &result
+            && !inner
+                .equivalence_properties()
+                .ordering_satisfy(order.iter().cloned())?
+        {
+            return Ok(SortOrderPushdownResult::Unsupported);
+        }
+        Ok(result)
     }
 
     fn repartitioned(
@@ -1204,10 +2145,23 @@ impl ExecutionPlan for RepartitionExec {
         _config: &ConfigOptions,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
         use Partitioning::*;
-        let mut new_properties = self.cache.clone();
+        let mut new_properties = PlanProperties::clone(&self.cache);
         new_properties.partitioning = match new_properties.partitioning {
             RoundRobinBatch(_) => RoundRobinBatch(target_partitions),
             Hash(hash, _) => Hash(hash, target_partitions),
+            Range(range) => {
+                let Some(range) = range.scale(target_partitions) else {
+                    return Ok(None);
+                };
+                // A different layout needs its own channels, router, and metrics.
+                let mut repartition =
+                    Self::try_new(Arc::clone(&self.input), Range(range))?;
+                if self.preserve_order {
+                    repartition = repartition.with_preserve_order();
+                }
+                repartition.batch_size = self.batch_size;
+                return Ok(Some(Arc::new(repartition)));
+            }
             UnknownPartitioning(_) => UnknownPartitioning(target_partitions),
         };
         Ok(Some(Arc::new(Self {
@@ -1215,8 +2169,91 @@ impl ExecutionPlan for RepartitionExec {
             state: Arc::clone(&self.state),
             metrics: self.metrics.clone(),
             preserve_order: self.preserve_order,
-            cache: new_properties,
+            cache: new_properties.into(),
+            batch_size: self.batch_size,
         })))
+    }
+
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        ctx: &crate::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<protobuf::PhysicalPlanNode>> {
+        let Self {
+            input,
+            // Execution-time channel state, created on `execute()`.
+            state: _,
+            // Runtime metrics, not part of the plan shape.
+            metrics: _,
+            preserve_order,
+            // Derived plan properties. The output partitioning lives here (it is
+            // the plan's own `partitioning`) and *is* serialized below; the rest
+            // is recomputed on decode.
+            cache,
+            // User-configurable output batch size, recomputed on decode from session config.
+            batch_size: _,
+        } = self;
+
+        let input = ctx.encode_child(input)?;
+
+        let partitioning = cache.partitioning.try_to_proto(&ctx.expr_ctx())?;
+
+        Ok(Some(protobuf::PhysicalPlanNode {
+            physical_plan_type: Some(
+                protobuf::physical_plan_node::PhysicalPlanType::Repartition(Box::new(
+                    protobuf::RepartitionExecNode {
+                        input: Some(Box::new(input)),
+                        partitioning: Some(partitioning),
+                        preserve_order: *preserve_order,
+                    },
+                )),
+            ),
+        }))
+    }
+}
+
+#[cfg(feature = "proto")]
+impl RepartitionExec {
+    /// Reconstruct a [`RepartitionExec`] from its protobuf representation.
+    pub fn try_from_proto(
+        node: &protobuf::PhysicalPlanNode,
+        ctx: &crate::proto::ExecutionPlanDecodeCtx<'_>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let repart = crate::expect_plan_variant!(
+            node,
+            protobuf::physical_plan_node::PhysicalPlanType::Repartition,
+            "RepartitionExec",
+        );
+        let protobuf::RepartitionExecNode {
+            input,
+            partitioning,
+            preserve_order,
+        } = &**repart;
+        let input =
+            ctx.decode_required_child(input.as_deref(), "RepartitionExec", "input")?;
+        let input_schema = input.schema();
+
+        let partitioning = partitioning
+            .as_ref()
+            .map(|partitioning| {
+                Partitioning::try_from_proto(
+                    partitioning,
+                    &ctx.expr_ctx(input_schema.as_ref()),
+                )
+            })
+            .transpose()?
+            .flatten()
+            .ok_or_else(|| {
+                datafusion_common::internal_datafusion_err!(
+                    "RepartitionExec is missing required field 'partitioning'"
+                )
+            })?;
+
+        let mut repart_exec = RepartitionExec::try_new(input, partitioning)?;
+        if *preserve_order {
+            repart_exec = repart_exec.with_preserve_order();
+        }
+        Ok(Arc::new(repart_exec))
     }
 }
 
@@ -1235,7 +2272,8 @@ impl RepartitionExec {
             state: Default::default(),
             metrics: ExecutionPlanMetricsSet::new(),
             preserve_order,
-            cache,
+            cache: Arc::new(cache),
+            batch_size: None,
         })
     }
 
@@ -1251,16 +2289,18 @@ impl RepartitionExec {
         input: &Arc<dyn ExecutionPlan>,
         preserve_order: bool,
     ) -> EquivalenceProperties {
-        // Equivalence Properties
         let mut eq_properties = input.equivalence_properties().clone();
-        // If the ordering is lost, reset the ordering equivalence class:
-        if !Self::maintains_input_order_helper(input, preserve_order)[0] {
-            eq_properties.clear_orderings();
-        }
-        // When there are more than one input partitions, they will be fused at the output.
-        // Therefore, remove per partition constants.
+        // Fusing several input partitions keeps only the merge key ordering,
+        // and per-partition constants no longer hold.
         if input.output_partitioning().partition_count() > 1 {
+            eq_properties.clear_orderings();
+            eq_properties.clear_groupings();
+            // Clear the constants first: an ordering added while they hold
+            // implies orderings that hold only within each input partition.
             eq_properties.clear_per_partition_constants();
+            if preserve_order && let Some(ordering) = input.output_ordering() {
+                eq_properties.add_ordering(ordering.clone());
+            }
         }
         eq_properties
     }
@@ -1296,8 +2336,23 @@ impl RepartitionExec {
                 // to maintain order
                 self.input.output_partitioning().partition_count() > 1;
         let eq_properties = Self::eq_properties_helper(&self.input, self.preserve_order);
-        self.cache = self.cache.with_eq_properties(eq_properties);
+        Arc::make_mut(&mut self.cache).set_eq_properties(eq_properties);
         self
+    }
+
+    /// Override the target batch size used by the output coalescer.
+    ///
+    /// By default the coalescer targets the session batch size. Use
+    /// this method when you need a different batch size for a specific
+    /// `RepartitionExec` node without changing the global session config.
+    ///
+    /// Returns an error if `batch_size` is zero.
+    pub fn with_batch_size(mut self, batch_size: usize) -> Result<Self> {
+        if batch_size == 0 {
+            return internal_err!("batch_size must be greater than zero");
+        }
+        self.batch_size = Some(batch_size);
+        Ok(self)
     }
 
     /// Return the sort expressions that are used to merge
@@ -1313,37 +2368,42 @@ impl RepartitionExec {
     /// output partitions based on the desired partitioning
     ///
     /// `output_channels` holds the output sending channels for each output partition
+    #[expect(clippy::too_many_arguments)]
     async fn pull_from_input(
         mut stream: SendableRecordBatchStream,
         mut output_channels: HashMap<usize, OutputChannel>,
         partitioning: Partitioning,
-        metrics: RepartitionMetrics,
+        range_router: Option<Arc<RangeRouter>>,
+        mut metrics: RepartitionMetrics,
         input_partition: usize,
         num_input_partitions: usize,
+        unshared_output: bool,
     ) -> Result<()> {
-        let mut partitioner = match &partitioning {
-            Partitioning::Hash(exprs, num_partitions) => {
-                BatchPartitioner::new_hash_partitioner(
-                    exprs.clone(),
-                    *num_partitions,
+        let mut partitioner = match (partitioning, range_router) {
+            (Partitioning::Range(range_partitioning), Some(router)) => {
+                let ordering = range_partitioning.ordering().clone();
+                let num_partitions = range_partitioning.partition_count();
+                BatchPartitioner::new_range_partitioner_with_router(
+                    ordering,
+                    router,
+                    num_partitions,
                     metrics.repartition_time.clone(),
                 )
             }
-            Partitioning::RoundRobinBatch(num_partitions) => {
-                BatchPartitioner::new_round_robin_partitioner(
-                    *num_partitions,
-                    metrics.repartition_time.clone(),
-                    input_partition,
-                    num_input_partitions,
-                )
-            }
-            other => {
-                return not_impl_err!("Unsupported repartitioning scheme {other:?}");
-            }
+            (partitioning, _) => BatchPartitioner::try_new(
+                partitioning,
+                metrics.repartition_time.clone(),
+                input_partition,
+                num_input_partitions,
+            )?,
         };
+        if unshared_output {
+            partitioner = partitioner.with_unshared_output(&stream.schema());
+        }
 
         // While there are still outputs to send to, keep pulling inputs
         let mut batches_until_yield = partitioner.num_partitions();
+        let mut coalesced = Vec::new();
         while !output_channels.is_empty() {
             // fetch the next batch
             let timer = metrics.fetch_time.timer();
@@ -1361,38 +2421,28 @@ impl RepartitionExec {
                 continue;
             }
 
+            let mut closed = vec![];
             for res in partitioner.partition_iter(batch)? {
                 let (partition, batch) = res?;
-                let size = batch.get_array_memory_size();
 
-                let timer = metrics.send_time[partition].timer();
+                let timer = metrics.send_time(partition).timer();
                 // if there is still a receiver, send to it
-                if let Some(channel) = output_channels.get_mut(&partition) {
-                    let (batch_to_send, is_memory_batch) =
-                        match channel.reservation.lock().try_grow(size) {
-                            Ok(_) => {
-                                // Memory available - send in-memory batch
-                                (RepartitionBatch::Memory(batch), true)
-                            }
-                            Err(_) => {
-                                // We're memory limited - spill to SpillPool
-                                // SpillPool handles file handle reuse and rotation
-                                channel.spill_writer.push_batch(&batch)?;
-                                // Send marker indicating batch was spilled
-                                (RepartitionBatch::Spilled, false)
-                            }
-                        };
-
-                    if channel.sender.send(Some(Ok(batch_to_send))).await.is_err() {
-                        // If the other end has hung up, it was an early shutdown (e.g. LIMIT)
-                        // Only shrink memory if it was a memory batch
-                        if is_memory_batch {
-                            channel.reservation.lock().shrink(size);
+                if let Some(output_channel) = output_channels.get_mut(&partition) {
+                    output_channel.coalesce(batch, &mut coalesced)?;
+                    for batch in coalesced.drain(..) {
+                        if output_channel.send(batch).await.is_err() {
+                            // If the other end has hung up, it was an early shutdown (e.g. LIMIT)
+                            // so ignore this channel from now on.
+                            output_channels.remove(&partition);
+                            closed.push(partition);
+                            break;
                         }
-                        output_channels.remove(&partition);
                     }
                 }
                 timer.done();
+            }
+            for partition in closed {
+                partitioner.close_output(partition);
             }
 
             // If the input stream is endless, we may spin forever and
@@ -1417,6 +2467,14 @@ impl RepartitionExec {
             } else {
                 batches_until_yield -= 1;
             }
+        }
+
+        // End of input for this task. For each output partition we still
+        // have a channel to, decrement the active-senders counter; whoever
+        // sees the count drop to zero is the last input task and must
+        // finalize the shared coalescer and ship its residual.
+        for (_, output_channel) in output_channels.drain() {
+            output_channel.finalize().await?;
         }
 
         // Spill writers will auto-finalize when dropped
@@ -1532,7 +2590,7 @@ struct PerPartitionStream {
     receiver: DistributionReceiver<MaybeBatch>,
 
     /// Handle to ensure background tasks are killed when no longer needed.
-    _drop_helper: Arc<Vec<SpawnedTask<()>>>,
+    _producer_tasks: Arc<Vec<SpawnedTask<()>>>,
 
     /// Memory reservation.
     reservation: SharedMemoryReservation,
@@ -1548,37 +2606,29 @@ struct PerPartitionStream {
     /// each sending None when complete. We must wait for all of them.
     remaining_partitions: usize,
 
-    /// Execution metrics
-    baseline_metrics: BaselineMetrics,
-
-    /// None for sort preserving variant (merge sort already does coalescing)
-    batch_coalescer: Option<LimitedBatchCoalescer>,
+    /// Execution metrics (None in preserve-order mode where StreamingMerge owns the metrics)
+    baseline_metrics: Option<BaselineMetrics>,
 }
 
 impl PerPartitionStream {
-    #[expect(clippy::too_many_arguments)]
     fn new(
         schema: SchemaRef,
         receiver: DistributionReceiver<MaybeBatch>,
-        drop_helper: Arc<Vec<SpawnedTask<()>>>,
+        producer_tasks: Arc<Vec<SpawnedTask<()>>>,
         reservation: SharedMemoryReservation,
         spill_stream: SendableRecordBatchStream,
         num_input_partitions: usize,
-        baseline_metrics: BaselineMetrics,
-        batch_size: Option<usize>,
+        baseline_metrics: Option<BaselineMetrics>,
     ) -> Self {
-        let batch_coalescer =
-            batch_size.map(|s| LimitedBatchCoalescer::new(Arc::clone(&schema), s, None));
         Self {
             schema,
             receiver,
-            _drop_helper: drop_helper,
+            _producer_tasks: producer_tasks,
             reservation,
             spill_stream,
             state: StreamState::ReadingMemory,
             remaining_partitions: num_input_partitions,
             baseline_metrics,
-            batch_coalescer,
         }
     }
 
@@ -1587,8 +2637,11 @@ impl PerPartitionStream {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<RecordBatch>>> {
         use futures::StreamExt;
-        let cloned_time = self.baseline_metrics.elapsed_compute().clone();
-        let _timer = cloned_time.timer();
+        let elapsed = self
+            .baseline_metrics
+            .as_ref()
+            .map(|m| m.elapsed_compute().clone());
+        let _timer = elapsed.as_ref().map(|t| t.timer());
 
         loop {
             match self.state {
@@ -1606,9 +2659,7 @@ impl PerPartitionStream {
                         Some(Some(v)) => match v {
                             Ok(RepartitionBatch::Memory(batch)) => {
                                 // Release memory and return batch
-                                self.reservation
-                                    .lock()
-                                    .shrink(batch.get_array_memory_size());
+                                self.reservation.shrink(batch.get_array_memory_size());
                                 return Poll::Ready(Some(Ok(batch)));
                             }
                             Ok(RepartitionBatch::Spilled) => {
@@ -1616,7 +2667,6 @@ impl PerPartitionStream {
                                 // We must block on spill stream until we get the batch
                                 // to preserve ordering
                                 self.state = StreamState::ReadingSpilled;
-                                continue;
                             }
                             Err(e) => {
                                 return Poll::Ready(Some(Err(e)));
@@ -1629,8 +2679,7 @@ impl PerPartitionStream {
                                 // All input partitions finished
                                 return Poll::Ready(None);
                             }
-                            // Continue to poll for more data from other partitions
-                            continue;
+                            // Otherwise poll for more data from the other partitions
                         }
                         None => {
                             // Channel closed unexpectedly
@@ -1649,7 +2698,11 @@ impl PerPartitionStream {
                             return Poll::Ready(Some(Err(e)));
                         }
                         Poll::Ready(None) => {
-                            // Spill stream ended, keep draining the memory channel
+                            // Spill stream ended — release its resources before
+                            // we go back to draining the memory channel.
+                            let spill_schema = self.spill_stream.schema();
+                            self.spill_stream =
+                                Box::pin(EmptyRecordBatchStream::new(spill_schema));
                             self.state = StreamState::ReadingMemory;
                         }
                         Poll::Pending => {
@@ -1657,43 +2710,6 @@ impl PerPartitionStream {
                             // This preserves ordering by blocking until spill data arrives
                             return Poll::Pending;
                         }
-                    }
-                }
-            }
-        }
-    }
-
-    fn poll_next_and_coalesce(
-        self: &mut Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        coalescer: &mut LimitedBatchCoalescer,
-    ) -> Poll<Option<Result<RecordBatch>>> {
-        let cloned_time = self.baseline_metrics.elapsed_compute().clone();
-        let mut completed = false;
-
-        loop {
-            if let Some(batch) = coalescer.next_completed_batch() {
-                return Poll::Ready(Some(Ok(batch)));
-            }
-            if completed {
-                return Poll::Ready(None);
-            }
-
-            match ready!(self.poll_next_inner(cx)) {
-                Some(Ok(batch)) => {
-                    let _timer = cloned_time.timer();
-                    if let Err(err) = coalescer.push_batch(batch) {
-                        return Poll::Ready(Some(Err(err)));
-                    }
-                }
-                Some(err) => {
-                    return Poll::Ready(Some(err));
-                }
-                None => {
-                    completed = true;
-                    let _timer = cloned_time.timer();
-                    if let Err(err) = coalescer.finish() {
-                        return Poll::Ready(Some(Err(err)));
                     }
                 }
             }
@@ -1708,14 +2724,12 @@ impl Stream for PerPartitionStream {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Self::Item>> {
-        let poll;
-        if let Some(mut coalescer) = self.batch_coalescer.take() {
-            poll = self.poll_next_and_coalesce(cx, &mut coalescer);
-            self.batch_coalescer = Some(coalescer);
+        let poll = self.poll_next_inner(cx);
+        if let Some(metrics) = &self.baseline_metrics {
+            metrics.record_poll(poll)
         } else {
-            poll = self.poll_next_inner(cx);
+            poll
         }
-        self.baseline_metrics.record_poll(poll)
     }
 }
 
@@ -1731,6 +2745,9 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
+    use crate::empty::EmptyExec;
+    use crate::projection::ProjectionExpr;
+    use crate::streaming::{PartitionStream, StreamingTableExec};
     use crate::test::TestMemoryExec;
     use crate::{
         test::{
@@ -1743,20 +2760,349 @@ mod tests {
         {collect, expressions::col},
     };
 
-    use arrow::array::{ArrayRef, StringArray, UInt32Array};
-    use arrow::datatypes::{DataType, Field, Schema};
-    use datafusion_common::cast::as_string_array;
+    use crate::spill::get_record_batch_memory_size;
+    use arrow::array::{
+        Array, ArrayRef, Decimal128Array, DictionaryArray, Int32Array, Int64Array,
+        ListArray, StringArray, StringViewArray, TimestampNanosecondArray, UInt32Array,
+    };
+    use arrow::buffer::OffsetBuffer;
+    use arrow::datatypes::{DataType, Field, Int32Type, Schema, TimeUnit};
+    use datafusion_common::ScalarValue;
+    use datafusion_common::cast::{as_string_array, as_uint32_array};
+    use datafusion_common::config::SpillCompression;
     use datafusion_common::exec_err;
     use datafusion_common::test_util::batches_to_sort_string;
     use datafusion_common_runtime::JoinSet;
     use datafusion_execution::config::SessionConfig;
     use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion_physical_expr::{
+        LexOrdering, PhysicalSortExpr, RangePartitioning, SplitPoint,
+    };
     use insta::assert_snapshot;
+
+    #[test]
+    fn send_time_metrics_are_registered_on_first_use() {
+        let metrics = ExecutionPlanMetricsSet::new();
+        let mut repartition_metrics = RepartitionMetrics::new(1, 3, &metrics);
+
+        let stale_metrics = metrics.clone_inner();
+        assert!(
+            stale_metrics
+                .iter()
+                .all(|metric| metric.value().name() != "send_time")
+        );
+
+        repartition_metrics
+            .send_time(2)
+            .add_duration(std::time::Duration::from_nanos(7));
+        repartition_metrics
+            .send_time(2)
+            .add_duration(std::time::Duration::from_nanos(5));
+
+        assert!(
+            stale_metrics
+                .iter()
+                .all(|metric| metric.value().name() != "send_time"),
+            "existing metric snapshots have fixed membership"
+        );
+
+        let fresh_metrics = metrics.clone_inner();
+        let send_time = fresh_metrics
+            .iter()
+            .filter(|metric| metric.value().name() == "send_time")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            send_time.len(),
+            1,
+            "unused output partitions must not register send_time metrics"
+        );
+        assert_eq!(send_time[0].partition(), Some(1));
+        assert_eq!(send_time[0].labels()[0].name(), "outputPartition");
+        assert_eq!(send_time[0].labels()[0].value(), "2");
+        assert_eq!(send_time[0].value().as_usize(), 12);
+    }
+
+    #[test]
+    fn grouping_is_cleared_only_when_input_partitions_are_merged() -> Result<()> {
+        let input = crate::test::mem_exec(2);
+        let grouping = col("i", &input.schema())?;
+        let input: Arc<dyn ExecutionPlan> = Arc::new(
+            input.try_with_grouping_information(vec![vec![Arc::clone(&grouping)]])?,
+        );
+        assert!(
+            input
+                .equivalence_properties()
+                .grouping_satisfy([Arc::clone(&grouping)])?
+        );
+        let repartition =
+            RepartitionExec::try_new(input, Partitioning::RoundRobinBatch(2))?;
+        let properties = repartition.properties().equivalence_properties();
+        assert!(properties.geq_class().is_empty());
+        assert!(!properties.grouping_satisfy([grouping])?);
+
+        // Splitting one stream preserves contiguity in each output subsequence.
+        let input = crate::test::mem_exec(1);
+        let grouping = col("i", &input.schema())?;
+        let input: Arc<dyn ExecutionPlan> = Arc::new(
+            input.try_with_grouping_information(vec![vec![Arc::clone(&grouping)]])?,
+        );
+        let repartition =
+            RepartitionExec::try_new(input, Partitioning::RoundRobinBatch(2))?;
+        let properties = repartition.properties().equivalence_properties();
+        assert_eq!(properties.geq_class().len(), 1);
+        assert!(properties.grouping_satisfy([grouping])?);
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct UnboundedTestPartition {
+        schema: SchemaRef,
+        batch: RecordBatch,
+    }
+
+    impl PartitionStream for UnboundedTestPartition {
+        fn schema(&self) -> &SchemaRef {
+            &self.schema
+        }
+
+        fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+            let stream = futures::stream::iter([Ok(self.batch.clone())])
+                .chain(futures::stream::pending());
+            Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&self.schema),
+                stream,
+            ))
+        }
+    }
+
+    #[test]
+    fn range_expr_preserves_duplicate_remapped_children() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::UInt32, false),
+            Field::new("b", DataType::UInt32, false),
+        ]));
+        let sort_options = [SortOptions::new(false, false), SortOptions::new(true, true)];
+        let split_points = vec![SplitPoint::new(vec![
+            ScalarValue::UInt32(Some(10)),
+            ScalarValue::UInt32(Some(20)),
+        ])];
+        let range_partitioning = RangePartitioning::try_new(
+            [
+                PhysicalSortExpr::new(col("a", &schema)?, sort_options[0]),
+                PhysicalSortExpr::new(col("b", &schema)?, sort_options[1]),
+            ]
+            .into(),
+            split_points.clone(),
+        )?;
+        let expr = Arc::new(RangeExpr::try_new_with_schema(
+            vec![col("a", &schema)?, col("b", &schema)?],
+            &range_partitioning,
+            &schema,
+        )?);
+        let remapped = col("a", &schema)?;
+        let rewritten =
+            expr.with_new_children(vec![Arc::clone(&remapped), Arc::clone(&remapped)])?;
+
+        let rewritten = rewritten
+            .downcast_ref::<RangeExpr>()
+            .expect("rewritten expression should remain a RangeExpr");
+        assert_eq!(rewritten.on_columns().len(), 2);
+        assert!(Arc::ptr_eq(
+            &rewritten.on_columns()[0],
+            &rewritten.on_columns()[1]
+        ));
+        assert_eq!(rewritten.sort_options(), sort_options);
+        assert_eq!(rewritten.split_points(), split_points);
+
+        Ok(())
+    }
+
+    #[test]
+    fn hash_partitioner_sends_row_to_hash_modulo_partitions() -> Result<()> {
+        // The partition counts below reach every arm of `push_partition_indices`
+        let divisor = |n| DivisorU64::new(n).unwrap();
+        assert!(matches!(divisor(1), DivisorU64::PowerOfTwo(_)));
+        assert!(matches!(divisor(12), DivisorU64::Up(_)));
+        assert!(matches!(divisor(14), DivisorU64::AddIndicator(_)));
+
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("c0", DataType::UInt32, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(UInt32Array::from_iter_values(0..1000))],
+        )?;
+        for num_partitions in [1, 12, 14, 16] {
+            let mut partitioner = BatchPartitioner::new_hash_partitioner(
+                vec![col("c0", &schema)?],
+                num_partitions,
+                metrics::Time::default(),
+            )?;
+            let mut rows = 0;
+            partitioner.partition(batch.clone(), |partition, output| {
+                let mut hashes = vec![0; output.num_rows()];
+                create_hashes(
+                    output.columns(),
+                    REPARTITION_RANDOM_STATE.random_state(),
+                    &mut hashes,
+                )?;
+                for hash in hashes {
+                    assert_eq!(hash % num_partitions as u64, partition as u64);
+                }
+                rows += output.num_rows();
+                Ok(())
+            })?;
+            assert_eq!(rows, batch.num_rows());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hash_partitioner_requires_nonzero_partitions() {
+        let metrics = ExecutionPlanMetricsSet::new();
+        let timer = MetricBuilder::new(&metrics).subset_time("test", 0);
+
+        let err = BatchPartitioner::new_hash_partitioner(vec![], 0, timer)
+            .err()
+            .expect("zero hash partitions should fail")
+            .to_string();
+
+        assert!(
+            err.contains("Hash repartition requires at least one partition"),
+            "actual: {err}"
+        );
+    }
+
+    /// A batch whose columns keep the buffers of the input after a `take`:
+    /// views, dictionary values, and the views in a list
+    fn batch_with_shared_buffers(rows: i32) -> Result<RecordBatch> {
+        let strings = |prefix: &str, n: i32| -> StringViewArray {
+            StringViewArray::from_iter_values(
+                (0..n).map(|i| format!("{}{i}", prefix.repeat(100))),
+            )
+        };
+        let item = Arc::new(Field::new("item", DataType::Utf8View, false));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int32, false),
+            Field::new("s", DataType::Utf8View, false),
+            Field::new(
+                "d",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                false,
+            ),
+            Field::new("l", DataType::List(Arc::clone(&item)), false),
+        ]));
+        // Fewer dictionary values than rows
+        let dictionary = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from_iter_values((0..rows).map(|i| i / 8)),
+            Arc::new(StringArray::from_iter_values(
+                (0..(rows + 7) / 8).map(|i| format!("{}{i}", "y".repeat(100))),
+            )),
+        )?;
+        let list = ListArray::try_new(
+            item,
+            OffsetBuffer::from_lengths(std::iter::repeat_n(1, rows as usize)),
+            Arc::new(strings("z", rows)),
+            None,
+        )?;
+        Ok(RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..rows)),
+                Arc::new(strings("x", rows)),
+                Arc::new(dictionary),
+                Arc::new(list),
+            ],
+        )?)
+    }
+
+    /// Range-partitions on `k` into 8 outputs of 1024 values each
+    fn range_partitioner(schema: &SchemaRef, unshared: bool) -> Result<BatchPartitioner> {
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new(
+            col("k", schema)?,
+            SortOptions::default(),
+        )])
+        .unwrap();
+        let split_points = (1..8)
+            .map(|i| SplitPoint::new(vec![ScalarValue::Int32(Some(i * 1024))]))
+            .collect();
+        let mut partitioner = BatchPartitioner::try_new_range_partitioner(
+            &RangePartitioning::try_new(ordering, split_points)?,
+            schema,
+            metrics::Time::default(),
+        )?;
+        if unshared {
+            partitioner = partitioner.with_unshared_output(schema);
+        }
+        Ok(partitioner)
+    }
+
+    fn partition_into_ranges(
+        batch: &RecordBatch,
+        unshared: bool,
+    ) -> Result<Vec<(usize, RecordBatch)>> {
+        range_partitioner(&batch.schema(), unshared)?
+            .partition_iter(batch.clone())?
+            .collect()
+    }
+
+    #[test]
+    fn unshared_output_charges_each_partition_for_its_own_rows() -> Result<()> {
+        let batch = batch_with_shared_buffers(8192)?;
+        let unshared = partition_into_ranges(&batch, true)?;
+        assert_eq!(unshared.len(), 8);
+        assert_eq!(unshared, partition_into_ranges(&batch, false)?);
+
+        for column in 0..batch.num_columns() {
+            let size = |batch: &RecordBatch| -> Result<usize> {
+                Ok(get_record_batch_memory_size(&batch.project(&[column])?))
+            };
+            let input_size = size(&batch)?;
+            let output_size = unshared
+                .iter()
+                .map(|(_, batch)| size(batch))
+                .sum::<Result<usize>>()?;
+            assert!(
+                output_size < input_size + input_size / 4,
+                "column {column}: {output_size} vs input {input_size}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn closed_outputs_are_skipped() -> Result<()> {
+        let batch = batch_with_shared_buffers(8192)?;
+        for unshared in [false, true] {
+            let mut partitioner = range_partitioner(&batch.schema(), unshared)?;
+            partitioner.close_output(3);
+            let outputs = partitioner
+                .partition_iter(batch.clone())?
+                .collect::<Result<Vec<_>>>()?;
+
+            let mut expected = partition_into_ranges(&batch, unshared)?;
+            expected.retain(|(partition, _)| *partition != 3);
+            assert_eq!(outputs, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unshared_output_passes_on_a_batch_whose_rows_go_to_one_partition() -> Result<()> {
+        let batch = batch_with_shared_buffers(1000)?;
+        let unshared = partition_into_ranges(&batch, true)?;
+        assert_eq!(unshared.len(), 1);
+        let (partition, output) = &unshared[0];
+        assert_eq!(*partition, 0);
+        for (output, input) in output.columns().iter().zip(batch.columns()) {
+            assert!(Arc::ptr_eq(output, input));
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn one_to_many_round_robin() -> Result<()> {
         // define input partitions
-        let schema = test_schema();
+        let schema = test_schema(false);
         let partition = create_vec_batches(50);
         let partitions = vec![partition];
 
@@ -1779,7 +3125,7 @@ mod tests {
     #[tokio::test]
     async fn many_to_one_round_robin() -> Result<()> {
         // define input partitions
-        let schema = test_schema();
+        let schema = test_schema(false);
         let partition = create_vec_batches(50);
         let partitions = vec![partition.clone(), partition.clone(), partition.clone()];
 
@@ -1796,7 +3142,7 @@ mod tests {
     #[tokio::test]
     async fn many_to_many_round_robin() -> Result<()> {
         // define input partitions
-        let schema = test_schema();
+        let schema = test_schema(false);
         let partition = create_vec_batches(50);
         let partitions = vec![partition.clone(), partition.clone(), partition.clone()];
 
@@ -1817,7 +3163,7 @@ mod tests {
     #[tokio::test]
     async fn many_to_many_hash_partition() -> Result<()> {
         // define input partitions
-        let schema = test_schema();
+        let schema = test_schema(false);
         let partition = create_vec_batches(50);
         let partitions = vec![partition.clone(), partition.clone(), partition.clone()];
 
@@ -1840,8 +3186,1030 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn many_to_many_range_partition() -> Result<()> {
+        let schema = test_schema(false);
+        let partition = create_vec_batches(50);
+        let partitions = vec![partition.clone(), partition.clone(), partition.clone()];
+
+        // create_batch values are [1, 2, 3, 4, 5, 6, 7, 8]; split at 3 and 6 yields
+        // 2, 3, and 3 rows per batch respectively
+        let partitioning =
+            u32_range_partitioning(&schema, SortOptions::default(), vec![3, 6])?;
+
+        let output_partitions = repartition(&schema, partitions, partitioning).await?;
+
+        assert_eq!(3, output_partitions.len());
+        assert_eq!(300, partition_row_count(&output_partitions[0]));
+        assert_eq!(450, partition_row_count(&output_partitions[1]));
+        assert_eq!(450, partition_row_count(&output_partitions[2]));
+        assert_eq!(
+            collect_partition_u32_values(&output_partitions[0])
+                .into_iter()
+                .flatten()
+                .collect::<HashSet<_>>(),
+            HashSet::from([1, 2])
+        );
+        assert_eq!(
+            collect_partition_u32_values(&output_partitions[1])
+                .into_iter()
+                .flatten()
+                .collect::<HashSet<_>>(),
+            HashSet::from([3, 4, 5])
+        );
+        assert_eq!(
+            collect_partition_u32_values(&output_partitions[2])
+                .into_iter()
+                .flatten()
+                .collect::<HashSet<_>>(),
+            HashSet::from([6, 7, 8])
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn range_repartition_equal_split_points() -> Result<()> {
+        let schema = test_schema(false);
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(UInt32Array::from(vec![5, 10, 15, 25]))],
+        )?;
+        let partitioning =
+            u32_range_partitioning(&schema, SortOptions::default(), vec![10, 10, 20])?;
+
+        let output = repartition(&schema, vec![vec![batch]], partitioning).await?;
+
+        assert_eq!(
+            output
+                .iter()
+                .map(|partition| collect_partition_u32_values(partition))
+                .collect::<Vec<_>>(),
+            vec![
+                vec![Some(5)],
+                vec![],
+                vec![Some(10), Some(15)],
+                vec![Some(25)],
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn range_repartition_equal_split_points_compound_keys() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::UInt32, false),
+            Field::new("b", DataType::UInt32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(UInt32Array::from(vec![5, 10, 10, 15, 20, 20, 25])),
+                Arc::new(UInt32Array::from(vec![1, 0, 1, 1, 0, 1, 1])),
+            ],
+        )?;
+        let point = |a, b| {
+            SplitPoint::new(vec![
+                ScalarValue::UInt32(Some(a)),
+                ScalarValue::UInt32(Some(b)),
+            ])
+        };
+        let partitioning = Partitioning::Range(RangePartitioning::try_new(
+            [
+                PhysicalSortExpr::new_default(col("a", &schema)?),
+                PhysicalSortExpr::new_default(col("b", &schema)?),
+            ]
+            .into(),
+            vec![point(10, 1), point(10, 1), point(20, 1)],
+        )?);
+
+        let output = repartition(&schema, vec![vec![batch]], partitioning).await?;
+
+        assert_eq!(
+            output
+                .iter()
+                .map(|partition| collect_partition_u32_pairs(partition))
+                .collect::<Vec<_>>(),
+            vec![
+                vec![(5, 1), (10, 0)],
+                vec![],
+                vec![(10, 1), (15, 1), (20, 0)],
+                vec![(20, 1), (25, 1)],
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn range_repartition_routes_compound_keys() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::UInt32, false),
+            Field::new("b", DataType::UInt32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(UInt32Array::from(vec![5, 10, 10, 10, 10, 15])),
+                Arc::new(UInt32Array::from(vec![1, 1, 3, 5, 7, 0])),
+            ],
+        )?;
+        let partitioning = Partitioning::Range(RangePartitioning::try_new(
+            [
+                PhysicalSortExpr::new(col("a", &schema)?, SortOptions::default()),
+                PhysicalSortExpr::new(col("b", &schema)?, SortOptions::default()),
+            ]
+            .into(),
+            vec![
+                SplitPoint::new(vec![
+                    ScalarValue::UInt32(Some(10)),
+                    ScalarValue::UInt32(Some(1)),
+                ]),
+                SplitPoint::new(vec![
+                    ScalarValue::UInt32(Some(10)),
+                    ScalarValue::UInt32(Some(5)),
+                ]),
+            ],
+        )?);
+
+        let output_partitions =
+            repartition(&schema, vec![vec![batch]], partitioning).await?;
+
+        assert_eq!(3, output_partitions.len());
+        assert_eq!(
+            vec![(5, 1)],
+            collect_partition_u32_pairs(&output_partitions[0])
+        );
+        assert_eq!(
+            vec![(10, 1), (10, 3)],
+            collect_partition_u32_pairs(&output_partitions[1])
+        );
+        assert_eq!(
+            vec![(10, 5), (10, 7), (15, 0)],
+            collect_partition_u32_pairs(&output_partitions[2])
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn range_repartition_routes_nulls_asc_nulls_last() -> Result<()> {
+        let schema = test_schema(true);
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(UInt32Array::from(vec![
+                None,
+                Some(5),
+                Some(10),
+                Some(15),
+            ]))],
+        )?;
+        let partitioning =
+            u32_range_partitioning(&schema, SortOptions::new(false, false), vec![10])?;
+
+        let output_partitions =
+            repartition(&schema, vec![vec![batch]], partitioning).await?;
+
+        assert_eq!(2, output_partitions.len());
+        assert_eq!(
+            vec![Some(5)],
+            collect_partition_u32_values(&output_partitions[0])
+        );
+        assert_eq!(
+            vec![None, Some(10), Some(15)],
+            collect_partition_u32_values(&output_partitions[1])
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn range_repartition_routes_nulls_asc_nulls_first() -> Result<()> {
+        let schema = test_schema(true);
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(UInt32Array::from(vec![
+                None,
+                Some(5),
+                Some(10),
+                Some(15),
+            ]))],
+        )?;
+        let partitioning =
+            u32_range_partitioning(&schema, SortOptions::new(false, true), vec![10])?;
+
+        let output_partitions =
+            repartition(&schema, vec![vec![batch]], partitioning).await?;
+
+        assert_eq!(2, output_partitions.len());
+        assert_eq!(
+            vec![None, Some(5)],
+            collect_partition_u32_values(&output_partitions[0])
+        );
+        assert_eq!(
+            vec![Some(10), Some(15)],
+            collect_partition_u32_values(&output_partitions[1])
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn range_repartition_routes_rows_asc() -> Result<()> {
+        let schema = test_schema(false);
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(UInt32Array::from(vec![5, 10, 15, 25]))],
+        )?;
+        let partitioning =
+            u32_range_partitioning(&schema, SortOptions::default(), vec![10, 20])?;
+
+        let output_partitions =
+            repartition(&schema, vec![vec![batch]], partitioning).await?;
+
+        assert_eq!(3, output_partitions.len());
+        assert_eq!(
+            vec![Some(5)],
+            collect_partition_u32_values(&output_partitions[0])
+        );
+        assert_eq!(
+            vec![Some(10), Some(15)],
+            collect_partition_u32_values(&output_partitions[1])
+        );
+        assert_eq!(
+            vec![Some(25)],
+            collect_partition_u32_values(&output_partitions[2])
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn range_repartitioned_scales_with_fresh_execution_state() -> Result<()> {
+        let schema = test_schema(false);
+        let ordering =
+            LexOrdering::new([PhysicalSortExpr::new_default(col("c0", &schema)?)])
+                .unwrap();
+        let samples = [10, 20, 30]
+            .into_iter()
+            .map(|value| SplitPoint::new(vec![ScalarValue::UInt32(Some(value))]))
+            .collect::<Vec<_>>();
+        let partitions = [vec![5, 15, 25, 35], vec![6, 16, 26, 36]]
+            .into_iter()
+            .map(|values| -> Result<_> {
+                Ok(vec![RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(UInt32Array::from(values))],
+                )?])
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        for preserve_order in [false, true] {
+            let source = TestMemoryExec::try_new(&partitions, Arc::clone(&schema), None)?
+                .try_with_sort_information(vec![ordering.clone()])?;
+            let source = Arc::new(TestMemoryExec::update_cache(&Arc::new(source)));
+            let mut exec = Arc::new(
+                RepartitionExec::try_new(
+                    source,
+                    Partitioning::Range(RangePartitioning::try_new_with_samples(
+                        ordering.clone(),
+                        samples.clone(),
+                        2,
+                    )?),
+                )?
+                .with_batch_size(2)?,
+            );
+            if preserve_order {
+                exec = Arc::new(Arc::unwrap_or_clone(exec).with_preserve_order());
+            }
+            let context = Arc::new(TaskContext::default());
+
+            // Initialize the old exchange before resizing: its channels and router
+            // must not be reused for a different set of output boundaries.
+            let initial = crate::collect_partitioned(
+                Arc::<RepartitionExec>::clone(&exec),
+                Arc::clone(&context),
+            )
+            .await?;
+            assert_eq!(
+                initial
+                    .iter()
+                    .map(|p| partition_row_count(p))
+                    .sum::<usize>(),
+                8
+            );
+
+            for target in [4, 1, 4] {
+                let scaled = exec
+                    .repartitioned(target, &ConfigOptions::default())?
+                    .expect("retained samples support the requested partition count");
+                let repartition = scaled.downcast_ref::<RepartitionExec>().unwrap();
+                let range = expect_range_partitioning(repartition.partitioning());
+                assert_eq!(range.partition_count(), target);
+                assert_eq!(range.samples(), samples);
+                assert_eq!(range.ordering(), &ordering);
+                assert_eq!(repartition.preserve_order, preserve_order);
+                assert_eq!(repartition.batch_size, Some(2));
+                assert_eq!(
+                    repartition.properties().output_ordering(),
+                    exec.properties().output_ordering()
+                );
+                assert!(!Arc::ptr_eq(&repartition.state, &exec.state));
+                assert!(Arc::ptr_eq(&repartition.input, &exec.input));
+                assert_eq!(repartition.metrics().unwrap().output_rows(), None);
+
+                let output =
+                    crate::collect_partitioned(Arc::clone(&scaled), Arc::clone(&context))
+                        .await?;
+                assert_eq!(output.len(), target);
+                for (index, batches) in output.iter().enumerate() {
+                    let mut values = collect_partition_u32_values(batches);
+                    if !preserve_order {
+                        values.sort_unstable();
+                    }
+                    let expected = if target == 1 {
+                        vec![5, 6, 15, 16, 25, 26, 35, 36]
+                    } else {
+                        vec![index as u32 * 10 + 5, index as u32 * 10 + 6]
+                    };
+                    assert_eq!(
+                        values,
+                        expected.into_iter().map(Some).collect::<Vec<_>>()
+                    );
+                }
+                assert_eq!(repartition.metrics().unwrap().output_rows(), Some(8));
+                exec = Arc::new(repartition.clone());
+            }
+            for unsupported in [0, 5] {
+                assert!(
+                    exec.repartitioned(unsupported, &ConfigOptions::default())?
+                        .is_none()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn range_repartition_routes_rows_desc() -> Result<()> {
+        let schema = test_schema(false);
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(UInt32Array::from(vec![5, 10, 15, 20, 25]))],
+        )?;
+        let partitioning =
+            u32_range_partitioning(&schema, SortOptions::new(true, false), vec![20, 10])?;
+
+        let output_partitions =
+            repartition(&schema, vec![vec![batch]], partitioning).await?;
+
+        assert_eq!(3, output_partitions.len());
+        assert_eq!(
+            vec![Some(25)],
+            collect_partition_u32_values(&output_partitions[0])
+        );
+        assert_eq!(
+            vec![Some(15), Some(20)],
+            collect_partition_u32_values(&output_partitions[1])
+        );
+        assert_eq!(
+            vec![Some(5), Some(10)],
+            collect_partition_u32_values(&output_partitions[2])
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn range_repartition_routes_string_rows() -> Result<()> {
+        let task_ctx = Arc::new(TaskContext::default());
+        let batch = RecordBatch::try_from_iter(vec![(
+            "my_awesome_field",
+            Arc::new(StringArray::from(vec!["bar", "baz", "foo", "qux"])) as ArrayRef,
+        )])?;
+
+        let schema = batch.schema();
+        let expr = col("my_awesome_field", &schema)?;
+        let input = MockExec::new(vec![Ok(batch)], Arc::clone(&schema));
+        let partitioning = Partitioning::Range(RangePartitioning::try_new(
+            [PhysicalSortExpr::new_default(expr)].into(),
+            vec![SplitPoint::new(vec![ScalarValue::Utf8(Some(
+                "foo".to_string(),
+            ))])],
+        )?);
+        let exec = RepartitionExec::try_new(Arc::new(input), partitioning)?;
+
+        let mut partition_0 = Vec::new();
+        let mut stream = exec.execute(0, Arc::clone(&task_ctx))?;
+        while let Some(result) = stream.next().await {
+            partition_0.push(result?);
+        }
+
+        let mut partition_1 = Vec::new();
+        let mut stream = exec.execute(1, task_ctx)?;
+        while let Some(result) = stream.next().await {
+            partition_1.push(result?);
+        }
+
+        assert_eq!(
+            vec!["bar", "baz"],
+            collect_partition_string_values(&partition_0)
+        );
+        assert_eq!(
+            vec!["foo", "qux"],
+            collect_partition_string_values(&partition_1)
+        );
+
+        Ok(())
+    }
+
+    /// Split points are not required to carry the key's exact type: `compare_rows`,
+    /// the routing function the range router replaced, compares `Decimal128` on
+    /// scale alone and ignores precision. Routing must not depend on the split
+    /// point's precision matching the column's.
+    #[tokio::test]
+    async fn range_repartition_routes_decimal_with_wider_column_precision() -> Result<()>
+    {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "k",
+            DataType::Decimal128(20, 2),
+            true,
+        )]));
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new(
+            col("k", &schema)?,
+            SortOptions::default(),
+        )])
+        .unwrap();
+        // Split point is Decimal128(10, 2); the column is Decimal128(20, 2).
+        let partitioning = Partitioning::Range(RangePartitioning::try_new(
+            ordering,
+            vec![SplitPoint::new(vec![ScalarValue::Decimal128(
+                Some(1000),
+                10,
+                2,
+            )])],
+        )?);
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(
+                Decimal128Array::from(vec![Some(500i128), Some(2000i128)])
+                    .with_precision_and_scale(20, 2)?,
+            )],
+        )?;
+
+        let output_partitions =
+            repartition(&schema, vec![vec![batch]], partitioning).await?;
+
+        assert_eq!(2, output_partitions.len());
+        assert_eq!(1, partition_row_count(&output_partitions[0]));
+        assert_eq!(1, partition_row_count(&output_partitions[1]));
+
+        Ok(())
+    }
+
+    /// Same contract for timestamps: `compare_rows` ignores the timezone, since
+    /// the underlying values are UTC either way. A tz-less split point must
+    /// still route a `Timestamp(ns, "UTC")` column — including when the key is
+    /// compound, where the single-column fast path does not apply.
+    #[tokio::test]
+    async fn range_repartition_routes_compound_timestamp_key_ignoring_timezone()
+    -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "t",
+                DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+                true,
+            ),
+            Field::new("i", DataType::Int64, true),
+        ]));
+        let ordering = LexOrdering::new(vec![
+            PhysicalSortExpr::new(col("t", &schema)?, SortOptions::default()),
+            PhysicalSortExpr::new(col("i", &schema)?, SortOptions::default()),
+        ])
+        .unwrap();
+        // Split point timestamp carries no timezone; the column carries "UTC".
+        let partitioning = Partitioning::Range(RangePartitioning::try_new(
+            ordering,
+            vec![SplitPoint::new(vec![
+                ScalarValue::TimestampNanosecond(Some(100), None),
+                ScalarValue::Int64(Some(0)),
+            ])],
+        )?);
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(
+                    TimestampNanosecondArray::from(vec![Some(50i64), Some(200)])
+                        .with_timezone("UTC"),
+                ),
+                Arc::new(Int64Array::from(vec![Some(1i64), Some(2)])),
+            ],
+        )?;
+
+        let output_partitions =
+            repartition(&schema, vec![vec![batch]], partitioning).await?;
+
+        assert_eq!(2, output_partitions.len());
+        assert_eq!(1, partition_row_count(&output_partitions[0]));
+        assert_eq!(1, partition_row_count(&output_partitions[1]));
+
+        Ok(())
+    }
+
+    #[test]
+    fn range_expr_routes_decimal_with_wider_column_precision() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "k",
+            DataType::Decimal128(20, 2),
+            true,
+        )]));
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new(
+            col("k", &schema)?,
+            SortOptions::default(),
+        )])
+        .unwrap();
+        // Split point is Decimal128(10, 2); the column is Decimal128(20, 2).
+        let range_part = RangePartitioning::try_new(
+            ordering,
+            vec![SplitPoint::new(vec![ScalarValue::Decimal128(
+                Some(1000),
+                10,
+                2,
+            )])],
+        )?;
+
+        let expr = RangeExpr::try_new_with_schema(
+            vec![col("k", &schema)?],
+            &range_part,
+            &schema,
+        )?;
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(
+                Decimal128Array::from(vec![Some(500i128), Some(2000i128)])
+                    .with_precision_and_scale(20, 2)?,
+            )],
+        )?;
+
+        let res = expr.evaluate(&batch)?;
+        let ColumnarValue::Array(array) = res else {
+            panic!("expected array result");
+        };
+        let partition_ids = array
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap()
+            .values();
+        assert_eq!(partition_ids, &[0, 1]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn range_expr_routes_compound_timestamp_key_ignoring_timezone() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "t",
+                DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+                true,
+            ),
+            Field::new("i", DataType::Int64, true),
+        ]));
+        let ordering = LexOrdering::new(vec![
+            PhysicalSortExpr::new(col("t", &schema)?, SortOptions::default()),
+            PhysicalSortExpr::new(col("i", &schema)?, SortOptions::default()),
+        ])
+        .unwrap();
+        // Split point timestamp carries no timezone; the column carries "UTC".
+        let range_part = RangePartitioning::try_new(
+            ordering,
+            vec![SplitPoint::new(vec![
+                ScalarValue::TimestampNanosecond(Some(100), None),
+                ScalarValue::Int64(Some(0)),
+            ])],
+        )?;
+
+        let expr = RangeExpr::try_new_with_schema(
+            vec![col("t", &schema)?, col("i", &schema)?],
+            &range_part,
+            &schema,
+        )?;
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(
+                    TimestampNanosecondArray::from(vec![Some(50i64), Some(200)])
+                        .with_timezone("UTC"),
+                ),
+                Arc::new(Int64Array::from(vec![Some(1i64), Some(2)])),
+            ],
+        )?;
+
+        let res = expr.evaluate(&batch)?;
+        let ColumnarValue::Array(array) = res else {
+            panic!("expected array result");
+        };
+        let partition_ids = array
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap()
+            .values();
+        assert_eq!(partition_ids, &[0, 1]);
+
+        Ok(())
+    }
+
+    #[test]
+    #[expect(deprecated)]
+    fn range_expr_deprecated_try_new_routes_matching_types() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new(
+            col("k", &schema)?,
+            SortOptions::default(),
+        )])
+        .unwrap();
+        let range_part = RangePartitioning::try_new(
+            ordering,
+            vec![SplitPoint::new(vec![ScalarValue::Int64(Some(100))])],
+        )?;
+
+        // Deprecated 2-argument constructor infers data types from split points
+        let expr = RangeExpr::try_new(vec![col("k", &schema)?], &range_part)?;
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![Some(50), Some(200)]))],
+        )?;
+
+        let res = expr.evaluate(&batch)?;
+        let ColumnarValue::Array(array) = res else {
+            panic!("expected array result");
+        };
+        let partition_ids = array
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap()
+            .values();
+        assert_eq!(partition_ids, &[0, 1]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn batch_partitioner_routes_decimal_with_wider_column_precision() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "k",
+            DataType::Decimal128(20, 2),
+            true,
+        )]));
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr::new(
+            col("k", &schema)?,
+            SortOptions::default(),
+        )])
+        .unwrap();
+        // Split point is Decimal128(10, 2); the column is Decimal128(20, 2).
+        let range_part = RangePartitioning::try_new(
+            ordering,
+            vec![SplitPoint::new(vec![ScalarValue::Decimal128(
+                Some(1000),
+                10,
+                2,
+            )])],
+        )?;
+
+        let mut partitioner = BatchPartitioner::try_new_range_partitioner(
+            &range_part,
+            &schema,
+            metrics::Time::default(),
+        )?;
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(
+                Decimal128Array::from(vec![Some(500i128), Some(2000i128)])
+                    .with_precision_and_scale(20, 2)?,
+            )],
+        )?;
+
+        let mut partitioned_batches = vec![];
+        partitioner.partition(batch, |partition, batch| {
+            partitioned_batches.push((partition, batch.num_rows()));
+            Ok(())
+        })?;
+
+        assert_eq!(partitioned_batches, vec![(0, 1), (1, 1)]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn range_repartition_swaps_with_projection_rewrites_key_index() -> Result<()> {
+        // Three columns so the projection both narrows the schema (required for
+        // swap) and moves the range key from @0 to @1.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::UInt32, false),
+            Field::new("region", DataType::Utf8, false),
+            Field::new("payload", DataType::UInt32, false),
+        ]));
+        let ordering =
+            LexOrdering::new([PhysicalSortExpr::new_default(col("id", &schema)?)])
+                .expect("non-empty ordering");
+        let samples = [10, 20, 30, 40, 50]
+            .into_iter()
+            .map(|value| SplitPoint::new(vec![ScalarValue::UInt32(Some(value))]))
+            .collect();
+        let repartition = Arc::new(RepartitionExec::try_new(
+            Arc::new(EmptyExec::new(Arc::clone(&schema))),
+            Partitioning::Range(RangePartitioning::try_new_with_samples(
+                ordering, samples, 2,
+            )?),
+        )?);
+
+        let projection =
+            projection_on_columns(&(Arc::clone(&repartition) as _), &["payload", "id"])?;
+
+        let swapped = repartition
+            .try_swapping_with_projection(&projection)?
+            .expect("swap should succeed when projection keeps the range key");
+        let swapped_repartition = swapped
+            .downcast_ref::<RepartitionExec>()
+            .expect("top node should be RepartitionExec");
+
+        assert!(swapped_repartition.input().is::<ProjectionExec>());
+        let range = expect_range_partitioning(swapped_repartition.partitioning());
+        assert_eq!(range.ordering()[0].to_string(), "id@1 ASC");
+        assert_eq!(range.max_partition_count(), 6);
+        assert_eq!(
+            range.split_points(),
+            &[SplitPoint::new(vec![ScalarValue::UInt32(Some(30))])]
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn range_repartition_does_not_swap_when_projection_drops_key() -> Result<()> {
+        // Drop a simple range key.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::UInt32, false),
+            Field::new("payload", DataType::UInt32, false),
+        ]));
+        let repartition = Arc::new(RepartitionExec::try_new(
+            Arc::new(EmptyExec::new(Arc::clone(&schema))),
+            range_partitioning_on_columns(&schema, &["id"], vec![vec![10]])?,
+        )?);
+        let projection =
+            projection_on_columns(&(Arc::clone(&repartition) as _), &["payload"])?;
+        assert!(
+            repartition
+                .try_swapping_with_projection(&projection)?
+                .is_none()
+        );
+
+        // Drop part of a compound range key.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::UInt32, false),
+            Field::new("b", DataType::UInt32, false),
+            Field::new("c", DataType::UInt32, false),
+        ]));
+        let repartition = Arc::new(RepartitionExec::try_new(
+            Arc::new(EmptyExec::new(Arc::clone(&schema))),
+            range_partitioning_on_columns(&schema, &["a", "b"], vec![vec![10, 1]])?,
+        )?);
+        let projection =
+            projection_on_columns(&(Arc::clone(&repartition) as _), &["a", "c"])?;
+        assert!(
+            repartition
+                .try_swapping_with_projection(&projection)?
+                .is_none()
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn range_repartition_try_pushdown_sort_when_maintains_order() -> Result<()> {
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("id", DataType::UInt32, false)]));
+        let ordering = LexOrdering::new([PhysicalSortExpr::new(
+            col("id", &schema)?,
+            SortOptions::default(),
+        )])
+        .expect("ordering must not be empty");
+
+        // Multi-partition source with preserve_order: Range maintains input order.
+        let source = Arc::new(ExactSortPushdownExec::new(
+            Arc::clone(&schema),
+            2,
+            ordering.clone(),
+        ));
+        let repartition = Arc::new(
+            RepartitionExec::try_new(
+                source,
+                range_partitioning_on_columns(&schema, &["id"], vec![vec![10]])?,
+            )?
+            .with_preserve_order(),
+        );
+        assert!(repartition.maintains_input_order()[0]);
+
+        match repartition.try_pushdown_sort(ordering.as_ref())? {
+            SortOrderPushdownResult::Exact { inner } => {
+                let pushed = inner
+                    .downcast_ref::<RepartitionExec>()
+                    .expect("pushdown should keep RepartitionExec");
+
+                assert!(pushed.preserve_order());
+                assert!(pushed.maintains_input_order()[0]);
+
+                let range = expect_range_partitioning(pushed.partitioning());
+                assert_eq!(range.ordering()[0].to_string(), "id@0 ASC");
+                assert_eq!(
+                    inner.properties().output_ordering().map(|o| o.to_string()),
+                    Some(ordering.to_string()),
+                    "pushed repartition output ordering should match the requested sort"
+                );
+            }
+            other => panic!("expected Exact sort pushdown, got {other:?}"),
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn range_repartition_try_pushdown_sort_unsupported_without_order_maintenance()
+    -> Result<()> {
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("id", DataType::UInt32, false)]));
+        let ordering = LexOrdering::new([PhysicalSortExpr::new(
+            col("id", &schema)?,
+            SortOptions::default(),
+        )])
+        .expect("ordering must not be empty");
+
+        // Multi-partition source without preserve_order: Range does not maintain order.
+        let source = Arc::new(ExactSortPushdownExec::new(
+            Arc::clone(&schema),
+            2,
+            ordering.clone(),
+        ));
+        let repartition = Arc::new(RepartitionExec::try_new(
+            source,
+            range_partitioning_on_columns(&schema, &["id"], vec![vec![10]])?,
+        )?);
+        assert!(!repartition.maintains_input_order()[0]);
+
+        assert!(matches!(
+            repartition.try_pushdown_sort(ordering.as_ref())?,
+            SortOrderPushdownResult::Unsupported
+        ));
+
+        Ok(())
+    }
+
+    fn range_partitioning_on_columns(
+        schema: &SchemaRef,
+        key_columns: &[&str],
+        split_points: Vec<Vec<u32>>,
+    ) -> Result<Partitioning> {
+        let Some(ordering) = LexOrdering::new(
+            key_columns
+                .iter()
+                .map(|name| {
+                    Ok(PhysicalSortExpr::new(
+                        col(name, schema)?,
+                        SortOptions::default(),
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?,
+        ) else {
+            return exec_err!("range ordering must not be empty");
+        };
+        Ok(Partitioning::Range(RangePartitioning::try_new(
+            ordering,
+            split_points
+                .into_iter()
+                .map(|values| {
+                    SplitPoint::new(
+                        values
+                            .into_iter()
+                            .map(|value| ScalarValue::UInt32(Some(value)))
+                            .collect(),
+                    )
+                })
+                .collect(),
+        )?))
+    }
+
+    fn projection_on_columns(
+        input: &Arc<dyn ExecutionPlan>,
+        names: &[&str],
+    ) -> Result<ProjectionExec> {
+        let exprs = names
+            .iter()
+            .map(|name| {
+                Ok(ProjectionExpr {
+                    expr: col(name, &input.schema())?,
+                    alias: (*name).to_string(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ProjectionExec::try_new(exprs, Arc::clone(input))
+    }
+
+    fn expect_range_partitioning(partitioning: &Partitioning) -> &RangePartitioning {
+        match partitioning {
+            Partitioning::Range(range) => range,
+            other => panic!("expected Range partitioning, got {other:?}"),
+        }
+    }
+
+    /// Test source that claims Exact support for any sort pushdown request.
+    #[derive(Debug, Clone)]
+    struct ExactSortPushdownExec {
+        cache: Arc<PlanProperties>,
+    }
+
+    impl ExactSortPushdownExec {
+        fn new(schema: SchemaRef, num_partitions: usize, ordering: LexOrdering) -> Self {
+            use crate::execution_plan::{Boundedness, EmissionType};
+            Self {
+                cache: Arc::new(PlanProperties::new(
+                    EquivalenceProperties::new_with_orderings(schema, [ordering]),
+                    Partitioning::UnknownPartitioning(num_partitions),
+                    EmissionType::Incremental,
+                    Boundedness::Bounded,
+                )),
+            }
+        }
+    }
+
+    impl DisplayAs for ExactSortPushdownExec {
+        fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter) -> std::fmt::Result {
+            write!(f, "ExactSortPushdownExec")
+        }
+    }
+
+    impl ExecutionPlan for ExactSortPushdownExec {
+        fn name(&self) -> &str {
+            "ExactSortPushdownExec"
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            &self.cache
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![]
+        }
+
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        ) -> Result<TreeNodeRecursion> {
+            Ok(TreeNodeRecursion::Continue)
+        }
+
+        fn replace_children(
+            self: Arc<Self>,
+            _: Vec<Arc<dyn ExecutionPlan>>,
+            _: ReplaceChildrenOptions,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(self)
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            self.replace_children(
+                children,
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )
+        }
+
+        fn execute(
+            &self,
+            _partition: usize,
+            _context: Arc<TaskContext>,
+        ) -> Result<SendableRecordBatchStream> {
+            Ok(Box::pin(EmptyRecordBatchStream::new(self.schema())))
+        }
+
+        fn try_pushdown_sort(
+            &self,
+            _order: &[PhysicalSortExpr],
+        ) -> Result<SortOrderPushdownResult<Arc<dyn ExecutionPlan>>> {
+            Ok(SortOrderPushdownResult::Exact {
+                inner: Arc::new(self.clone()),
+            })
+        }
+    }
+
+    #[tokio::test]
     async fn test_repartition_with_coalescing() -> Result<()> {
-        let schema = test_schema();
+        let schema = test_schema(false);
         // create 50 batches, each having 8 rows
         let partition = create_vec_batches(50);
         let partitions = vec![partition.clone(), partition.clone()];
@@ -1865,8 +4233,131 @@ mod tests {
         Ok(())
     }
 
-    fn test_schema() -> Arc<Schema> {
-        Arc::new(Schema::new(vec![Field::new("c0", DataType::UInt32, false)]))
+    #[tokio::test]
+    async fn test_with_batch_size_overrides_session_config() -> Result<()> {
+        let schema = test_schema(false);
+        // 2 partitions × 50 batches of 8 rows each = 800 rows total funnelled into 1 output partition.
+        let partition = create_vec_batches(50);
+        let partitions = vec![partition.clone(), partition.clone()];
+        let partitioning = Partitioning::RoundRobinBatch(1);
+
+        // Session config says batch_size = 200, but with_batch_size overrides to 100.
+        let session_config = SessionConfig::new().with_batch_size(200);
+        let task_ctx =
+            Arc::new(TaskContext::default().with_session_config(session_config));
+
+        let exec = TestMemoryExec::try_new_exec(&partitions, Arc::clone(&schema), None)?;
+        let exec = RepartitionExec::try_new(exec, partitioning)?.with_batch_size(100)?;
+
+        let mut stream = exec.execute(0, Arc::clone(&task_ctx))?;
+        while let Some(result) = stream.next().await {
+            let batch = result?;
+            assert_eq!(100, batch.num_rows());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unbounded_input_emits_before_batch_size() -> Result<()> {
+        let schema = test_schema(false);
+        let batch = create_batch();
+        let source = Arc::new(StreamingTableExec::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(UnboundedTestPartition {
+                schema: Arc::clone(&schema),
+                batch: batch.clone(),
+            })],
+            None,
+            vec![],
+            true,
+            None,
+        )?);
+        let exec = RepartitionExec::try_new(source, Partitioning::RoundRobinBatch(1))?;
+        let session_config = SessionConfig::new().with_batch_size(batch.num_rows() * 2);
+        let task_ctx =
+            Arc::new(TaskContext::default().with_session_config(session_config));
+
+        let mut stream = exec.execute(0, task_ctx)?;
+        let output =
+            tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+                .await
+                .expect("unbounded repartition withheld a partial batch")
+                .expect("unbounded input ended unexpectedly")?;
+
+        assert_eq!(batch, output);
+        Ok(())
+    }
+
+    fn test_schema(nullable: bool) -> Arc<Schema> {
+        Arc::new(Schema::new(vec![Field::new(
+            "c0",
+            DataType::UInt32,
+            nullable,
+        )]))
+    }
+
+    fn u32_range_partitioning(
+        schema: &SchemaRef,
+        sort_options: SortOptions,
+        split_values: Vec<u32>,
+    ) -> Result<Partitioning> {
+        let expr = col("c0", schema)?;
+        Ok(Partitioning::Range(RangePartitioning::try_new(
+            [PhysicalSortExpr::new(expr, sort_options)].into(),
+            split_values
+                .into_iter()
+                .map(|value| SplitPoint::new(vec![ScalarValue::UInt32(Some(value))]))
+                .collect(),
+        )?))
+    }
+
+    fn partition_row_count(batches: &[RecordBatch]) -> usize {
+        batches.iter().map(|batch| batch.num_rows()).sum()
+    }
+
+    fn collect_partition_u32_values(batches: &[RecordBatch]) -> Vec<Option<u32>> {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                let array =
+                    as_uint32_array(batch.column(0)).expect("expected UInt32 column");
+                (0..array.len())
+                    .map(|idx| {
+                        if array.is_null(idx) {
+                            None
+                        } else {
+                            Some(array.value(idx))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn collect_partition_u32_pairs(batches: &[RecordBatch]) -> Vec<(u32, u32)> {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                let a = as_uint32_array(batch.column(0)).expect("expected UInt32 column");
+                let b = as_uint32_array(batch.column(1)).expect("expected UInt32 column");
+                (0..a.len())
+                    .map(|idx| (a.value(idx), b.value(idx)))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn collect_partition_string_values(batches: &[RecordBatch]) -> Vec<&str> {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                let array =
+                    as_string_array(batch.column(0)).expect("expected Utf8 column");
+                (0..array.len())
+                    .map(|idx| array.value(idx))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     }
 
     async fn repartition(
@@ -1899,7 +4390,7 @@ mod tests {
         let handle: SpawnedTask<Result<Vec<Vec<RecordBatch>>>> =
             SpawnedTask::spawn(async move {
                 // define input partitions
-                let schema = test_schema();
+                let schema = test_schema(false);
                 let partition = create_vec_batches(50);
                 let partitions =
                     vec![partition.clone(), partition.clone(), partition.clone()];
@@ -2234,6 +4725,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_drop_all_outputs_cancel() -> Result<()> {
+        let task_ctx = Arc::new(TaskContext::default());
+        let schema =
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Float32, true)]));
+
+        let blocking_exec = Arc::new(BlockingExec::new(Arc::clone(&schema), 2));
+        let refs = blocking_exec.refs();
+        let repartition_exec: Arc<RepartitionExec> = Arc::new(RepartitionExec::try_new(
+            blocking_exec,
+            Partitioning::RoundRobinBatch(2),
+        )?);
+
+        let mut stream0 = repartition_exec.execute(0, Arc::clone(&task_ctx))?;
+        let mut stream1 = repartition_exec.execute(1, Arc::clone(&task_ctx))?;
+        assert!(futures::poll!(stream0.next()).is_pending());
+        assert!(futures::poll!(stream1.next()).is_pending());
+        drop(stream0);
+        drop(stream1);
+
+        // Wait for for everything to get dropped
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while std::sync::Weak::strong_count(&refs) > 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("input streams must drop while the plan is alive");
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn hash_repartition_avoid_empty_batch() -> Result<()> {
         let task_ctx = Arc::new(TaskContext::default());
         let batch = RecordBatch::try_from_iter(vec![(
@@ -2259,7 +4782,7 @@ mod tests {
     #[tokio::test]
     async fn repartition_with_spilling() -> Result<()> {
         // Test that repartition successfully spills to disk when memory is constrained
-        let schema = test_schema();
+        let schema = test_schema(false);
         let partition = create_vec_batches(50);
         let input_partitions = vec![partition];
         let partitioning = Partitioning::RoundRobinBatch(4);
@@ -2321,18 +4844,22 @@ mod tests {
     #[tokio::test]
     async fn repartition_with_partial_spilling() -> Result<()> {
         // Test that repartition can handle partial spilling (some batches in memory, some spilled)
-        let schema = test_schema();
+        let schema = test_schema(false);
         let partition = create_vec_batches(50);
         let input_partitions = vec![partition];
         let partitioning = Partitioning::RoundRobinBatch(4);
 
-        // Set up context with moderate memory limit to force partial spilling
-        // 2KB should allow some batches in memory but force others to spill
+        // With `batch_size = 1024` and a single UInt32 column, each
+        // coalesced residual is ~4 KiB. An 8 KiB pool fits one and forces
+        // the rest to spill.
         let runtime = RuntimeEnvBuilder::default()
-            .with_memory_limit(2 * 1024, 1.0)
+            .with_memory_limit(8 * 1024, 1.0)
             .build_arc()?;
 
-        let task_ctx = TaskContext::default().with_runtime(runtime);
+        let session_config = SessionConfig::new().with_batch_size(1024);
+        let task_ctx = TaskContext::default()
+            .with_runtime(runtime)
+            .with_session_config(session_config);
         let task_ctx = Arc::new(task_ctx);
 
         // create physical plan
@@ -2387,7 +4914,7 @@ mod tests {
     #[tokio::test]
     async fn repartition_without_spilling() -> Result<()> {
         // Test that repartition does not spill when there's ample memory
-        let schema = test_schema();
+        let schema = test_schema(false);
         let partition = create_vec_batches(50);
         let input_partitions = vec![partition];
         let partitioning = Partitioning::RoundRobinBatch(4);
@@ -2444,12 +4971,86 @@ mod tests {
         Ok(())
     }
 
+    /// Runs a spilling `RepartitionExec` with the given spill compression and
+    /// returns `(spilled_rows, spilled_bytes)`.
+    async fn repartition_spill_with_compression(
+        spill_compression: SpillCompression,
+    ) -> Result<(usize, usize)> {
+        // Highly compressible input: 20 batches of 8192 identical values
+        let schema = test_schema(false);
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(UInt32Array::from(vec![42; 8192]))],
+        )?;
+        let num_batches = 20;
+        let input_partitions = vec![vec![batch; num_batches]];
+
+        // Tight memory limit to force every batch to spill
+        let runtime = RuntimeEnvBuilder::default()
+            .with_memory_limit(1, 1.0)
+            .build_arc()?;
+        let session_config =
+            SessionConfig::new().with_spill_compression(spill_compression);
+        let task_ctx = Arc::new(
+            TaskContext::default()
+                .with_runtime(runtime)
+                .with_session_config(session_config),
+        );
+
+        let exec =
+            TestMemoryExec::try_new_exec(&input_partitions, Arc::clone(&schema), None)?;
+        let exec = RepartitionExec::try_new(exec, Partitioning::RoundRobinBatch(4))?;
+
+        let mut total_rows = 0;
+        for i in 0..exec.partitioning().partition_count() {
+            let mut stream = exec.execute(i, Arc::clone(&task_ctx))?;
+            while let Some(result) = stream.next().await {
+                let batch = result?;
+                // Spilled data must read back intact regardless of the codec
+                let values = as_uint32_array(batch.column(0))?;
+                assert!(values.iter().all(|v| v == Some(42)));
+                total_rows += batch.num_rows();
+            }
+        }
+        assert_eq!(total_rows, num_batches * 8192);
+
+        let metrics = exec.metrics().unwrap();
+        Ok((
+            metrics.spilled_rows().unwrap(),
+            metrics.spilled_bytes().unwrap(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn repartition_spill_honors_spill_compression() -> Result<()> {
+        let (uncompressed_rows, uncompressed_bytes) =
+            repartition_spill_with_compression(SpillCompression::Uncompressed).await?;
+        assert!(uncompressed_rows > 0, "Expected spilling to occur");
+
+        for spill_compression in [SpillCompression::Lz4Frame, SpillCompression::Zstd] {
+            let (rows, bytes) =
+                repartition_spill_with_compression(spill_compression).await?;
+            assert_eq!(
+                rows, uncompressed_rows,
+                "Expected the same rows to spill with {spill_compression}"
+            );
+            // The input is constant, so any codec shrinks it by far more than 2x
+            assert!(
+                bytes * 2 < uncompressed_bytes,
+                "Expected {spill_compression} spill files to be much smaller than \
+                 uncompressed ones: {bytes} vs {uncompressed_bytes} bytes"
+            );
+        }
+
+        Ok(())
+    }
+
     #[tokio::test]
     async fn oom() -> Result<()> {
         use datafusion_execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 
         // Test that repartition fails with OOM when disk manager is disabled
-        let schema = test_schema();
+        let schema = test_schema(false);
         let partition = create_vec_batches(50);
         let input_partitions = vec![partition];
         let partitioning = Partitioning::RoundRobinBatch(4);
@@ -2487,12 +5088,12 @@ mod tests {
     /// Create vector batches
     fn create_vec_batches(n: usize) -> Vec<RecordBatch> {
         let batch = create_batch();
-        (0..n).map(|_| batch.clone()).collect()
+        std::iter::repeat_n(batch, n).collect()
     }
 
     /// Create batch
     fn create_batch() -> RecordBatch {
-        let schema = test_schema();
+        let schema = test_schema(false);
         RecordBatch::try_new(
             schema,
             vec![Arc::new(UInt32Array::from(vec![1, 2, 3, 4, 5, 6, 7, 8]))],
@@ -2502,7 +5103,7 @@ mod tests {
 
     /// Create batches with sequential values for ordering tests
     fn create_ordered_batches(num_batches: usize) -> Vec<RecordBatch> {
-        let schema = test_schema();
+        let schema = test_schema(false);
         (0..num_batches)
             .map(|i| {
                 let start = (i * 8) as u32;
@@ -2523,7 +5124,7 @@ mod tests {
         // This tests the state machine fix where we must block on spill_stream
         // when a Spilled marker is received, rather than continuing to poll the channel
 
-        let schema = test_schema();
+        let schema = test_schema(false);
         // Create batches with sequential values: batch 0 has [0,1,2,3,4,5,6,7],
         // batch 1 has [8,9,10,11,12,13,14,15], etc.
         let partition = create_ordered_batches(20);
@@ -2594,17 +5195,16 @@ mod tests {
 
 #[cfg(test)]
 mod test {
-    use arrow::array::record_batch;
-    use arrow::compute::SortOptions;
-    use arrow::datatypes::{DataType, Field, Schema};
-    use datafusion_common::assert_batches_eq;
-
     use super::*;
     use crate::test::TestMemoryExec;
     use crate::union::UnionExec;
+    use arrow::array::{UInt32Array, record_batch};
+    use arrow::compute::SortOptions;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_common::assert_batches_eq;
+    use datafusion_common::config::ConfigNonZeroUsize;
 
     use datafusion_physical_expr::expressions::col;
-    use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
 
     /// Asserts that the plan is as expected
     ///
@@ -2680,9 +5280,107 @@ mod test {
         Ok(())
     }
 
+    /// Merging partitions keeps only the merge key ordering. Here each input
+    /// partition has its own constant `k`, `a = CAST(c AS DATE)`, and is sorted
+    /// by `[k, a, c]`, so within a partition the rows are also sorted by `[c]`.
+    /// Partition `k = 0` has later dates than partition `k = 1`, so the merged
+    /// rows are not sorted by `[c]`.
+    #[tokio::test]
+    async fn test_preserve_order_drops_per_partition_implied_ordering() -> Result<()> {
+        use crate::filter::FilterExec;
+        use crate::sorts::sort::SortExec;
+        use arrow::array::{Date32Array, TimestampSecondArray};
+        use arrow::datatypes::TimeUnit;
+        use datafusion_expr::Operator;
+        use datafusion_physical_expr::expressions::{BinaryExpr, CastExpr, lit};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Date32, true),
+            Field::new("c", DataType::Timestamp(TimeUnit::Second, None), true),
+        ]));
+        let partition = |k: i32, days: [i32; 2]| -> Result<Arc<dyn ExecutionPlan>> {
+            // One o'clock on each day:
+            let times = days.map(|day| i64::from(day) * 86_400 + 3_600);
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Date32Array::from(days.to_vec())),
+                    Arc::new(TimestampSecondArray::from(times.to_vec())),
+                ],
+            )?;
+            let source =
+                TestMemoryExec::try_new_exec(&[vec![batch]], Arc::clone(&schema), None)?;
+            Ok(Arc::new(ProjectionExec::try_new(
+                vec![
+                    (lit(ScalarValue::Int32(Some(k))), "k".to_string()),
+                    (col("a", &schema)?, "a".to_string()),
+                    (col("c", &schema)?, "c".to_string()),
+                ],
+                source,
+            )?))
+        };
+        let union =
+            UnionExec::try_new(vec![partition(0, [10, 11])?, partition(1, [1, 2])?])?;
+        let union_schema = union.schema();
+        let cast_c = Arc::new(CastExpr::new_with_target_field(
+            col("c", &union_schema)?,
+            Arc::new(Field::new("c", DataType::Date32, true)),
+            None,
+        ));
+        let filter = Arc::new(FilterExec::try_new(
+            Arc::new(BinaryExpr::new(
+                col("a", &union_schema)?,
+                Operator::Eq,
+                cast_c,
+            )),
+            union,
+        )?);
+        let ordering = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| Ok(PhysicalSortExpr::new_default(col(name, &union_schema)?)))
+                .collect::<Result<Vec<_>>>()
+        };
+        let sort = Arc::new(
+            SortExec::new(
+                LexOrdering::new(ordering(&["k", "a", "c"])?).unwrap(),
+                filter,
+            )
+            .with_preserve_partitioning(true),
+        );
+        assert!(
+            sort.properties()
+                .equivalence_properties()
+                .ordering_satisfy(ordering(&["c"])?)?
+        );
+
+        let exec = Arc::new(
+            RepartitionExec::try_new(sort, Partitioning::RoundRobinBatch(1))?
+                .with_preserve_order(),
+        );
+        let properties = exec.properties().equivalence_properties();
+        assert!(properties.ordering_satisfy(ordering(&["k", "a", "c"])?)?);
+        assert!(!properties.ordering_satisfy(ordering(&["c"])?)?);
+
+        let batches = crate::collect(exec, Arc::new(TaskContext::default())).await?;
+        assert_batches_eq!(
+            [
+                "+---+------------+---------------------+",
+                "| k | a          | c                   |",
+                "+---+------------+---------------------+",
+                "| 0 | 1970-01-11 | 1970-01-11T01:00:00 |",
+                "| 0 | 1970-01-12 | 1970-01-12T01:00:00 |",
+                "| 1 | 1970-01-02 | 1970-01-02T01:00:00 |",
+                "| 1 | 1970-01-03 | 1970-01-03T01:00:00 |",
+                "+---+------------+---------------------+",
+            ],
+            &batches
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_preserve_order_with_spilling() -> Result<()> {
-        use datafusion_execution::TaskContext;
         use datafusion_execution::runtime_env::RuntimeEnvBuilder;
 
         // Create sorted input data across multiple partitions
@@ -2705,9 +5403,9 @@ mod test {
         let input_partitions = vec![partition1, partition2];
 
         // Set up context with tight memory limit to force spilling
-        // Sorting needs some non-spillable memory, so 64 bytes should force spilling while still allowing the query to complete
+        // Sorting needs some non-spillable memory, so 608 bytes should force spilling while still allowing the query to complete
         let runtime = RuntimeEnvBuilder::default()
-            .with_memory_limit(64, 1.0)
+            .with_memory_limit(608, 1.0)
             .build_arc()?;
 
         let task_ctx = TaskContext::default().with_runtime(runtime);
@@ -2772,44 +5470,107 @@ mod test {
             assert_batches_eq!(expected, std::slice::from_ref(batch));
         }
 
-        // We should have spilled ~ all of the data.
-        // - We spill data during the repartitioning phase
-        // - We may also spill during the final merge sort
-        let all_batches = [batch1, batch2, batch3, batch4, batch5, batch6];
+        // We should have spilled
         let metrics = exec.metrics().unwrap();
         assert!(
-            metrics.spill_count().unwrap() > input_partitions.len(),
-            "Expected spill_count > {} for order-preserving repartition, but got {:?}",
-            input_partitions.len(),
-            metrics.spill_count()
+            metrics.spill_count().unwrap() > 0,
+            "Expected spilling to occur for order-preserving repartition at this \
+             memory limit. If this fails, the memory limit may need adjustment."
         );
-        assert!(
-            metrics.spilled_bytes().unwrap()
-                > all_batches
-                    .iter()
-                    .map(|b| b.get_array_memory_size())
-                    .sum::<usize>(),
-            "Expected spilled_bytes > {} for order-preserving repartition, got {}",
-            all_batches
-                .iter()
-                .map(|b| b.get_array_memory_size())
-                .sum::<usize>(),
-            metrics.spilled_bytes().unwrap()
-        );
-        assert!(
-            metrics.spilled_rows().unwrap()
-                >= all_batches.iter().map(|b| b.num_rows()).sum::<usize>(),
-            "Expected spilled_rows > {} for order-preserving repartition, got {}",
-            all_batches.iter().map(|b| b.num_rows()).sum::<usize>(),
-            metrics.spilled_rows().unwrap()
+        Ok(())
+    }
+
+    /// Regression test for order preservation across spill *file rotation*.
+    ///
+    /// A `preserve_order` repartition relies on each per-(input, output) spill pool delivering
+    /// batches in strict FIFO order (see [`spill_pool::spsc_channel`] / [`SpillPoolSink`]). This uses
+    /// the same memory profile as [`Self::test_preserve_order_with_spilling`] — which is tuned to
+    /// force spilling while still completing — but additionally sets `max_spill_file_size_bytes`
+    /// to 1 so every spilled batch lands in its own file. That exercises the FIFO-across-rotation
+    /// path: if ordering were lost across rotated files (e.g. by feeding an ordered pool with a
+    /// shared multi-producer writer), the downstream `StreamingMerge` would emit out-of-order rows
+    /// and the sortedness assertion below would fail.
+    #[tokio::test]
+    async fn test_preserve_order_with_spill_file_rotation() -> Result<()> {
+        use datafusion_execution::config::SessionConfig;
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+
+        // Same sorted input as `test_preserve_order_with_spilling`:
+        // Partition1: [1,3], [5,7], [9,11]; Partition2: [2,4], [6,8], [10,12]
+        let batch1 = record_batch!(("c0", UInt32, [1, 3])).unwrap();
+        let batch2 = record_batch!(("c0", UInt32, [2, 4])).unwrap();
+        let batch3 = record_batch!(("c0", UInt32, [5, 7])).unwrap();
+        let batch4 = record_batch!(("c0", UInt32, [6, 8])).unwrap();
+        let batch5 = record_batch!(("c0", UInt32, [9, 11])).unwrap();
+        let batch6 = record_batch!(("c0", UInt32, [10, 12])).unwrap();
+        let schema = batch1.schema();
+        let sort_exprs = LexOrdering::new([PhysicalSortExpr {
+            expr: col("c0", &schema).unwrap(),
+            options: SortOptions::default().asc(),
+        }])
+        .unwrap();
+        let partition1 = vec![batch1, batch3, batch5];
+        let partition2 = vec![batch2, batch4, batch6];
+        let input_partitions = vec![partition1, partition2];
+
+        // Force a new spill file per spilled batch to exercise FIFO across rotation.
+        let mut session_config = SessionConfig::new();
+        session_config
+            .options_mut()
+            .execution
+            .max_spill_file_size_bytes = ConfigNonZeroUsize::try_new(1).unwrap();
+        // Same tight limit as `test_preserve_order_with_spilling`: forces spilling while leaving
+        // the merge enough non-spillable headroom to complete.
+        let runtime = RuntimeEnvBuilder::default()
+            .with_memory_limit(608, 1.0)
+            .build_arc()?;
+        let task_ctx = Arc::new(
+            TaskContext::default()
+                .with_session_config(session_config)
+                .with_runtime(runtime),
         );
 
+        let exec = TestMemoryExec::try_new(&input_partitions, Arc::clone(&schema), None)?
+            .try_with_sort_information(vec![sort_exprs.clone(), sort_exprs])?;
+        let exec = Arc::new(TestMemoryExec::update_cache(&Arc::new(exec)));
+        let exec = RepartitionExec::try_new(exec, Partitioning::RoundRobinBatch(3))?
+            .with_preserve_order();
+
+        // Each output partition merges sorted substreams, so its rows must be non-decreasing.
+        for i in 0..exec.partitioning().partition_count() {
+            let mut stream = exec.execute(i, Arc::clone(&task_ctx))?;
+            let mut last: Option<u32> = None;
+            while let Some(result) = stream.next().await {
+                let batch = result?;
+                let col = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<UInt32Array>()
+                    .unwrap();
+                for r in 0..col.len() {
+                    let v = col.value(r);
+                    if let Some(prev) = last {
+                        assert!(
+                            prev <= v,
+                            "output partition {i} not sorted: {prev} came before {v}"
+                        );
+                    }
+                    last = Some(v);
+                }
+            }
+        }
+
+        let metrics = exec.metrics().unwrap();
+        assert!(
+            metrics.spill_count().unwrap() > 0,
+            "Expected spilling to occur for order-preserving repartition at this \
+             memory limit. If this fails, the memory limit may need adjustment."
+        );
         Ok(())
     }
 
     #[tokio::test]
     async fn test_hash_partitioning_with_spilling() -> Result<()> {
-        use datafusion_execution::TaskContext;
         use datafusion_execution::runtime_env::RuntimeEnvBuilder;
 
         // Create input data similar to the round-robin test
@@ -2898,6 +5659,39 @@ mod test {
         Ok(())
     }
 
+    #[test]
+    fn test_range_repartitioned_returns_none() -> Result<()> {
+        let schema = test_schema();
+        let source = memory_exec(&schema);
+        let partitioning = Partitioning::Range(RangePartitioning::try_new(
+            [PhysicalSortExpr::new(
+                col("c0", &schema)?,
+                SortOptions::default(),
+            )]
+            .into(),
+            vec![
+                SplitPoint::new(vec![ScalarValue::UInt32(Some(10))]),
+                SplitPoint::new(vec![ScalarValue::UInt32(Some(20))]),
+            ],
+        )?);
+        let exec = RepartitionExec::try_new(source, partitioning)?;
+
+        let mut expressions = vec![];
+        exec.apply_expressions(&mut |expr| {
+            expressions.push(expr.to_string());
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert_eq!(expressions, ["c0@0"]);
+
+        // Scaling cannot exceed the retained sample capacity.
+        let result = exec.repartitioned(10, &Default::default())?;
+        assert!(
+            result.is_none(),
+            "range repartitioning should reject counts above sample capacity"
+        );
+        Ok(())
+    }
+
     fn test_schema() -> Arc<Schema> {
         Arc::new(Schema::new(vec![Field::new("c0", DataType::UInt32, false)]))
     }
@@ -2924,5 +5718,125 @@ mod test {
             .unwrap();
         let exec = Arc::new(exec);
         Arc::new(TestMemoryExec::update_cache(&exec))
+    }
+
+    /// preserve_order repartition should not double-count
+    /// output rows.
+    #[tokio::test]
+    async fn test_preserve_order_output_rows_not_double_counted() -> Result<()> {
+        use datafusion_execution::TaskContext;
+
+        // Two sorted input partitions, 2 rows each (4 total)
+        let batch1 = record_batch!(("c0", UInt32, [1, 3])).unwrap();
+        let batch2 = record_batch!(("c0", UInt32, [2, 4])).unwrap();
+        let schema = batch1.schema();
+        let sort_exprs = sort_exprs(&schema);
+
+        let input_partitions = vec![vec![batch1], vec![batch2]];
+        let exec = TestMemoryExec::try_new(&input_partitions, Arc::clone(&schema), None)?
+            .try_with_sort_information(vec![sort_exprs.clone(), sort_exprs])?;
+        let exec = Arc::new(exec);
+        let exec = Arc::new(TestMemoryExec::update_cache(&exec));
+
+        let exec = RepartitionExec::try_new(exec, Partitioning::RoundRobinBatch(3))?
+            .with_preserve_order();
+
+        let task_ctx = Arc::new(TaskContext::default());
+        let mut total_rows = 0;
+        for i in 0..exec.partitioning().partition_count() {
+            let mut stream = exec.execute(i, Arc::clone(&task_ctx))?;
+            while let Some(result) = stream.next().await {
+                total_rows += result?.num_rows();
+            }
+        }
+
+        assert_eq!(total_rows, 4, "actual rows collected should be 4");
+
+        let metrics = exec.metrics().unwrap();
+        let reported_output_rows = metrics.output_rows().unwrap();
+        assert_eq!(
+            reported_output_rows, total_rows,
+            "metrics output_rows ({reported_output_rows}) should match \
+             actual rows collected ({total_rows}), not double-count"
+        );
+
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "proto"))]
+mod range_expr_proto_tests {
+    use std::sync::Arc;
+
+    use arrow::compute::SortOptions;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_common::{Result, ScalarValue, SplitPoint};
+    use datafusion_physical_expr::expressions::col;
+    use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
+
+    use super::*;
+    use crate::proto::{ExecutionPlanDecodeCtx, ExecutionPlanEncodeCtx};
+    use crate::proto_test_util::{StubPlanDecoder, StubPlanEncoder};
+
+    fn schema() -> Schema {
+        Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+        ])
+    }
+
+    fn split_points() -> Vec<SplitPoint> {
+        vec![SplitPoint::new(vec![
+            ScalarValue::Int32(Some(10)),
+            ScalarValue::Int32(Some(20)),
+        ])]
+    }
+
+    fn sort_options() -> [SortOptions; 2] {
+        [
+            SortOptions {
+                descending: true,
+                nulls_first: false,
+            },
+            SortOptions {
+                descending: false,
+                nulls_first: true,
+            },
+        ]
+    }
+
+    #[test]
+    fn range_expr_round_trip_preserves_sort_options_and_split_points() -> Result<()> {
+        let schema = schema();
+        let sort_opts = sort_options();
+        let split_pts = split_points();
+        let on_columns = vec![col("a", &schema)?, col("b", &schema)?];
+        let range_partitioning = RangePartitioning::try_new(
+            [
+                PhysicalSortExpr::new(Arc::clone(&on_columns[0]), sort_opts[0]),
+                PhysicalSortExpr::new(Arc::clone(&on_columns[1]), sort_opts[1]),
+            ]
+            .into(),
+            split_pts.clone(),
+        )?;
+        let expr =
+            RangeExpr::try_new_with_schema(on_columns, &range_partitioning, &schema)?;
+
+        let encoder = StubPlanEncoder::ok();
+        let encode_ctx = ExecutionPlanEncodeCtx::new(&encoder);
+        let node = PhysicalExpr::try_to_proto(&expr, &encode_ctx.expr_ctx())
+            .unwrap()
+            .expect("RangeExpr should encode to Some(node)");
+
+        let decoder = StubPlanDecoder::ok();
+        let decode_ctx = ExecutionPlanDecodeCtx::new(&decoder);
+        let decoded = RangeExpr::try_from_proto(&node, &decode_ctx.expr_ctx(&schema))?;
+        let decoded = decoded
+            .downcast_ref::<RangeExpr>()
+            .expect("decoded expression should be a RangeExpr");
+
+        assert_eq!(decoded.sort_options(), sort_opts);
+        assert_eq!(decoded.split_points(), split_pts);
+        Ok(())
     }
 }

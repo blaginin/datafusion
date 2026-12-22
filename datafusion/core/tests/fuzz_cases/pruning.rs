@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::sync::{Arc, LazyLock};
 
@@ -31,7 +18,9 @@ use datafusion_execution::object_store::ObjectStoreUrl;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_plan::{ExecutionPlan, collect, filter::FilterExec};
 use itertools::Itertools;
-use object_store::{ObjectStore, PutPayload, memory::InMemory, path::Path};
+use object_store::{
+    ObjectStore, ObjectStoreExt, PutPayload, memory::InMemory, path::Path,
+};
 use parquet::{
     arrow::ArrowWriter,
     file::properties::{EnabledStatistics, WriterProperties},
@@ -247,12 +236,7 @@ impl Utf8Test {
         for (idx, truncation_length) in [Some(1), Some(2), None].iter().enumerate() {
             // parquet files only support 32767 row groups per file, so chunk up into multiple files so we don't error if running on a large number of row groups
             for (rg_idx, row_groups) in row_groups.chunks(32766).enumerate() {
-                let buf = write_parquet_file(
-                    *truncation_length,
-                    Arc::clone(&schema),
-                    row_groups.to_vec(),
-                )
-                .await;
+                let buf = write_parquet_file(*truncation_length, &schema, row_groups);
                 let filename = format!("test_fuzz_utf8_{idx}_{rg_idx}.parquet");
                 let size = buf.len();
                 let path = Path::from(filename);
@@ -312,10 +296,10 @@ async fn execute_with_predicate(
     values
 }
 
-async fn write_parquet_file(
+fn write_parquet_file(
     truncation_length: Option<usize>,
-    schema: Arc<Schema>,
-    row_groups: Vec<Vec<String>>,
+    schema: &Arc<Schema>,
+    row_groups: &[Vec<String>],
 ) -> Bytes {
     let mut buf = BytesMut::new().writer();
     let props = WriterProperties::builder()
@@ -324,11 +308,11 @@ async fn write_parquet_file(
     let props = props.build();
     {
         let mut writer =
-            ArrowWriter::try_new(&mut buf, schema.clone(), Some(props)).unwrap();
-        for rg_values in row_groups.iter() {
+            ArrowWriter::try_new(&mut buf, Arc::clone(schema), Some(props)).unwrap();
+        for rg_values in row_groups {
             let arr = StringArray::from_iter_values(rg_values.iter());
             let batch =
-                RecordBatch::try_new(schema.clone(), vec![Arc::new(arr)]).unwrap();
+                RecordBatch::try_new(Arc::clone(schema), vec![Arc::new(arr)]).unwrap();
             writer.write(&batch).unwrap();
             writer.flush().unwrap(); // finishes the current row group and starts a new one
         }
@@ -364,7 +348,7 @@ static VALUES: LazyLock<Vec<String>> = LazyLock::new(|| {
         values.extend(
             characters
                 .iter()
-                .cloned()
+                .copied()
                 .combinations(*length)
                 // now get all permutations of each combination
                 .flat_map(|c| c.into_iter().permutations(*length))

@@ -1,34 +1,28 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`ColumnarValue`] represents the result of evaluating an expression.
 
 use arrow::{
-    array::{Array, ArrayRef, Date32Array, Date64Array, NullArray},
+    array::{
+        Array, ArrayRef, Date32Array, Date64Array, NullArray, TimestampMicrosecondArray,
+        TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
+    },
     compute::{CastOptions, kernels, max, min},
-    datatypes::{DataType, Field},
+    datatypes::{DataType, TimeUnit},
     util::pretty::pretty_format_columns,
 };
+use datafusion_common::float_semantics;
 use datafusion_common::internal_datafusion_err;
 use datafusion_common::{
     Result, ScalarValue,
     format::DEFAULT_CAST_OPTIONS,
     internal_err,
-    scalar::{date_to_timestamp_multiplier, ensure_timestamp_in_bounds},
+    scalar::{
+        date_to_timestamp_multiplier, ensure_timestamp_in_bounds,
+        timestamp_to_timestamp_multiplier,
+    },
 };
 use std::fmt;
 use std::sync::Arc;
@@ -117,6 +111,19 @@ impl ColumnarValue {
         match self {
             ColumnarValue::Array(array_value) => array_value.data_type().clone(),
             ColumnarValue::Scalar(scalar_value) => scalar_value.data_type(),
+        }
+    }
+
+    /// Applies DataFusion's [float equality semantics] to this value, so that
+    /// `-0.0` becomes `+0.0`. Values without floats are returned unchanged.
+    ///
+    /// [float equality semantics]: datafusion_common::float_semantics
+    pub fn normalize(self) -> Self {
+        match self {
+            ColumnarValue::Array(array) => {
+                ColumnarValue::Array(float_semantics::normalize(array))
+            }
+            ColumnarValue::Scalar(scalar) => ColumnarValue::Scalar(scalar.normalize()),
         }
     }
 
@@ -288,7 +295,7 @@ impl ColumnarValue {
     pub fn cast_to(
         &self,
         cast_type: &DataType,
-        cast_options: Option<&CastOptions<'static>>,
+        cast_options: Option<&CastOptions<'_>>,
     ) -> Result<ColumnarValue> {
         let cast_options = cast_options.cloned().unwrap_or(DEFAULT_CAST_OPTIONS);
         match self {
@@ -306,40 +313,38 @@ impl ColumnarValue {
 fn cast_array_by_name(
     array: &ArrayRef,
     cast_type: &DataType,
-    cast_options: &CastOptions<'static>,
+    cast_options: &CastOptions<'_>,
 ) -> Result<ArrayRef> {
     // If types are already equal, no cast needed
     if array.data_type() == cast_type {
         return Ok(Arc::clone(array));
     }
 
-    match cast_type {
-        DataType::Struct(_) => {
-            // Field name is unused; only the struct's inner field names matter
-            let target_field = Field::new("_", cast_type.clone(), true);
-            datafusion_common::nested_struct::cast_column(
-                array,
-                &target_field,
-                cast_options,
-            )
+    if datafusion_common::nested_struct::requires_nested_struct_cast(
+        array.data_type(),
+        cast_type,
+    ) {
+        datafusion_common::nested_struct::cast_column(array, cast_type, cast_options)
+    } else {
+        if !cast_options.safe {
+            ensure_temporal_array_timestamp_bounds(array, cast_type)?;
         }
-        _ => {
-            ensure_date_array_timestamp_bounds(array, cast_type)?;
-            Ok(kernels::cast::cast_with_options(
-                array,
-                cast_type,
-                cast_options,
-            )?)
-        }
+        Ok(kernels::cast::cast_with_options(
+            array,
+            cast_type,
+            cast_options,
+        )?)
     }
 }
 
-fn ensure_date_array_timestamp_bounds(
+fn ensure_temporal_array_timestamp_bounds(
     array: &ArrayRef,
     cast_type: &DataType,
 ) -> Result<()> {
     let source_type = array.data_type().clone();
-    let Some(multiplier) = date_to_timestamp_multiplier(&source_type, cast_type) else {
+    let Some(multiplier) = date_to_timestamp_multiplier(&source_type, cast_type)
+        .or_else(|| timestamp_to_timestamp_multiplier(&source_type, cast_type))
+    else {
         return Ok(());
     };
 
@@ -373,7 +378,55 @@ fn ensure_date_array_timestamp_bounds(
                 })?;
             (min(arr), max(arr))
         }
-        _ => return Ok(()), // Not a date type, nothing to do
+        DataType::Timestamp(TimeUnit::Second, _) => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<TimestampSecondArray>()
+                .ok_or_else(|| {
+                    internal_datafusion_err!(
+                        "Expected TimestampSecondArray but found {}",
+                        array.data_type()
+                    )
+                })?;
+            (min(arr), max(arr))
+        }
+        DataType::Timestamp(TimeUnit::Millisecond, _) => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<TimestampMillisecondArray>()
+                .ok_or_else(|| {
+                    internal_datafusion_err!(
+                        "Expected TimestampMillisecondArray but found {}",
+                        array.data_type()
+                    )
+                })?;
+            (min(arr), max(arr))
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, _) => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()
+                .ok_or_else(|| {
+                    internal_datafusion_err!(
+                        "Expected TimestampMicrosecondArray but found {}",
+                        array.data_type()
+                    )
+                })?;
+            (min(arr), max(arr))
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<TimestampNanosecondArray>()
+                .ok_or_else(|| {
+                    internal_datafusion_err!(
+                        "Expected TimestampNanosecondArray but found {}",
+                        array.data_type()
+                    )
+                })?;
+            (min(arr), max(arr))
+        }
+        _ => return Ok(()), // Not a temporal type that needs checking.
     };
 
     // Only validate the min and max values instead of all elements
@@ -415,9 +468,38 @@ impl fmt::Display for ColumnarValue {
 mod tests {
     use super::*;
     use arrow::{
-        array::{Date64Array, Int32Array, StructArray},
-        datatypes::{Field, Fields, TimeUnit},
+        array::{AsArray, Date64Array, Float64Array, Int32Array, StructArray},
+        datatypes::{Field, Fields, Float64Type, TimeUnit},
     };
+
+    #[test]
+    fn normalize_rewrites_negative_zero() {
+        let array: ArrayRef = Arc::new(Float64Array::from(vec![-0.0, 1.0]));
+        let ColumnarValue::Array(normalized) = ColumnarValue::Array(array).normalize()
+        else {
+            panic!("expected an array");
+        };
+        let normalized = normalized.as_primitive::<Float64Type>();
+        assert_eq!(normalized.value(0).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(normalized.value(1), 1.0);
+
+        let scalar = ColumnarValue::Scalar(ScalarValue::Float64(Some(-0.0)));
+        let ColumnarValue::Scalar(ScalarValue::Float64(Some(normalized))) =
+            scalar.normalize()
+        else {
+            panic!("expected a float scalar");
+        };
+        assert_eq!(normalized.to_bits(), 0.0_f64.to_bits());
+
+        // Non-float values are returned as they are
+        let array: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
+        let ColumnarValue::Array(normalized) =
+            ColumnarValue::Array(Arc::clone(&array)).normalize()
+        else {
+            panic!("expected an array");
+        };
+        assert!(Arc::ptr_eq(&normalized, &array));
+    }
 
     #[test]
     fn into_array_of_size() {
@@ -699,5 +781,49 @@ mod tests {
                 .contains("converted value exceeds the representable i64 range"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn cast_timestamp_array_to_timestamp_overflow() {
+        let overflow_value = i64::MAX / 1_000_000_000 + 1;
+        let array: ArrayRef =
+            Arc::new(TimestampSecondArray::from(vec![Some(overflow_value)]));
+        let value = ColumnarValue::Array(array);
+        let result =
+            value.cast_to(&DataType::Timestamp(TimeUnit::Nanosecond, None), None);
+        let err = result.expect_err("expected overflow to be detected");
+        assert!(
+            err.to_string()
+                .contains("converted value exceeds the representable i64 range"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn safe_cast_timestamp_array_to_timestamp_overflow_returns_null() {
+        let overflow_value = i64::MAX / 1_000_000_000 + 1;
+        let array: ArrayRef =
+            Arc::new(TimestampSecondArray::from(vec![Some(overflow_value)]));
+        let value = ColumnarValue::Array(array);
+        let safe_options = CastOptions {
+            safe: true,
+            ..DEFAULT_CAST_OPTIONS
+        };
+
+        let casted = value
+            .cast_to(
+                &DataType::Timestamp(TimeUnit::Nanosecond, None),
+                Some(&safe_options),
+            )
+            .expect("expected safe cast to return null");
+
+        let ColumnarValue::Array(array) = casted else {
+            panic!("expected array after cast");
+        };
+        let array = array
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+            .expect("expected TimestampNanosecondArray");
+        assert!(array.is_null(0));
     }
 }

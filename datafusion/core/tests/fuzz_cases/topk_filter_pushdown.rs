@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
@@ -31,7 +18,7 @@ use datafusion_execution::object_store::ObjectStoreUrl;
 use itertools::Itertools;
 use object_store::memory::InMemory;
 use object_store::path::Path;
-use object_store::{ObjectStore, PutPayload};
+use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use parquet::arrow::ArrowWriter;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -259,12 +246,11 @@ async fn run_query(
     let result =
         run_query_with_config(&query, cfg_with_dynamic_filters, dataset.clone()).await;
     // Check that dynamic filters were actually pushed down
-    if !has_dynamic_filter_expr_pushdown(&result.explain_plan) {
-        panic!(
-            "Dynamic filter was not pushed down in query: {query}\n\n{}",
-            result.explain_plan
-        );
-    }
+    assert!(
+        has_dynamic_filter_expr_pushdown(&result.explain_plan),
+        "Dynamic filter was not pushed down in query: {query}\n\n{}",
+        result.explain_plan
+    );
 
     RunQueryResult {
         query: query.to_string(),
@@ -317,10 +303,23 @@ async fn test_fuzz_topk_filter_pushdown() {
                     .map(|col| orders.get(**col).unwrap())
                     .multi_cartesian_product()
                 {
+                    // Add remaining columns as tiebreakers (ASC NULLS LAST)
+                    // to ensure deterministic results when RG reorder changes
+                    // the read order of rows with equal sort key values.
+                    let tiebreakers: Vec<String> = ["id", "name", "department"]
+                        .iter()
+                        .filter(|c| {
+                            !order_columns
+                                .iter()
+                                .take(num_order_by_columns)
+                                .any(|oc| **oc == **c)
+                        })
+                        .map(|c| format!("{c} ASC NULLS LAST"))
+                        .collect();
+                    let all_orderings =
+                        orderings.into_iter().chain(tiebreakers.iter()).join(", ");
                     let query = format!(
-                        "SELECT * FROM test_table ORDER BY {} LIMIT {}",
-                        orderings.into_iter().join(", "),
-                        limit
+                        "SELECT * FROM test_table ORDER BY {all_orderings} LIMIT {limit}",
                     );
                     queries.push(query);
                 }

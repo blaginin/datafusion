@@ -1,19 +1,6 @@
-# Licensed to the Apache Software Foundation (ASF) under one
-# or more contributor license agreements.  See the NOTICE file
-# distributed with this work for additional information
-# regarding copyright ownership.  The ASF licenses this file
-# to you under the Apache License, Version 2.0 (the
-# "License"); you may not use this file except in compliance
-# with the License.  You may obtain a copy of the License at
-
-#   http://www.apache.org/licenses/LICENSE-2.0
-
-# Unless required by applicable law or agreed to in writing,
-# software distributed under the License is distributed on an
-# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-# KIND, either express or implied.  See the License for the
-# specific language governing permissions and limitations
-# under the License.
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 #############
 ## Scalar Function Tests
@@ -234,7 +221,26 @@ select round(atanh(a), 5), round(atanh(b), 5), round(atanh(c), 5) from small_flo
 query RRR rowsort
 select atan2(0, 1), atan2(1, 2), atan2(2, 2);
 ----
-0 0.4636476 0.7853982
+0 0.463647609001 0.785398163397
+
+# atan2 returns Float32 only when both arguments are Float32; every other
+# numeric combination (integers, Float64, mixed, NULL) is computed in Float64
+query TTTTTT
+select
+  arrow_typeof(atan2(arrow_cast(1.0, 'Float32'), arrow_cast(1.0, 'Float32'))),
+  arrow_typeof(atan2(1, 1)),
+  arrow_typeof(atan2(arrow_cast(1.0, 'Float32'), arrow_cast(1.0, 'Float64'))),
+  arrow_typeof(atan2(arrow_cast(1.0, 'Float64'), arrow_cast(1.0, 'Float32'))),
+  arrow_typeof(atan2(null, null)),
+  arrow_typeof(atan2(null, 64));
+----
+Float32 Float64 Float64 Float64 Float64 Float64
+
+# atan2 with integer inputs is computed in double precision
+query B
+select atan2(1, 1000000) = atan2(1.0, 1000000.0);
+----
+true
 
 # atan2 scalar nulls
 query R rowsort
@@ -327,9 +333,11 @@ select
 ----
 2 -1 123 -123
 
-# ceil overflow with limited precision
-query error Decimal overflow while applying ceil
+# ceil doesn't overflow, but rescales
+query R
 select ceil(arrow_cast(9.23,'Decimal128(3,2)'));
+----
+10
 
 # ceil with decimal32 argument (ensure decimal output)
 query TTTTTTTT
@@ -343,7 +351,7 @@ select
   arrow_typeof(ceil(arrow_cast(-0.99,'Decimal32(7,2)'))),
   arrow_cast(ceil(arrow_cast(-0.99,'Decimal32(7,2)')), 'Utf8');
 ----
-Decimal32(7, 2) 10.00 Decimal32(7, 2) -9.00 Decimal32(7, 2) 10.00 Decimal32(7, 2) 0.00
+Decimal32(6, 0) 10 Decimal32(6, 0) -9 Decimal32(6, 0) 10 Decimal32(6, 0) 0
 
 # ceil with decimal64 zero scale
 query TTTT
@@ -363,7 +371,7 @@ select
   arrow_typeof(ceil(arrow_cast('-9999999999999999999999999999999999.01','Decimal256(38,2)'))),
   arrow_cast(ceil(arrow_cast('-9999999999999999999999999999999999.01','Decimal256(38,2)')), 'Utf8');
 ----
-Decimal256(38, 2) 10000000000000000000000000000000000.00 Decimal256(38, 2) -9999999999999999999999999999999999.00
+Decimal256(37, 0) 10000000000000000000000000000000000 Decimal256(37, 0) -9999999999999999999999999999999999
 
 ## degrees
 
@@ -522,9 +530,11 @@ select
 ----
 1 -2 123 -123
 
-# floor overflow with limited precision
-query error Decimal overflow while applying floor
+# floor doesn't overflow, but rescales
+query R
 select floor(arrow_cast(-9.23,'Decimal128(3,2)'));
+----
+-10
 
 # floor with decimal32 argument (ensure decimal output)
 query TTTTTTTT
@@ -538,7 +548,7 @@ select
   arrow_typeof(floor(arrow_cast(-0.01,'Decimal32(7,2)'))),
   arrow_cast(floor(arrow_cast(-0.01,'Decimal32(7,2)')), 'Utf8');
 ----
-Decimal32(7, 2) 9.00 Decimal32(7, 2) -10.00 Decimal32(7, 2) 10.00 Decimal32(7, 2) -1.00
+Decimal32(6, 0) 9 Decimal32(6, 0) -10 Decimal32(6, 0) 10 Decimal32(6, 0) -1
 
 # floor with decimal64 zero scale
 query TTTT
@@ -558,7 +568,27 @@ select
   arrow_typeof(floor(arrow_cast('-9999999999999999999999999999999999.99','Decimal256(38,2)'))),
   arrow_cast(floor(arrow_cast('-9999999999999999999999999999999999.99','Decimal256(38,2)')), 'Utf8');
 ----
-Decimal256(38, 2) 9999999999999999999999999999999999.00 Decimal256(38, 2) -10000000000000000000000000000000000.00
+Decimal256(37, 0) 9999999999999999999999999999999999 Decimal256(37, 0) -10000000000000000000000000000000000
+
+query RT
+select floor('-999.9'::DECIMAL(4,1)), arrow_typeof(floor('-999.9'::DECIMAL(4,1)));
+----
+-1000 Decimal128(4, 0)
+
+query RT
+select floor('-999.9'::DECIMAL(6,2)), arrow_typeof(floor('-899.9'::DECIMAL(6,2)))
+----
+-1000 Decimal128(5, 0)
+
+query RT
+select ceil(9.9::DECIMAL(50,3)), arrow_typeof(floor(9.9::DECIMAL(50,3)))
+----
+10 Decimal256(48, 0)
+
+query RT
+select ceil(9.9::DECIMAL(40,1)), arrow_typeof(floor(9.9::DECIMAL(40,1)))
+----
+10 Decimal256(40, 0)
 
 ## ln
 
@@ -675,8 +705,8 @@ select log(2,arrow_cast(a, 'Float64')), log(4,arrow_cast(b, 'Float32')) from sig
 ----
 1 NaN
 2 NULL
-NaN 3.321928
-NaN 6.643856
+NaN 3.321928094887
+NaN 6.643856189775
 
 
 ## log10
@@ -765,17 +795,42 @@ select nanvl(null, 64);
 ----
 NULL
 
-# nanvl scalar nulls #1
+# nanvl scalar nulls #1 - x is not NaN, so return x even if y is NULL
 query R rowsort
 select nanvl(2, null);
 ----
-NULL
+2
 
 # nanvl scalar nulls #2
 query R rowsort
 select nanvl(null, null);
 ----
 NULL
+
+# nanvl evaluates in the common (widest) float type of its arguments. Mixing
+# narrower floats widens losslessly (Float16 + Float32 -> Float32), while
+# integers, decimals, and NULL are coerced to Float64.
+query TTTTTTTT
+select
+  arrow_typeof(nanvl(arrow_cast(1.0, 'Float16'), arrow_cast(2.0, 'Float16'))),
+  arrow_typeof(nanvl(arrow_cast(1.0, 'Float32'), arrow_cast(2.0, 'Float32'))),
+  arrow_typeof(nanvl(arrow_cast(1.0, 'Float16'), arrow_cast(2.0, 'Float32'))),
+  arrow_typeof(nanvl(arrow_cast(1.0, 'Float16'), arrow_cast(2.0, 'Float64'))),
+  arrow_typeof(nanvl(arrow_cast(1.0, 'Float32'), arrow_cast(2.0, 'Float64'))),
+  arrow_typeof(nanvl(1, 2)),
+  arrow_typeof(nanvl(1, arrow_cast(2.0, 'Float32'))),
+  arrow_typeof(nanvl(null, null));
+----
+Float16 Float32 Float32 Float64 Float64 Float64 Float64 Float64
+
+# nanvl with an integer argument is computed in double precision, even when the
+# other argument is Float32.
+query BB
+select
+  nanvl(16777217, 1) = nanvl(arrow_cast(16777217, 'Float64'), 1.0),
+  nanvl(16777217, arrow_cast(1.0, 'Float32')) = nanvl(arrow_cast(16777217, 'Float64'), 1.0);
+----
+true true
 
 # nanvl with columns (round is needed to normalize the outputs of different operating systems)
 query RRR rowsort
@@ -921,9 +976,64 @@ select round(a), round(b), round(c) from small_floats;
 0 0 1
 1 0 0
 
+# round int64 should preserve exact values above Float64 precision range
+query TI
+select arrow_typeof(round(arrow_cast(9007199254740993, 'Int64'))),
+       round(arrow_cast(9007199254740993, 'Int64'));
+----
+Int64 9007199254740993
+
+# round int64 with positive decimal_places should preserve exact values above Float64 precision range
+query TI
+select arrow_typeof(round(arrow_cast(9007199254740993, 'Int64'), 2)),
+       round(arrow_cast(9007199254740993, 'Int64'), 2);
+----
+Int64 9007199254740993
+
+# round int64 with negative decimal_places
+query TI
+select arrow_typeof(round(arrow_cast(125, 'Int64'), -1)),
+       round(arrow_cast(125, 'Int64'), -1);
+----
+Int64 130
+
+# round int64 with column decimal_places
+query I
+select round(v, dp)
+from (values (arrow_cast(125, 'Int64'), 1),
+             (arrow_cast(125, 'Int64'), -1)) as t(v, dp);
+----
+125
+130
+
+# round int64 overflow with negative decimal_places
+query error Overflow while rounding Int64
+select round(arrow_cast(9223372036854775807, 'Int64'), -1);
+
+# round uint64 should preserve exact values
+query TI
+select arrow_typeof(round(arrow_cast(18446744073709551615, 'UInt64'))),
+       round(arrow_cast(18446744073709551615, 'UInt64'));
+----
+UInt64 18446744073709551615
+
+# round uint64 with positive decimal_places should preserve exact values
+query TI
+select arrow_typeof(round(arrow_cast(18446744073709551615, 'UInt64'), 2)),
+       round(arrow_cast(18446744073709551615, 'UInt64'), 2);
+----
+UInt64 18446744073709551615
+
+# round int64 to place larger than the number itself
+query TI
+select arrow_typeof(round(arrow_cast(125, 'Int64'), -5)),
+       round(arrow_cast(125, 'Int64'), -5);
+----
+Int64 0
+
 # round with too large
 #  max Int32 is 2147483647
-query error Arrow error: Cast error: Can't cast value 2147483648 to type Int32
+query error round decimal_places 2147483648 is out of supported i32 range
 select round(3.14, 2147483648);
 
 # with array
@@ -931,11 +1041,12 @@ query error Arrow error: Cast error: Can't cast value 2147483649 to type Int32
 select round(column1, column2) from values (3.14, 2), (3.14, 3), (3.14, 2147483649);
 
 # round decimal should not cast to float
+# scale reduces to match decimal_places
 query TR
 select arrow_typeof(round('173975140545.855'::decimal(38,10), 2)),
        round('173975140545.855'::decimal(38,10), 2);
 ----
-Decimal128(38, 10) 173975140545.86
+Decimal128(38, 2) 173975140545.86
 
 # round decimal ties away from zero
 query RRRR
@@ -951,15 +1062,74 @@ query TR
 select arrow_typeof(round('12345.55'::decimal(10,2), -1)),
        round('12345.55'::decimal(10,2), -1);
 ----
-Decimal128(10, 2) 12350
+Decimal128(10, 0) 12350
+
+# round decimal scale 0 negative places (carry can require extra precision)
+query TR
+select arrow_typeof(round('99'::decimal(2,0), -1)),
+       round('99'::decimal(2,0), -1);
+----
+Decimal128(3, 0) 100
 
 # round decimal256 keeps decimals
 query TR
 select arrow_typeof(round('1234.5678'::decimal(50,4), 2)),
        round('1234.5678'::decimal(50,4), 2);
 ----
-Decimal256(50, 4) 1234.57
+Decimal256(50, 2) 1234.57
 
+# round decimal with carry-over (reduce scale)
+# Scale reduces from 1 to 0, allowing extra digit for carry-over
+query TRRR
+select arrow_typeof(round('999.9'::decimal(4,1))),
+       round('999.9'::decimal(4,1)),
+       round('-999.9'::decimal(4,1)),
+       round('99.99'::decimal(4,2));
+----
+Decimal128(4, 0) 1000 -1000 100
+
+# round decimal with carry-over and non-literal decimal_places (increase precision)
+# Scale can't be reduced when decimal_places isn't a constant, so precision increases.
+query TR
+select arrow_typeof(round(val, dp)), round(val, dp)
+from (values (cast('999.9' as decimal(4,1)), 0)) as t(val, dp);
+----
+Decimal128(5, 1) 1000.0
+
+# round decimal at max precision now works (scale reduction handles overflow)
+query TR
+select arrow_typeof(round('9999999999999999999999999999999999999.9'::decimal(38,1))),
+       round('9999999999999999999999999999999999999.9'::decimal(38,1));
+----
+Decimal128(38, 0) 10000000000000000000000000000000000000
+
+# round decimal at max precision with non-literal decimal_places can overflow
+query error Decimal overflow: rounded value exceeds precision 38
+select round(val, dp)
+from (values (cast('9999999999999999999999999999999999999.9' as decimal(38,1)), 0)) as t(val, dp);
+
+# round decimal with negative scale
+query TRRR
+select arrow_typeof(round(cast(500 as decimal(10,-2)), -3)),
+       round(cast(500 as decimal(10,-2)), -3),
+       round(cast(400 as decimal(10,-2)), -3),
+       round(cast(-500 as decimal(10,-2)), -3);
+----
+Decimal128(10, -3) 1000 0 -1000
+
+# round decimal with negative scale and carry-over
+query TR
+select arrow_typeof(round(cast(999999999900 as decimal(10,-2)), -3)),
+       round(cast(999999999900 as decimal(10,-2)), -3);
+----
+Decimal128(10, -3) 1000000000000
+
+# round decimal with very small decimal_places (i32::MIN) should not error
+query TR
+select arrow_typeof(round('123.45'::decimal(5,2), -2147483648)),
+       round('123.45'::decimal(5,2), -2147483648);
+----
+Decimal128(5, 0) 0
 
 ## signum
 
@@ -1047,12 +1217,16 @@ NULL
 
 # sqrt with columns (round is needed to normalize the outputs of different operating systems)
 query RRR rowsort
-select round(sqrt(a), 5), round(sqrt(b), 5), round(sqrt(c), 5) from signed_integers;
+select round(sqrt(abs(a)), 5), round(sqrt(abs(b)), 5), round(sqrt(abs(c)), 5) from signed_integers;
 ----
-1.41421 NaN 11.09054
+1 10 23.81176
+1.41421 31.62278 11.09054
+1.73205 100 31.27299
 2 NULL NULL
-NaN 10 NaN
-NaN 100 NaN
+
+# sqrt with negative column values should error
+query error cannot take square root of a negative number
+select round(sqrt(a), 5), round(sqrt(b), 5), round(sqrt(c), 5) from signed_integers;
 
 # sqrt scalar fraction
 query RR rowsort
@@ -1068,10 +1242,20 @@ select sqrt(cast(10e8 as double));
 
 
 # sqrt scalar negative
-query R rowsort
+query error cannot take square root of a negative number
 select sqrt(-1);
-----
-NaN
+
+# sqrt scalar negative float8
+query error cannot take square root of a negative number
+select sqrt((-1.0)::float8);
+
+# sqrt scalar negative float4
+query error cannot take square root of a negative number
+select sqrt(arrow_cast(-1, 'Float32'));
+
+# sqrt negative float4 column
+query error cannot take square root of a negative number
+select sqrt(arrow_cast(a, 'Float32')) from signed_integers;
 
 ## tan
 
@@ -1168,6 +1352,57 @@ from small_floats;
 0.836 0.8 0.836
 1 1 1
 
+# trunc with decimals
+query RT
+select trunc(arrow_cast(3.1415, 'Decimal128(10,4)')), arrow_typeof(trunc(arrow_cast(3.1415, 'Decimal128(10,4)')));
+----
+3.0000 Decimal128(10, 4)
+
+# trunc with precision - decimals
+query RRRRR rowsort
+select
+  trunc(arrow_cast(4.267, 'Decimal32(8,3)'), 3),
+  trunc(arrow_cast(1.1234, 'Decimal64(18,6)'), 2),
+  trunc(arrow_cast(-1.1231, 'Decimal128(15,4)'), 6),
+  trunc(arrow_cast(1.2837284, 'Decimal256(35,7)'), 2),
+  trunc(arrow_cast(1.1, 'Decimal128(10,1)'), 0);
+----
+4.267 1.120000 -1.1231 1.2800000 1.0
+
+# trunc with negative precision should truncate digits left of decimal - decimal types
+query RT
+select trunc(arrow_cast(12345.678, 'Decimal128(10,3)'), -3),
+       arrow_typeof(trunc(arrow_cast(12345.678, 'Decimal128(10,3)'), -3));
+----
+12000.000 Decimal128(10, 3)
+
+# trunc: coercion with a decimal argument and a non-int64 precision argument
+query RT
+select trunc(arrow_cast(1.2345678, 'Decimal128(20,14)'), arrow_cast(2, 'Int32')),
+       arrow_typeof(trunc(arrow_cast(1.2345678, 'Decimal128(20,14)'), arrow_cast(2, 'Int32')));
+----
+1.23000000000000 Decimal128(20, 14)
+
+# trunc with columns and precision - decimal128
+query RRR rowsort
+select
+  trunc(arrow_cast(a, 'Decimal128(10,4)'), 0) as a0,
+  trunc(arrow_cast(b, 'Decimal128(10,4)'), 0) as b0,
+  trunc(arrow_cast(c, 'Decimal128(10,4)'), 0) as c0
+from small_floats;
+----
+-1.0000 NULL NULL
+0.0000 0.0000 -1.0000
+0.0000 0.0000 0.0000
+0.0000 0.0000 1.0000
+
+# trunc issue #22512
+query R
+select trunc(CAST(9007199254740993 AS DECIMAL(20,0)));
+----
+9007199254740993
+
+
 ## bitwise and
 
 # bitwise and with column and scalar
@@ -1228,6 +1463,32 @@ select a ^ b, c ^ d, e ^ f from signed_integers;
 -998 -133 -16
 NULL NULL NULL
 
+# repeated nullable operands must not be cancelled
+query III rowsort
+select
+  (a XOR b) XOR a AS left_associative,
+  a XOR (b XOR a) AS right_associative,
+  a XOR a AS self_xor
+from (values (NULL::INT, 7), (3, 7)) as t(a, b);
+----
+7 7 0
+NULL NULL NULL
+
+# arithmetic negation is not bitwise NOT
+query IIIIII
+select
+  i,
+  (-i) & i,
+  i | (-i),
+  (-i) ^ i,
+  -(i & j),
+  -(i | j)
+from (values (5, 3), (6, 3)) as t(i, j)
+order by i;
+----
+5 1 -1 -2 -1 -7
+6 2 -2 -4 -2 -7
+
 # bitwise xor with other operators
 query II rowsort
 select 2 * c - 1 ^ 856 + d + 3, d ^ 7 >> 4 from signed_integers;
@@ -1239,6 +1500,12 @@ NULL -32
 
 statement ok
 set datafusion.sql_parser.dialect = postgresql;
+
+# postgresql exponentiation uses caret
+query R
+select 2 ^ 3;
+----
+8
 
 # postgresql bitwise xor with column and scalar
 query I rowsort
@@ -1310,6 +1577,14 @@ select a << b, c << d, e << f from signed_integers;
 -196608 -978 -24576
 33554432 123 10485760
 NULL NULL NULL
+
+## bitwise operations should reject non-integer types
+
+query error DataFusion error: Error during planning: Cannot infer common type for bitwise operation Float32 & Float32
+select arrow_cast(1, 'Float32') & arrow_cast(2, 'Float32');
+
+query error DataFusion error: Error during planning: Cannot infer common type for bitwise operation Date32 & Date32
+select arrow_cast(1, 'Date32') & arrow_cast(2, 'Date32');
 
 statement ok
 drop table unsigned_integers;
@@ -1623,6 +1898,26 @@ true
 false
 true
 
+# Aggregate CSE preserves the non-nullability of truth predicates
+# issue: https://github.com/apache/datafusion/issues/24096
+query IIIIIII
+SELECT
+  SUM(CASE WHEN b IS TRUE THEN 1 ELSE 0 END),
+  COUNT(CASE WHEN b IS TRUE THEN 1 END),
+  SUM(CASE WHEN b IS FALSE THEN 1 ELSE 0 END),
+  SUM(CASE WHEN b IS NOT TRUE THEN 1 ELSE 0 END),
+  SUM(CASE WHEN b IS NOT FALSE THEN 1 ELSE 0 END),
+  SUM(CASE WHEN b IS UNKNOWN THEN 1 ELSE 0 END),
+  SUM(CASE WHEN b IS NOT UNKNOWN THEN 1 ELSE 0 END)
+FROM (
+  VALUES
+    (TRUE),
+    (FALSE),
+    (CAST(NULL AS BOOLEAN))
+) AS t(b);
+----
+1 1 1 2 2 1 2
+
 
 # query_without_from()
 
@@ -1671,6 +1966,13 @@ SELECT 'a' || 42 || 23.3
 ----
 a4223.3
 
+# Concat operator of two binaries uses their binary representation without text at all
+query ?
+select arrow_cast('Café', 'Binary') || arrow_cast('Foobar', 'Binary');
+----
+436166c3a9466f6f626172
+
+
 # test_not_expressions()
 
 query BB
@@ -1678,7 +1980,7 @@ SELECT not(true), not(false)
 ----
 false true
 
-query error type_coercion\ncaused by\nError during planning: Cannot infer common argument type for comparison operation Int64 IS DISTINCT FROM Boolean
+query error Error during planning: Unary operator 'NOT' requires a boolean expression, got Int64
 SELECT not(1), not(0)
 
 query ?B
@@ -1686,7 +1988,7 @@ SELECT null, not(null)
 ----
 NULL NULL
 
-query error type_coercion\ncaused by\nError during planning: Cannot infer common argument type for comparison operation Utf8 IS DISTINCT FROM Boolean
+query error Error during planning: Unary operator 'NOT' requires a boolean expression, got Utf8
 SELECT NOT('hi')
 
 # test_negative_expressions()
@@ -1696,11 +1998,14 @@ SELECT null, -null
 ----
 NULL NULL
 
-query error DataFusion error: Error during planning: Negation only supports numeric, interval and timestamp types
+query error Error during planning: Unary operator '-' only supports signed numeric, interval and timestamp types
 SELECT -'100'
 
-query error DataFusion error: Error during planning: Unary operator '\+' only supports numeric, interval and timestamp types
+query error
 SELECT +true
+----
+DataFusion error: Error during planning: Unary operator '+' only supports numeric, interval and timestamp types
+
 
 statement ok
 drop table test_boolean
@@ -2069,7 +2374,7 @@ select position('' in '')
 ----
 1
 
-query error DataFusion error: Error during planning: Function 'strpos' requires TypeSignatureClass::Native\(LogicalType\(Native\(String\), String\)\), but received Int64 \(DataType: Int64\)
+query error DataFusion error: Error during planning: Function 'strpos' requires String, but received Int64 \(DataType: Int64\).
 select position(1 in 1)
 
 query I
@@ -2143,6 +2448,110 @@ query I
 select strpos('joséésoj', arrow_cast(null, 'Utf8'));
 ----
 NULL
+
+# strpos with array inputs
+statement ok
+CREATE TABLE strpos_table AS VALUES
+  ('alphabet', 'ph'),
+  ('hello world', 'world'),
+  ('hello world', 'xyz'),
+  ('hello world', ''),
+  ('josé', 'é'),
+  ('joséésoj', 'so'),
+  ('ДатаФусион', 'Фусион'),
+  ('数据融合📊🔥', '📊'),
+  ('数据融合📊🔥', '融合'),
+  (NULL, 'abc'),
+  ('hello', NULL),
+  ('ab', 'abcd');
+
+# Array haystack + array needle
+query I
+SELECT strpos(column1, column2) FROM strpos_table;
+----
+3
+7
+0
+1
+4
+6
+5
+5
+3
+NULL
+NULL
+0
+
+# Array haystack + scalar ASCII needle
+query I
+SELECT strpos(column1, 'o') FROM strpos_table;
+----
+0
+5
+5
+5
+2
+2
+0
+0
+0
+NULL
+5
+0
+
+# Array haystack + scalar Unicode needle
+query I
+SELECT strpos(column1, '📊') FROM strpos_table;
+----
+0
+0
+0
+0
+0
+0
+0
+5
+5
+NULL
+0
+0
+
+# Array haystack + scalar empty needle
+query I
+SELECT strpos(column1, '') FROM strpos_table;
+----
+1
+1
+1
+1
+1
+1
+1
+1
+1
+NULL
+1
+1
+
+# Array haystack + scalar null needle
+query I
+SELECT strpos(column1, arrow_cast(null, 'Utf8')) FROM strpos_table;
+----
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+NULL
+
+statement ok
+DROP TABLE strpos_table;
 
 statement ok
 CREATE TABLE t1 (v1 int) AS VALUES (1), (2), (3);

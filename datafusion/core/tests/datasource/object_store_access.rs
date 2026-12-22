@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Tests for object store access patterns with [`ListingTable`]\
 //!
@@ -22,22 +9,32 @@
 //! various operations (table creation, queries with and without predicates)
 //! to verify the expected object store access patterns.
 //!
+//! File-level Parquet access tests live in
+//! [`datafusion/core/tests/parquet/io`](https://github.com/apache/datafusion/blob/main/datafusion/core/tests/parquet/io/mod.rs).
+//!
 //! [`ListingTable`]: datafusion::datasource::listing::ListingTable
 
 use arrow::array::{ArrayRef, Int32Array, RecordBatch};
+use arrow::datatypes::{DataType, Field, Schema};
 use async_trait::async_trait;
 use bytes::Bytes;
-use datafusion::prelude::{CsvReadOptions, ParquetReadOptions, SessionContext};
+use datafusion::prelude::{
+    CsvReadOptions, JsonReadOptions, ParquetReadOptions, SessionContext,
+};
 use datafusion_catalog_listing::{ListingOptions, ListingTable, ListingTableConfig};
+use datafusion_common::assert_batches_eq;
 use datafusion_datasource::ListingTableUrl;
 use datafusion_datasource_csv::CsvFormat;
+use datafusion_datasource_json::JsonFormat;
+use datafusion_execution::cache::TableScopedPath;
 use futures::stream::BoxStream;
 use insta::assert_snapshot;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
-    GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload,
+    ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult,
 };
 use parking_lot::Mutex;
 use std::fmt;
@@ -54,8 +51,8 @@ async fn create_single_csv_file() {
         @r"
     RequestCountingObjectStore()
     Total Requests: 2
-    - HEAD path=csv_table.csv
-    - GET  path=csv_table.csv
+    - GET  (opts) path=csv_table.csv head=true
+    - GET  (opts) path=csv_table.csv
     "
     );
 }
@@ -76,7 +73,7 @@ async fn query_single_csv_file() {
     ------- Object Store Request Summary -------
     RequestCountingObjectStore()
     Total Requests: 2
-    - HEAD path=csv_table.csv
+    - GET  (opts) path=csv_table.csv head=true
     - GET  (opts) path=csv_table.csv
     "
     );
@@ -91,9 +88,9 @@ async fn create_multi_file_csv_file() {
     RequestCountingObjectStore()
     Total Requests: 4
     - LIST prefix=data
-    - GET  path=data/file_0.csv
-    - GET  path=data/file_1.csv
-    - GET  path=data/file_2.csv
+    - GET  (opts) path=data/file_0.csv
+    - GET  (opts) path=data/file_1.csv
+    - GET  (opts) path=data/file_2.csv
     "
     );
 }
@@ -201,6 +198,102 @@ async fn multi_query_multi_file_csv_file() {
 }
 
 #[tokio::test]
+async fn insert_invalidates_overlapping_unscoped_listings() {
+    let store = Arc::new(InMemory::new());
+    for (path, data) in [
+        ("table/region=US/q1/data.csv", "1\n"),
+        ("table/region=EU/data.csv", "2\n"),
+    ] {
+        store.put(&Path::from(path), data.into()).await.unwrap();
+    }
+    let ctx = SessionContext::new();
+    ctx.runtime_env()
+        .register_object_store(&Url::parse("mem://").unwrap(), store);
+    ctx.sql("SET datafusion.execution.listing_table_ignore_subdirectory = false")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "value",
+        DataType::Int32,
+        false,
+    )]));
+    let cache = ctx
+        .runtime_env()
+        .cache_manager
+        .get_list_files_cache()
+        .unwrap();
+    let tables = [
+        ("root_table", "table"),
+        ("child_table", "table/region=US"),
+        ("descendant_table", "table/region=US/q1"),
+        ("sibling_table", "table/region=EU"),
+    ];
+
+    for (name, path) in tables {
+        // Keep the URLs unscoped so overlapping tables share path-based cache entries.
+        let url = ListingTableUrl::parse(format!("mem:///{path}/")).unwrap();
+        let options =
+            ListingOptions::new(Arc::new(CsvFormat::default().with_has_header(false)))
+                .with_file_extension(".csv");
+        let config = ListingTableConfig::new(url)
+            .with_listing_options(options)
+            .with_schema(Arc::clone(&schema));
+        ctx.register_table(name, Arc::new(ListingTable::try_new(config).unwrap()))
+            .unwrap();
+        ctx.sql(&format!("SELECT * FROM {name}"))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let key = TableScopedPath {
+            table: None,
+            path: Path::from(path),
+        };
+        assert!(cache.get(&key).is_some());
+    }
+
+    ctx.sql("INSERT INTO child_table VALUES (3)")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+
+    for (name, path) in tables {
+        let key = TableScopedPath {
+            table: None,
+            path: Path::from(path),
+        };
+        let cached = cache.get(&key);
+        assert_eq!(cached.is_some(), name == "sibling_table", "{name}");
+    }
+
+    let batches = ctx
+        .sql("SELECT * FROM root_table ORDER BY value")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_batches_eq!(
+        [
+            "+-------+",
+            "| value |",
+            "+-------+",
+            "| 1     |",
+            "| 2     |",
+            "| 3     |",
+            "+-------+"
+        ],
+        &batches
+    );
+}
+
+#[tokio::test]
 async fn query_multi_csv_file() {
     let test = Test::new().with_multi_file_csv().await;
     assert_snapshot!(
@@ -223,6 +316,49 @@ async fn query_multi_csv_file() {
     - GET  (opts) path=data/file_0.csv
     - GET  (opts) path=data/file_1.csv
     - GET  (opts) path=data/file_2.csv
+    "
+    );
+}
+
+/// Test that a CSV file split into byte ranges via repartitioning produces
+/// exactly one GET request per byte range — no extra requests for boundary seeking.
+///
+/// With a single file and `target_partitions=3`, the repartitioner produces
+/// exactly 3 ranges.  Each range is served by a single [`AlignedBoundaryStream`]
+/// which issues exactly one bounded `get_opts` call, so there are 3 data GETs
+/// plus 1 HEAD (to determine file size) = **4 total**.
+///
+/// This test documents the current request pattern to catch regressions.
+#[tokio::test]
+async fn query_csv_file_with_byte_range_partitions() {
+    let test = Test::new().with_single_file_csv_for_range_test().await;
+    // Lower the repartition_file_min_size threshold so the small test file gets
+    // split, and set target_partitions=3 to produce exactly 3 ranges.
+    test.query("SET datafusion.optimizer.repartition_file_min_size = 0")
+        .await;
+    test.query("SET datafusion.execution.target_partitions = 3")
+        .await;
+    assert_snapshot!(
+        test.query("select * from csv_range_table").await,
+        @r"
+    ------- Query Output (6 rows) -------
+    +---------+-------+-------+
+    | c1      | c2    | c3    |
+    +---------+-------+-------+
+    | 0.00001 | 1e-12 | false |
+    | 0.00002 | 2e-12 | false |
+    | 0.00003 | 3e-12 | false |
+    | 0.00004 | 4e-12 | false |
+    | 0.00005 | 5e-12 | false |
+    | 0.00006 | 6e-12 | false |
+    +---------+-------+-------+
+    ------- Object Store Request Summary -------
+    RequestCountingObjectStore()
+    Total Requests: 4
+    - GET  (opts) path=csv_range_table.csv head=true
+    - GET  (opts) path=csv_range_table.csv range=0-129
+    - GET  (opts) path=csv_range_table.csv range=42-129
+    - GET  (opts) path=csv_range_table.csv range=85-129
     "
     );
 }
@@ -339,6 +475,348 @@ async fn query_partitioned_csv_file() {
     );
 }
 
+// =====================================================================
+// JSON (NDJSON) tests — mirrors the CSV tests above
+// =====================================================================
+
+#[tokio::test]
+async fn create_single_json_file() {
+    let test = Test::new().with_single_file_json().await;
+    assert_snapshot!(
+        test.requests(),
+        @r"
+    RequestCountingObjectStore()
+    Total Requests: 2
+    - GET  (opts) path=json_table.json head=true
+    - GET  (opts) path=json_table.json
+    "
+    );
+}
+
+#[tokio::test]
+async fn query_single_json_file() {
+    let test = Test::new().with_single_file_json().await;
+    assert_snapshot!(
+        test.query("select * from json_table").await,
+        @r"
+    ------- Query Output (2 rows) -------
+    +---------+-------+-------+
+    | c1      | c2    | c3    |
+    +---------+-------+-------+
+    | 0.00001 | 5e-12 | true  |
+    | 0.00002 | 4e-12 | false |
+    +---------+-------+-------+
+    ------- Object Store Request Summary -------
+    RequestCountingObjectStore()
+    Total Requests: 2
+    - GET  (opts) path=json_table.json head=true
+    - GET  (opts) path=json_table.json
+    "
+    );
+}
+
+#[tokio::test]
+async fn create_multi_file_json() {
+    let test = Test::new().with_multi_file_json().await;
+    assert_snapshot!(
+        test.requests(),
+        @r"
+    RequestCountingObjectStore()
+    Total Requests: 4
+    - LIST prefix=data
+    - GET  (opts) path=data/file_0.json
+    - GET  (opts) path=data/file_1.json
+    - GET  (opts) path=data/file_2.json
+    "
+    );
+}
+
+#[tokio::test]
+async fn multi_query_multi_file_json() {
+    let test = Test::new().with_multi_file_json().await;
+    assert_snapshot!(
+        test.query("select * from json_table").await,
+        @r"
+    ------- Query Output (6 rows) -------
+    +---------+-------+-------+
+    | c1      | c2    | c3    |
+    +---------+-------+-------+
+    | 0.0     | 0.0   | true  |
+    | 0.00003 | 5e-12 | false |
+    | 0.00001 | 1e-12 | true  |
+    | 0.00003 | 5e-12 | false |
+    | 0.00002 | 2e-12 | true  |
+    | 0.00003 | 5e-12 | false |
+    +---------+-------+-------+
+    ------- Object Store Request Summary -------
+    RequestCountingObjectStore()
+    Total Requests: 3
+    - GET  (opts) path=data/file_0.json
+    - GET  (opts) path=data/file_1.json
+    - GET  (opts) path=data/file_2.json
+    "
+    );
+
+    // Force a cache eviction by removing the data limit for the cache
+    assert_snapshot!(
+        test.query("set datafusion.runtime.list_files_cache_limit=\"0K\"").await,
+        @r"
+    ------- Query Output (0 rows) -------
+    ++
+    ++
+    ------- Object Store Request Summary -------
+    RequestCountingObjectStore()
+    Total Requests: 0
+    "
+    );
+
+    // Then re-enable the cache
+    assert_snapshot!(
+        test.query("set datafusion.runtime.list_files_cache_limit=\"1M\"").await,
+        @r"
+    ------- Query Output (0 rows) -------
+    ++
+    ++
+    ------- Object Store Request Summary -------
+    RequestCountingObjectStore()
+    Total Requests: 0
+    "
+    );
+
+    // this query should list the table since the cache entries were evicted
+    assert_snapshot!(
+        test.query("select * from json_table").await,
+        @r"
+    ------- Query Output (6 rows) -------
+    +---------+-------+-------+
+    | c1      | c2    | c3    |
+    +---------+-------+-------+
+    | 0.0     | 0.0   | true  |
+    | 0.00003 | 5e-12 | false |
+    | 0.00001 | 1e-12 | true  |
+    | 0.00003 | 5e-12 | false |
+    | 0.00002 | 2e-12 | true  |
+    | 0.00003 | 5e-12 | false |
+    +---------+-------+-------+
+    ------- Object Store Request Summary -------
+    RequestCountingObjectStore()
+    Total Requests: 4
+    - LIST prefix=data
+    - GET  (opts) path=data/file_0.json
+    - GET  (opts) path=data/file_1.json
+    - GET  (opts) path=data/file_2.json
+    "
+    );
+
+    // this query should not list the table since the entries were added in the previous query
+    assert_snapshot!(
+        test.query("select * from json_table").await,
+        @r"
+    ------- Query Output (6 rows) -------
+    +---------+-------+-------+
+    | c1      | c2    | c3    |
+    +---------+-------+-------+
+    | 0.0     | 0.0   | true  |
+    | 0.00003 | 5e-12 | false |
+    | 0.00001 | 1e-12 | true  |
+    | 0.00003 | 5e-12 | false |
+    | 0.00002 | 2e-12 | true  |
+    | 0.00003 | 5e-12 | false |
+    +---------+-------+-------+
+    ------- Object Store Request Summary -------
+    RequestCountingObjectStore()
+    Total Requests: 3
+    - GET  (opts) path=data/file_0.json
+    - GET  (opts) path=data/file_1.json
+    - GET  (opts) path=data/file_2.json
+    "
+    );
+}
+
+#[tokio::test]
+async fn query_multi_json_file() {
+    let test = Test::new().with_multi_file_json().await;
+    assert_snapshot!(
+        test.query("select * from json_table").await,
+        @r"
+    ------- Query Output (6 rows) -------
+    +---------+-------+-------+
+    | c1      | c2    | c3    |
+    +---------+-------+-------+
+    | 0.0     | 0.0   | true  |
+    | 0.00003 | 5e-12 | false |
+    | 0.00001 | 1e-12 | true  |
+    | 0.00003 | 5e-12 | false |
+    | 0.00002 | 2e-12 | true  |
+    | 0.00003 | 5e-12 | false |
+    +---------+-------+-------+
+    ------- Object Store Request Summary -------
+    RequestCountingObjectStore()
+    Total Requests: 3
+    - GET  (opts) path=data/file_0.json
+    - GET  (opts) path=data/file_1.json
+    - GET  (opts) path=data/file_2.json
+    "
+    );
+}
+
+#[tokio::test]
+async fn query_partitioned_json_file() {
+    let test = Test::new().with_partitioned_json().await;
+    assert_snapshot!(
+        test.query("select * from json_table_partitioned").await,
+        @r"
+    ------- Query Output (6 rows) -------
+    +---------+-------+-------+---+----+-----+
+    | d1      | d2    | d3    | a | b  | c   |
+    +---------+-------+-------+---+----+-----+
+    | 0.00001 | 1e-12 | true  | 1 | 10 | 100 |
+    | 0.00003 | 5e-12 | false | 1 | 10 | 100 |
+    | 0.00002 | 2e-12 | true  | 2 | 20 | 200 |
+    | 0.00003 | 5e-12 | false | 2 | 20 | 200 |
+    | 0.00003 | 3e-12 | true  | 3 | 30 | 300 |
+    | 0.00003 | 5e-12 | false | 3 | 30 | 300 |
+    +---------+-------+-------+---+----+-----+
+    ------- Object Store Request Summary -------
+    RequestCountingObjectStore()
+    Total Requests: 3
+    - GET  (opts) path=data/a=1/b=10/c=100/file_1.json
+    - GET  (opts) path=data/a=2/b=20/c=200/file_2.json
+    - GET  (opts) path=data/a=3/b=30/c=300/file_3.json
+    "
+    );
+
+    assert_snapshot!(
+        test.query("select * from json_table_partitioned WHERE a=2").await,
+        @r"
+    ------- Query Output (2 rows) -------
+    +---------+-------+-------+---+----+-----+
+    | d1      | d2    | d3    | a | b  | c   |
+    +---------+-------+-------+---+----+-----+
+    | 0.00002 | 2e-12 | true  | 2 | 20 | 200 |
+    | 0.00003 | 5e-12 | false | 2 | 20 | 200 |
+    +---------+-------+-------+---+----+-----+
+    ------- Object Store Request Summary -------
+    RequestCountingObjectStore()
+    Total Requests: 1
+    - GET  (opts) path=data/a=2/b=20/c=200/file_2.json
+    "
+    );
+
+    assert_snapshot!(
+        test.query("select * from json_table_partitioned WHERE b=20").await,
+        @r"
+    ------- Query Output (2 rows) -------
+    +---------+-------+-------+---+----+-----+
+    | d1      | d2    | d3    | a | b  | c   |
+    +---------+-------+-------+---+----+-----+
+    | 0.00002 | 2e-12 | true  | 2 | 20 | 200 |
+    | 0.00003 | 5e-12 | false | 2 | 20 | 200 |
+    +---------+-------+-------+---+----+-----+
+    ------- Object Store Request Summary -------
+    RequestCountingObjectStore()
+    Total Requests: 1
+    - GET  (opts) path=data/a=2/b=20/c=200/file_2.json
+    "
+    );
+
+    assert_snapshot!(
+        test.query("select * from json_table_partitioned WHERE c=200").await,
+        @r"
+    ------- Query Output (2 rows) -------
+    +---------+-------+-------+---+----+-----+
+    | d1      | d2    | d3    | a | b  | c   |
+    +---------+-------+-------+---+----+-----+
+    | 0.00002 | 2e-12 | true  | 2 | 20 | 200 |
+    | 0.00003 | 5e-12 | false | 2 | 20 | 200 |
+    +---------+-------+-------+---+----+-----+
+    ------- Object Store Request Summary -------
+    RequestCountingObjectStore()
+    Total Requests: 1
+    - GET  (opts) path=data/a=2/b=20/c=200/file_2.json
+    "
+    );
+
+    assert_snapshot!(
+        test.query("select * from json_table_partitioned WHERE a=2 AND b=20").await,
+        @r"
+    ------- Query Output (2 rows) -------
+    +---------+-------+-------+---+----+-----+
+    | d1      | d2    | d3    | a | b  | c   |
+    +---------+-------+-------+---+----+-----+
+    | 0.00002 | 2e-12 | true  | 2 | 20 | 200 |
+    | 0.00003 | 5e-12 | false | 2 | 20 | 200 |
+    +---------+-------+-------+---+----+-----+
+    ------- Object Store Request Summary -------
+    RequestCountingObjectStore()
+    Total Requests: 1
+    - GET  (opts) path=data/a=2/b=20/c=200/file_2.json
+    "
+    );
+
+    assert_snapshot!(
+        test.query("select * from json_table_partitioned WHERE a<2 AND b=10 AND c=100").await,
+        @r"
+    ------- Query Output (2 rows) -------
+    +---------+-------+-------+---+----+-----+
+    | d1      | d2    | d3    | a | b  | c   |
+    +---------+-------+-------+---+----+-----+
+    | 0.00001 | 1e-12 | true  | 1 | 10 | 100 |
+    | 0.00003 | 5e-12 | false | 1 | 10 | 100 |
+    +---------+-------+-------+---+----+-----+
+    ------- Object Store Request Summary -------
+    RequestCountingObjectStore()
+    Total Requests: 1
+    - GET  (opts) path=data/a=1/b=10/c=100/file_1.json
+    "
+    );
+}
+
+/// Test that a JSON file split into byte ranges via repartitioning produces
+/// exactly one GET request per byte range — no extra requests for boundary seeking.
+///
+/// With a single file and `target_partitions=3`, the repartitioner produces
+/// exactly 3 ranges.  Each range is served by a single [`AlignedBoundaryStream`]
+/// which issues exactly one bounded `get_opts` call, so there are 3 data GETs
+/// plus 1 HEAD (to determine file size) = **4 total**.
+///
+/// This differs from the CSV reader, which needs multiple GETs per range.
+///
+/// This test documents the current request pattern to catch regressions.
+#[tokio::test]
+async fn query_json_file_with_byte_range_partitions() {
+    let test = Test::new().with_single_file_json_for_range_test().await;
+    // Lower the repartition_file_min_size threshold so the small test file gets
+    // split, and set target_partitions=3 to produce exactly 3 ranges.
+    test.query("SET datafusion.optimizer.repartition_file_min_size = 0")
+        .await;
+    test.query("SET datafusion.execution.target_partitions = 3")
+        .await;
+    assert_snapshot!(
+        test.query("select * from json_range_table").await,
+        @r"
+    ------- Query Output (6 rows) -------
+    +---------+-------+------+
+    | c1      | c2    | c3   |
+    +---------+-------+------+
+    | 0.00001 | 1e-12 | true |
+    | 0.00002 | 2e-12 | true |
+    | 0.00003 | 3e-12 | true |
+    | 0.00004 | 4e-12 | true |
+    | 0.00005 | 5e-12 | true |
+    | 0.00006 | 6e-12 | true |
+    +---------+-------+------+
+    ------- Object Store Request Summary -------
+    RequestCountingObjectStore()
+    Total Requests: 4
+    - GET  (opts) path=json_range_table.json head=true
+    - GET  (opts) path=json_range_table.json range=0-216
+    - GET  (opts) path=json_range_table.json range=71-216
+    - GET  (opts) path=json_range_table.json range=143-216
+    "
+    );
+}
+
 #[tokio::test]
 async fn create_single_parquet_file_default() {
     // The default metadata size hint is 512KB
@@ -351,8 +829,8 @@ async fn create_single_parquet_file_default() {
         @r"
     RequestCountingObjectStore()
     Total Requests: 2
-    - HEAD path=parquet_table.parquet
-    - GET  (range) range=0-2994 path=parquet_table.parquet
+    - GET  (opts) path=parquet_table.parquet head=true
+    - GET  (ranges) path=parquet_table.parquet ranges=0-2990
     "
     );
 }
@@ -370,8 +848,8 @@ async fn create_single_parquet_file_prefetch() {
         @r"
     RequestCountingObjectStore()
     Total Requests: 2
-    - HEAD path=parquet_table.parquet
-    - GET  (range) range=1994-2994 path=parquet_table.parquet
+    - GET  (opts) path=parquet_table.parquet head=true
+    - GET  (ranges) path=parquet_table.parquet ranges=1990-2990
     "
     );
 }
@@ -399,10 +877,10 @@ async fn create_single_parquet_file_too_small_prefetch() {
         @r"
     RequestCountingObjectStore()
     Total Requests: 4
-    - HEAD path=parquet_table.parquet
-    - GET  (range) range=2494-2994 path=parquet_table.parquet
-    - GET  (range) range=2264-2986 path=parquet_table.parquet
-    - GET  (range) range=2124-2264 path=parquet_table.parquet
+    - GET  (opts) path=parquet_table.parquet head=true
+    - GET  (ranges) path=parquet_table.parquet ranges=2490-2990
+    - GET  (ranges) path=parquet_table.parquet ranges=2264-2982
+    - GET  (ranges) path=parquet_table.parquet ranges=2124-2264
     "
     );
 }
@@ -431,9 +909,9 @@ async fn create_single_parquet_file_small_prefetch() {
         @r"
     RequestCountingObjectStore()
     Total Requests: 3
-    - HEAD path=parquet_table.parquet
-    - GET  (range) range=2254-2994 path=parquet_table.parquet
-    - GET  (range) range=2124-2264 path=parquet_table.parquet
+    - GET  (opts) path=parquet_table.parquet head=true
+    - GET  (ranges) path=parquet_table.parquet ranges=2250-2990
+    - GET  (ranges) path=parquet_table.parquet ranges=2124-2264
     "
     );
 }
@@ -455,8 +933,8 @@ async fn create_single_parquet_file_no_prefetch() {
         @r"
     RequestCountingObjectStore()
     Total Requests: 2
-    - HEAD path=parquet_table.parquet
-    - GET  (range) range=0-2994 path=parquet_table.parquet
+    - GET  (opts) path=parquet_table.parquet head=true
+    - GET  (ranges) path=parquet_table.parquet ranges=0-2990
     "
     );
 }
@@ -476,11 +954,97 @@ async fn query_single_parquet_file() {
     ------- Object Store Request Summary -------
     RequestCountingObjectStore()
     Total Requests: 3
-    - HEAD path=parquet_table.parquet
+    - GET  (opts) path=parquet_table.parquet head=true
     - GET  (ranges) path=parquet_table.parquet ranges=4-534,534-1064
     - GET  (ranges) path=parquet_table.parquet ranges=1064-1594,1594-2124
     "
     );
+}
+
+#[tokio::test]
+async fn projected_parquet_ranges_across_files() -> datafusion_common::Result<()> {
+    // Keep both files in one scan partition, and read just the footer when
+    // looking up metadata so those requests are distinct from column chunks.
+    let mut test = Test::new().with_parquet_metadata_size_hint(Some(8));
+    test.query("SET datafusion.execution.target_partitions = 1")
+        .await;
+    // Let the scan enforce LIMIT. Exact row counts would let the planner
+    // discard the second file before the scan starts.
+    test.query("SET datafusion.execution.collect_statistics = false")
+        .await;
+    let mut selected_chunks = vec![];
+    for (path, value) in [("data/a.parquet", 1), ("data/b.parquet", 3)] {
+        let unused: ArrayRef = Arc::new(Int32Array::from(vec![0, 0]));
+        let selected: ArrayRef = Arc::new(Int32Array::from(vec![value, value + 1]));
+        let batch =
+            RecordBatch::try_from_iter([("unused", unused), ("selected", selected)])?;
+        let mut bytes = vec![];
+        // A single data page gives the projected column a single payload range.
+        let props = parquet::file::properties::WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .build();
+        let mut writer = parquet::arrow::ArrowWriter::try_new(
+            &mut bytes,
+            batch.schema(),
+            Some(props),
+        )?;
+        writer.write(&batch)?;
+        let metadata = writer.close()?;
+        let (start, len) = metadata.row_group(0).column(1).byte_range();
+        selected_chunks.push((Path::from(path), bytes.len() as u64, start..start + len));
+        test = test.with_bytes(path, bytes).await;
+    }
+    let test = test.register_parquet("t", "/data/").await;
+
+    for (query, files_to_read) in [
+        ("SELECT selected FROM t", 2),
+        ("SELECT selected FROM t LIMIT 1", 1),
+    ] {
+        test.object_store.clear_requests();
+        let batches = test.session_context.sql(query).await?.collect().await?;
+        let mut values = vec![];
+        for batch in &batches {
+            values.extend_from_slice(
+                datafusion_common::cast::as_int32_array(batch.column(0))?.values(),
+            );
+        }
+        values.sort_unstable();
+        if files_to_read == 2 {
+            assert_eq!(values, [1, 2, 3, 4]);
+        } else {
+            assert!(matches!(values.as_slice(), [1] | [3]));
+        }
+
+        let requests = test.object_store.recorded_requests();
+        let mut files_read = 0;
+        for (file, size, selected) in &selected_chunks {
+            let mut data_ranges = vec![];
+            for request in &requests {
+                match request {
+                    RequestDetails::GetRanges { path, ranges } if path == file => {
+                        data_ranges.extend_from_slice(ranges);
+                    }
+                    RequestDetails::GetOpts { path, get_options }
+                        if path == file && !get_options.head =>
+                    {
+                        data_ranges.push(match &get_options.range {
+                            Some(range) => range.as_range(*size).unwrap(),
+                            None => 0..*size,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            // Ignore footer reads. The selected column is the last data chunk.
+            data_ranges.retain(|range| range.start < selected.end);
+            if !data_ranges.is_empty() {
+                assert_eq!(data_ranges, std::slice::from_ref(selected), "{file}");
+                files_read += 1;
+            }
+        }
+        assert_eq!(files_read, files_to_read);
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -500,8 +1064,8 @@ async fn query_single_parquet_file_with_single_predicate() {
     ------- Object Store Request Summary -------
     RequestCountingObjectStore()
     Total Requests: 2
-    - HEAD path=parquet_table.parquet
-    - GET  (ranges) path=parquet_table.parquet ranges=1064-1481,1481-1594,1594-2011,2011-2124
+    - GET  (opts) path=parquet_table.parquet head=true
+    - GET  (ranges) path=parquet_table.parquet ranges=1064-1594,1594-2124
     "
     );
 }
@@ -524,9 +1088,9 @@ async fn query_single_parquet_file_multi_row_groups_multiple_predicates() {
     ------- Object Store Request Summary -------
     RequestCountingObjectStore()
     Total Requests: 3
-    - HEAD path=parquet_table.parquet
-    - GET  (ranges) path=parquet_table.parquet ranges=4-421,421-534,534-951,951-1064
-    - GET  (ranges) path=parquet_table.parquet ranges=1064-1481,1481-1594,1594-2011,2011-2124
+    - GET  (opts) path=parquet_table.parquet head=true
+    - GET  (ranges) path=parquet_table.parquet ranges=4-534,534-1064
+    - GET  (ranges) path=parquet_table.parquet ranges=1064-1594,1594-2124
     "
     );
 }
@@ -540,6 +1104,10 @@ struct Test {
     /// * `None`: uses the default (does not set a size_hint)
     /// * `Some(None)`L: set prefetch hint to None (prefetching)
     /// * `Some(Some(size))`: set prefetch hint to size
+    #[expect(
+        clippy::option_option,
+        reason = "The nesting is meaningful, see the doc comment above"
+    )]
     parquet_metadata_size_hint: Option<Option<usize>>,
 }
 
@@ -676,13 +1244,123 @@ impl Test {
             );
             self = self
                 .with_bytes(
-                    &format!("/data/a={i}/b={}/c={}/file_{i}.csv", i * 10, i * 100,),
+                    &format!("/data/a={i}/b={}/c={}/file_{i}.csv", i * 10, i * 100),
                     csv_data1,
                 )
                 .await;
         }
         // register table
         self.register_partitioned_csv("csv_table_partitioned", "/data/")
+            .await
+    }
+
+    /// Register a single CSV file with six equal-length rows for byte-range
+    /// repartitioning tests. With a single file and `target_partitions=3`, the
+    /// repartitioner creates exactly 3 ranges.
+    async fn with_single_file_csv_for_range_test(self) -> Test {
+        let csv_data = "c1,c2,c3\n\
+                        0.00001,1e-12,false\n\
+                        0.00002,2e-12,false\n\
+                        0.00003,3e-12,false\n\
+                        0.00004,4e-12,false\n\
+                        0.00005,5e-12,false\n\
+                        0.00006,6e-12,false\n";
+        self.with_bytes("/csv_range_table.csv", csv_data)
+            .await
+            .register_csv("csv_range_table", "/csv_range_table.csv")
+            .await
+    }
+
+    /// Register a JSON (NDJSON) file at the given path
+    async fn register_json(self, table_name: &str, path: &str) -> Self {
+        let url = format!("mem://{path}");
+        self.session_context
+            .register_json(table_name, url, JsonReadOptions::default())
+            .await
+            .unwrap();
+        self
+    }
+
+    /// Register a partitioned JSON table at the given path
+    async fn register_partitioned_json(self, table_name: &str, path: &str) -> Self {
+        let file_format = Arc::new(JsonFormat::default());
+        let options = ListingOptions::new(file_format);
+
+        let url = format!("mem://{path}").parse().unwrap();
+        let table_url = ListingTableUrl::try_new(url, None).unwrap();
+
+        let session_state = self.session_context.state();
+        let mut config = ListingTableConfig::new(table_url).with_listing_options(options);
+        config = config
+            .infer_partitions_from_path(&session_state)
+            .await
+            .unwrap();
+        config = config.infer_schema(&session_state).await.unwrap();
+
+        let table = Arc::new(ListingTable::try_new(config).unwrap());
+        self.session_context
+            .register_table(table_name, table)
+            .unwrap();
+        self
+    }
+
+    /// Register a single NDJSON file with three columns and two rows named `json_table`
+    async fn with_single_file_json(self) -> Test {
+        let json_data = "{\"c1\":0.00001,\"c2\":5e-12,\"c3\":true}\n\
+                         {\"c1\":0.00002,\"c2\":4e-12,\"c3\":false}\n";
+        self.with_bytes("/json_table.json", json_data)
+            .await
+            .register_json("json_table", "/json_table.json")
+            .await
+    }
+
+    /// Register a single NDJSON file with six equal-length rows for byte-range
+    /// repartitioning tests. With a single file and `target_partitions=3`, the
+    /// repartitioner creates exactly 3 ranges.
+    async fn with_single_file_json_for_range_test(self) -> Test {
+        let json_data = r#"{"c1":0.00001,"c2":1e-12,"c3":true}
+{"c1":0.00002,"c2":2e-12,"c3":true}
+{"c1":0.00003,"c2":3e-12,"c3":true}
+{"c1":0.00004,"c2":4e-12,"c3":true}
+{"c1":0.00005,"c2":5e-12,"c3":true}
+{"c1":0.00006,"c2":6e-12,"c3":true}
+"#;
+        self.with_bytes("/json_range_table.json", json_data)
+            .await
+            .register_json("json_range_table", "/json_range_table.json")
+            .await
+    }
+
+    /// Register three NDJSON files in a directory, called `json_table`
+    async fn with_multi_file_json(mut self) -> Test {
+        for i in 0..3 {
+            let json_data = format!(
+                "{{\"c1\":0.0000{i},\"c2\":{i}e-12,\"c3\":true}}\n\
+                 {{\"c1\":0.00003,\"c2\":5e-12,\"c3\":false}}\n"
+            );
+            self = self
+                .with_bytes(&format!("/data/file_{i}.json"), json_data)
+                .await;
+        }
+        self.register_json("json_table", "/data/").await
+    }
+
+    /// Register three NDJSON files in a partitioned directory structure, called
+    /// `json_table_partitioned`
+    async fn with_partitioned_json(mut self) -> Test {
+        for i in 1..4 {
+            let json_data = format!(
+                "{{\"d1\":0.0000{i},\"d2\":{i}e-12,\"d3\":true}}\n\
+                 {{\"d1\":0.00003,\"d2\":5e-12,\"d3\":false}}\n"
+            );
+            self = self
+                .with_bytes(
+                    &format!("/data/a={i}/b={}/c={}/file_{i}.json", i * 10, i * 100),
+                    json_data,
+                )
+                .await;
+        }
+        self.register_partitioned_json("json_table_partitioned", "/data/")
             .await
     }
 
@@ -701,7 +1379,7 @@ impl Test {
 
         let mut buffer = vec![];
         let props = parquet::file::properties::WriterProperties::builder()
-            .set_max_row_group_size(100)
+            .set_max_row_group_row_count(Some(100))
             .build();
         let mut writer = parquet::arrow::ArrowWriter::try_new(
             &mut buffer,
@@ -752,11 +1430,8 @@ impl Test {
 /// Details of individual requests made through the [`RequestCountingObjectStore`]
 #[derive(Clone, Debug)]
 enum RequestDetails {
-    Get { path: Path },
     GetOpts { path: Path, get_options: GetOptions },
     GetRanges { path: Path, ranges: Vec<Range<u64>> },
-    GetRange { path: Path, range: Range<u64> },
-    Head { path: Path },
     List { prefix: Option<Path> },
     ListWithDelimiter { prefix: Option<Path> },
     ListWithOffset { prefix: Option<Path>, offset: Path },
@@ -774,9 +1449,6 @@ fn display_range(range: &Range<u64>) -> impl Display + '_ {
 impl Display for RequestDetails {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            RequestDetails::Get { path } => {
-                write!(f, "GET  path={path}")
-            }
             RequestDetails::GetOpts { path, get_options } => {
                 write!(f, "GET  (opts) path={path}")?;
                 if let Some(range) = &get_options.range {
@@ -799,7 +1471,6 @@ impl Display for RequestDetails {
                 if get_options.head {
                     write!(f, " head=true")?;
                 }
-                Ok(())
             }
             RequestDetails::GetRanges { path, ranges } => {
                 write!(f, "GET  (ranges) path={path}")?;
@@ -812,37 +1483,27 @@ impl Display for RequestDetails {
                         write!(f, "{}", display_range(range))?;
                     }
                 }
-                Ok(())
-            }
-            RequestDetails::GetRange { path, range } => {
-                let range = display_range(range);
-                write!(f, "GET  (range) range={range} path={path}")
-            }
-            RequestDetails::Head { path } => {
-                write!(f, "HEAD path={path}")
             }
             RequestDetails::List { prefix } => {
                 write!(f, "LIST")?;
                 if let Some(prefix) = prefix {
                     write!(f, " prefix={prefix}")?;
                 }
-                Ok(())
             }
             RequestDetails::ListWithDelimiter { prefix } => {
                 write!(f, "LIST (with delimiter)")?;
                 if let Some(prefix) = prefix {
                     write!(f, " prefix={prefix}")?;
                 }
-                Ok(())
             }
             RequestDetails::ListWithOffset { prefix, offset } => {
                 write!(f, "LIST (with offset) offset={offset}")?;
                 if let Some(prefix) = prefix {
                     write!(f, " prefix={prefix}")?;
                 }
-                Ok(())
             }
         }
+        Ok(())
     }
 }
 
@@ -893,7 +1554,7 @@ impl ObjectStore for RequestCountingObjectStore {
         _payload: PutPayload,
         _opts: PutOptions,
     ) -> object_store::Result<PutResult> {
-        Err(object_store::Error::NotImplemented)
+        unimplemented!()
     }
 
     async fn put_multipart_opts(
@@ -901,15 +1562,7 @@ impl ObjectStore for RequestCountingObjectStore {
         _location: &Path,
         _opts: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        Err(object_store::Error::NotImplemented)
-    }
-
-    async fn get(&self, location: &Path) -> object_store::Result<GetResult> {
-        let result = self.inner.get(location).await?;
-        self.requests.lock().push(RequestDetails::Get {
-            path: location.to_owned(),
-        });
-        Ok(result)
+        unimplemented!()
     }
 
     async fn get_opts(
@@ -925,19 +1578,6 @@ impl ObjectStore for RequestCountingObjectStore {
         Ok(result)
     }
 
-    async fn get_range(
-        &self,
-        location: &Path,
-        range: Range<u64>,
-    ) -> object_store::Result<Bytes> {
-        let result = self.inner.get_range(location, range.clone()).await?;
-        self.requests.lock().push(RequestDetails::GetRange {
-            path: location.to_owned(),
-            range: range.clone(),
-        });
-        Ok(result)
-    }
-
     async fn get_ranges(
         &self,
         location: &Path,
@@ -949,18 +1589,6 @@ impl ObjectStore for RequestCountingObjectStore {
             ranges: ranges.to_vec(),
         });
         Ok(result)
-    }
-
-    async fn head(&self, location: &Path) -> object_store::Result<ObjectMeta> {
-        let result = self.inner.head(location).await?;
-        self.requests.lock().push(RequestDetails::Head {
-            path: location.to_owned(),
-        });
-        Ok(result)
-    }
-
-    async fn delete(&self, _location: &Path) -> object_store::Result<()> {
-        Err(object_store::Error::NotImplemented)
     }
 
     fn list(
@@ -998,15 +1626,66 @@ impl ObjectStore for RequestCountingObjectStore {
         self.inner.list_with_delimiter(prefix).await
     }
 
-    async fn copy(&self, _from: &Path, _to: &Path) -> object_store::Result<()> {
-        Err(object_store::Error::NotImplemented)
+    fn delete_stream(
+        &self,
+        _locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        unimplemented!()
     }
 
-    async fn copy_if_not_exists(
+    async fn copy_opts(
         &self,
         _from: &Path,
         _to: &Path,
+        _options: CopyOptions,
     ) -> object_store::Result<()> {
-        Err(object_store::Error::NotImplemented)
+        unimplemented!()
     }
+}
+
+#[tokio::test]
+async fn listing_statistics_pruning_adds_no_object_store_requests() {
+    let unfiltered = Test::new().with_single_file_parquet().await;
+    unfiltered
+        .session_context
+        .sql("SET datafusion.execution.collect_statistics = true")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    unfiltered.object_store.clear_requests();
+    unfiltered
+        .session_context
+        .sql("select * from parquet_table")
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let baseline = unfiltered.requests();
+    let filtered = Test::new().with_single_file_parquet().await;
+    filtered
+        .session_context
+        .sql("SET datafusion.execution.collect_statistics = true")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    filtered.object_store.clear_requests();
+    let plan = filtered
+        .session_context
+        .sql("select * from parquet_table where a > 1000")
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let display = datafusion_physical_plan::displayable(plan.as_ref())
+        .indent(true)
+        .to_string();
+    assert!(display.contains("EmptyExec"), "{display}");
+    assert!(!display.contains("DataSourceExec"), "{display}");
+    assert_eq!(filtered.requests(), baseline);
 }

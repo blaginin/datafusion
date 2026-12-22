@@ -1,79 +1,63 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::any::Any;
 use std::ffi::c_void;
-use std::ops::Deref;
 use std::ptr::null_mut;
 use std::sync::Arc;
 
-use abi_stable::StableAbi;
-use abi_stable::std_types::{ROption, RVec};
 use arrow::array::{Array, ArrayRef, BooleanArray};
 use arrow::error::ArrowError;
 use arrow::ffi::to_ffi;
 use datafusion_common::error::{DataFusionError, Result};
 use datafusion_expr::{EmitTo, GroupsAccumulator};
 
+use stabby::vec::Vec as SVec;
+
 use crate::arrow_wrappers::{WrappedArray, WrappedSchema};
-use crate::util::FFIResult;
-use crate::{df_result, rresult, rresult_return};
+use crate::util::{FFI_Option, FFI_Result};
+use crate::{df_result, sresult, sresult_return};
 
 /// A stable struct for sharing [`GroupsAccumulator`] across FFI boundaries.
 /// For an explanation of each field, see the corresponding function
 /// defined in [`GroupsAccumulator`].
 #[repr(C)]
-#[derive(Debug, StableAbi)]
+#[derive(Debug)]
 pub struct FFI_GroupsAccumulator {
     pub update_batch: unsafe extern "C" fn(
         accumulator: &mut Self,
-        values: RVec<WrappedArray>,
-        group_indices: RVec<usize>,
-        opt_filter: ROption<WrappedArray>,
+        values: SVec<WrappedArray>,
+        group_indices: SVec<usize>,
+        opt_filter: FFI_Option<WrappedArray>,
         total_num_groups: usize,
-    ) -> FFIResult<()>,
+    ) -> FFI_Result<()>,
 
     // Evaluate and return a ScalarValues as protobuf bytes
     pub evaluate: unsafe extern "C" fn(
         accumulator: &mut Self,
         emit_to: FFI_EmitTo,
-    ) -> FFIResult<WrappedArray>,
+    ) -> FFI_Result<WrappedArray>,
 
     pub size: unsafe extern "C" fn(accumulator: &Self) -> usize,
 
     pub state: unsafe extern "C" fn(
         accumulator: &mut Self,
         emit_to: FFI_EmitTo,
-    ) -> FFIResult<RVec<WrappedArray>>,
+    ) -> FFI_Result<SVec<WrappedArray>>,
 
     pub merge_batch: unsafe extern "C" fn(
         accumulator: &mut Self,
-        values: RVec<WrappedArray>,
-        group_indices: RVec<usize>,
-        opt_filter: ROption<WrappedArray>,
+        values: SVec<WrappedArray>,
+        group_indices: SVec<usize>,
         total_num_groups: usize,
-    ) -> FFIResult<()>,
+    ) -> FFI_Result<()>,
 
     pub convert_to_state: unsafe extern "C" fn(
         accumulator: &Self,
-        values: RVec<WrappedArray>,
-        opt_filter: ROption<WrappedArray>,
-    ) -> FFIResult<RVec<WrappedArray>>,
-
-    pub supports_convert_to_state: bool,
+        values: SVec<WrappedArray>,
+        opt_filter: FFI_Option<WrappedArray>,
+    ) -> FFI_Result<SVec<WrappedArray>>,
 
     /// Release the memory of the private data when it is no longer being used.
     pub release: unsafe extern "C" fn(accumulator: &mut Self),
@@ -96,7 +80,7 @@ impl FFI_GroupsAccumulator {
     #[inline]
     unsafe fn inner_mut(&mut self) -> &mut Box<dyn GroupsAccumulator> {
         unsafe {
-            let private_data = self.private_data as *mut GroupsAccumulatorPrivateData;
+            let private_data = self.private_data.cast::<GroupsAccumulatorPrivateData>();
             &mut (*private_data).accumulator
         }
     }
@@ -105,12 +89,12 @@ impl FFI_GroupsAccumulator {
     unsafe fn inner(&self) -> &dyn GroupsAccumulator {
         unsafe {
             let private_data = self.private_data as *const GroupsAccumulatorPrivateData;
-            (*private_data).accumulator.deref()
+            &*(*private_data).accumulator
         }
     }
 }
 
-fn process_values(values: RVec<WrappedArray>) -> Result<Vec<Arc<dyn Array>>> {
+fn process_values(values: SVec<WrappedArray>) -> Result<Vec<Arc<dyn Array>>> {
     values
         .into_iter()
         .map(|v| v.try_into().map_err(DataFusionError::from))
@@ -118,7 +102,9 @@ fn process_values(values: RVec<WrappedArray>) -> Result<Vec<Arc<dyn Array>>> {
 }
 
 /// Convert C-typed opt_filter into the internal type.
-fn process_opt_filter(opt_filter: ROption<WrappedArray>) -> Result<Option<BooleanArray>> {
+fn process_opt_filter(
+    opt_filter: FFI_Option<WrappedArray>,
+) -> Result<Option<BooleanArray>> {
     opt_filter
         .into_option()
         .map(|filter| {
@@ -131,18 +117,17 @@ fn process_opt_filter(opt_filter: ROption<WrappedArray>) -> Result<Option<Boolea
 
 unsafe extern "C" fn update_batch_fn_wrapper(
     accumulator: &mut FFI_GroupsAccumulator,
-    values: RVec<WrappedArray>,
-    group_indices: RVec<usize>,
-    opt_filter: ROption<WrappedArray>,
+    values: SVec<WrappedArray>,
+    group_indices: SVec<usize>,
+    opt_filter: FFI_Option<WrappedArray>,
     total_num_groups: usize,
-) -> FFIResult<()> {
+) -> FFI_Result<()> {
     unsafe {
         let accumulator = accumulator.inner_mut();
-        let values = rresult_return!(process_values(values));
-        let group_indices: Vec<usize> = group_indices.into_iter().collect();
-        let opt_filter = rresult_return!(process_opt_filter(opt_filter));
+        let values = sresult_return!(process_values(values));
+        let opt_filter = sresult_return!(process_opt_filter(opt_filter));
 
-        rresult!(accumulator.update_batch(
+        sresult!(accumulator.update_batch(
             &values,
             &group_indices,
             opt_filter.as_ref(),
@@ -154,13 +139,13 @@ unsafe extern "C" fn update_batch_fn_wrapper(
 unsafe extern "C" fn evaluate_fn_wrapper(
     accumulator: &mut FFI_GroupsAccumulator,
     emit_to: FFI_EmitTo,
-) -> FFIResult<WrappedArray> {
+) -> FFI_Result<WrappedArray> {
     unsafe {
         let accumulator = accumulator.inner_mut();
 
-        let result = rresult_return!(accumulator.evaluate(emit_to.into()));
+        let result = sresult_return!(accumulator.evaluate(emit_to.into()));
 
-        rresult!(WrappedArray::try_from(&result))
+        sresult!(WrappedArray::try_from(&result))
     }
 }
 
@@ -174,59 +159,51 @@ unsafe extern "C" fn size_fn_wrapper(accumulator: &FFI_GroupsAccumulator) -> usi
 unsafe extern "C" fn state_fn_wrapper(
     accumulator: &mut FFI_GroupsAccumulator,
     emit_to: FFI_EmitTo,
-) -> FFIResult<RVec<WrappedArray>> {
+) -> FFI_Result<SVec<WrappedArray>> {
     unsafe {
         let accumulator = accumulator.inner_mut();
 
-        let state = rresult_return!(accumulator.state(emit_to.into()));
-        rresult!(
+        let state = sresult_return!(accumulator.state(emit_to.into()));
+        sresult!(
             state
                 .into_iter()
                 .map(|arr| WrappedArray::try_from(&arr).map_err(DataFusionError::from))
-                .collect::<Result<RVec<_>>>()
+                .collect::<Result<SVec<_>>>()
         )
     }
 }
 
 unsafe extern "C" fn merge_batch_fn_wrapper(
     accumulator: &mut FFI_GroupsAccumulator,
-    values: RVec<WrappedArray>,
-    group_indices: RVec<usize>,
-    opt_filter: ROption<WrappedArray>,
+    values: SVec<WrappedArray>,
+    group_indices: SVec<usize>,
     total_num_groups: usize,
-) -> FFIResult<()> {
+) -> FFI_Result<()> {
     unsafe {
         let accumulator = accumulator.inner_mut();
-        let values = rresult_return!(process_values(values));
-        let group_indices: Vec<usize> = group_indices.into_iter().collect();
-        let opt_filter = rresult_return!(process_opt_filter(opt_filter));
+        let values = sresult_return!(process_values(values));
 
-        rresult!(accumulator.merge_batch(
-            &values,
-            &group_indices,
-            opt_filter.as_ref(),
-            total_num_groups
-        ))
+        sresult!(accumulator.merge_batch(&values, &group_indices, total_num_groups))
     }
 }
 
 unsafe extern "C" fn convert_to_state_fn_wrapper(
     accumulator: &FFI_GroupsAccumulator,
-    values: RVec<WrappedArray>,
-    opt_filter: ROption<WrappedArray>,
-) -> FFIResult<RVec<WrappedArray>> {
+    values: SVec<WrappedArray>,
+    opt_filter: FFI_Option<WrappedArray>,
+) -> FFI_Result<SVec<WrappedArray>> {
     unsafe {
         let accumulator = accumulator.inner();
-        let values = rresult_return!(process_values(values));
-        let opt_filter = rresult_return!(process_opt_filter(opt_filter));
+        let values = sresult_return!(process_values(values));
+        let opt_filter = sresult_return!(process_opt_filter(opt_filter));
         let state =
-            rresult_return!(accumulator.convert_to_state(&values, opt_filter.as_ref()));
+            sresult_return!(accumulator.convert_to_state(&values, opt_filter.as_ref()));
 
-        rresult!(
+        sresult!(
             state
                 .iter()
                 .map(|arr| WrappedArray::try_from(arr).map_err(DataFusionError::from))
-                .collect::<Result<RVec<_>>>()
+                .collect::<Result<SVec<_>>>()
         )
     }
 }
@@ -235,7 +212,9 @@ unsafe extern "C" fn release_fn_wrapper(accumulator: &mut FFI_GroupsAccumulator)
     unsafe {
         if !accumulator.private_data.is_null() {
             let private_data = Box::from_raw(
-                accumulator.private_data as *mut GroupsAccumulatorPrivateData,
+                accumulator
+                    .private_data
+                    .cast::<GroupsAccumulatorPrivateData>(),
             );
             drop(private_data);
             accumulator.private_data = null_mut();
@@ -245,7 +224,13 @@ unsafe extern "C" fn release_fn_wrapper(accumulator: &mut FFI_GroupsAccumulator)
 
 impl From<Box<dyn GroupsAccumulator>> for FFI_GroupsAccumulator {
     fn from(accumulator: Box<dyn GroupsAccumulator>) -> Self {
-        let supports_convert_to_state = accumulator.supports_convert_to_state();
+        if (accumulator.as_ref() as &dyn Any).is::<ForeignGroupsAccumulator>() {
+            let accumulator = (accumulator as Box<dyn Any>)
+                .downcast::<ForeignGroupsAccumulator>()
+                .expect("already checked type");
+            return accumulator.accumulator;
+        }
+
         let private_data = GroupsAccumulatorPrivateData { accumulator };
 
         Self {
@@ -255,10 +240,9 @@ impl From<Box<dyn GroupsAccumulator>> for FFI_GroupsAccumulator {
             state: state_fn_wrapper,
             merge_batch: merge_batch_fn_wrapper,
             convert_to_state: convert_to_state_fn_wrapper,
-            supports_convert_to_state,
 
             release: release_fn_wrapper,
-            private_data: Box::into_raw(Box::new(private_data)) as *mut c_void,
+            private_data: Box::into_raw(Box::new(private_data)).cast::<c_void>(),
             library_marker_id: crate::get_library_marker_id,
         }
     }
@@ -289,7 +273,9 @@ impl From<FFI_GroupsAccumulator> for Box<dyn GroupsAccumulator> {
         if (accumulator.library_marker_id)() == crate::get_library_marker_id() {
             unsafe {
                 let private_data = Box::from_raw(
-                    accumulator.private_data as *mut GroupsAccumulatorPrivateData,
+                    accumulator
+                        .private_data
+                        .cast::<GroupsAccumulatorPrivateData>(),
                 );
                 // We must set this to null to avoid a double free
                 accumulator.private_data = null_mut();
@@ -314,7 +300,7 @@ impl GroupsAccumulator for ForeignGroupsAccumulator {
                 .iter()
                 .map(WrappedArray::try_from)
                 .collect::<std::result::Result<Vec<_>, ArrowError>>()?;
-            let group_indices = group_indices.iter().cloned().collect();
+            let group_indices = group_indices.iter().copied().collect();
             let opt_filter = opt_filter
                 .map(|bool_array| to_ffi(&bool_array.to_data()))
                 .transpose()?
@@ -326,7 +312,7 @@ impl GroupsAccumulator for ForeignGroupsAccumulator {
 
             df_result!((self.accumulator.update_batch)(
                 &mut self.accumulator,
-                values.into(),
+                values.into_iter().collect(),
                 group_indices,
                 opt_filter,
                 total_num_groups
@@ -369,7 +355,6 @@ impl GroupsAccumulator for ForeignGroupsAccumulator {
         &mut self,
         values: &[ArrayRef],
         group_indices: &[usize],
-        opt_filter: Option<&BooleanArray>,
         total_num_groups: usize,
     ) -> Result<()> {
         unsafe {
@@ -377,21 +362,12 @@ impl GroupsAccumulator for ForeignGroupsAccumulator {
                 .iter()
                 .map(WrappedArray::try_from)
                 .collect::<std::result::Result<Vec<_>, ArrowError>>()?;
-            let group_indices = group_indices.iter().cloned().collect();
-            let opt_filter = opt_filter
-                .map(|bool_array| to_ffi(&bool_array.to_data()))
-                .transpose()?
-                .map(|(array, schema)| WrappedArray {
-                    array,
-                    schema: WrappedSchema(schema),
-                })
-                .into();
+            let group_indices = group_indices.iter().copied().collect();
 
             df_result!((self.accumulator.merge_batch)(
                 &mut self.accumulator,
-                values.into(),
+                values.into_iter().collect(),
                 group_indices,
-                opt_filter,
                 total_num_groups
             ))
         }
@@ -406,7 +382,7 @@ impl GroupsAccumulator for ForeignGroupsAccumulator {
             let values = values
                 .iter()
                 .map(WrappedArray::try_from)
-                .collect::<std::result::Result<RVec<_>, ArrowError>>()?;
+                .collect::<std::result::Result<SVec<_>, ArrowError>>()?;
 
             let opt_filter = opt_filter
                 .map(|bool_array| to_ffi(&bool_array.to_data()))
@@ -429,14 +405,10 @@ impl GroupsAccumulator for ForeignGroupsAccumulator {
                 .collect()
         }
     }
-
-    fn supports_convert_to_state(&self) -> bool {
-        self.accumulator.supports_convert_to_state
-    }
 }
 
 #[repr(C)]
-#[derive(Debug, StableAbi)]
+#[derive(Debug)]
 pub enum FFI_EmitTo {
     All,
     First(usize),
@@ -507,8 +479,7 @@ mod tests {
         let second_states =
             vec![make_array(create_array!(Boolean, vec![false]).to_data())];
 
-        let opt_filter = create_array!(Boolean, vec![true]);
-        foreign_accum.merge_batch(&second_states, &[0], Some(opt_filter.as_ref()), 1)?;
+        foreign_accum.merge_batch(&second_states, &[0], 1)?;
         let groups_bool = foreign_accum.evaluate(EmitTo::All)?;
         assert_eq!(groups_bool.len(), 1);
         assert_eq!(
@@ -547,6 +518,8 @@ mod tests {
     }
 
     #[test]
+    // The pointer casts are aligned because the pointees are the concrete types.
+    #[expect(clippy::cast_ptr_alignment)]
     fn test_ffi_groups_accumulator_local_bypass_inner() -> Result<()> {
         let original_accum = StddevGroupsAccumulator::new(StatsType::Population);
         let boxed_accum: Box<dyn GroupsAccumulator> = Box::new(original_accum);
@@ -557,8 +530,9 @@ mod tests {
         // Verify local libraries can be downcast to their original
         let foreign_accum: Box<dyn GroupsAccumulator> = ffi_accum.into();
         unsafe {
-            let concrete = &*(foreign_accum.as_ref() as *const dyn GroupsAccumulator
-                as *const StddevGroupsAccumulator);
+            let concrete =
+                &*std::ptr::from_ref::<dyn GroupsAccumulator>(foreign_accum.as_ref())
+                    .cast::<StddevGroupsAccumulator>();
             assert_eq!(original_size, concrete.size());
         }
 
@@ -569,8 +543,9 @@ mod tests {
         ffi_accum.library_marker_id = crate::mock_foreign_marker_id;
         let foreign_accum: Box<dyn GroupsAccumulator> = ffi_accum.into();
         unsafe {
-            let concrete = &*(foreign_accum.as_ref() as *const dyn GroupsAccumulator
-                as *const ForeignGroupsAccumulator);
+            let concrete =
+                &*std::ptr::from_ref::<dyn GroupsAccumulator>(foreign_accum.as_ref())
+                    .cast::<ForeignGroupsAccumulator>();
             assert_eq!(original_size, concrete.size());
         }
 

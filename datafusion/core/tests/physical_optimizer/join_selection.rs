@@ -1,31 +1,24 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use insta::assert_snapshot;
 use std::sync::Arc;
 use std::{
-    any::Any,
     pin::Pin,
     task::{Context, Poll},
 };
 
+use arrow::array::{ArrayRef, Int32Array, record_batch};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
+use datafusion::datasource::MemTable;
+use datafusion::datasource::object_store::ObjectStoreUrl;
+use datafusion::execution::SessionStateBuilder;
+use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_common::config::ConfigOptions;
+use datafusion_common::test_util::batches_to_string;
+use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{ColumnStatistics, JoinType, ScalarValue, stats::Precision};
 use datafusion_common::{JoinSide, NullEquality};
 use datafusion_common::{Result, Statistics};
@@ -33,24 +26,46 @@ use datafusion_execution::{RecordBatchStream, SendableRecordBatchStream, TaskCon
 use datafusion_expr::Operator;
 use datafusion_physical_expr::PhysicalExprRef;
 use datafusion_physical_expr::expressions::col;
-use datafusion_physical_expr::expressions::{BinaryExpr, Column, NegativeExpr};
+use datafusion_physical_expr::expressions::{
+    BinaryExpr, Column, DynamicFilterPhysicalExpr, NegativeExpr, lit,
+};
 use datafusion_physical_expr::intervals::utils::check_support;
 use datafusion_physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr};
+use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
+use datafusion_physical_optimizer::PhysicalOptimizerContext;
 use datafusion_physical_optimizer::PhysicalOptimizerRule;
+use datafusion_physical_optimizer::ensure_requirements::EnsureRequirements;
+use datafusion_physical_optimizer::filter_pushdown::FilterPushdown;
 use datafusion_physical_optimizer::join_selection::JoinSelection;
-use datafusion_physical_plan::ExecutionPlanProperties;
+use datafusion_physical_optimizer::optimizer::PhysicalOptimizer;
+use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion_physical_plan::collect;
 use datafusion_physical_plan::displayable;
 use datafusion_physical_plan::joins::utils::ColumnIndex;
 use datafusion_physical_plan::joins::utils::JoinFilter;
-use datafusion_physical_plan::joins::{HashJoinExec, NestedLoopJoinExec, PartitionMode};
+use datafusion_physical_plan::joins::{
+    CrossJoinExec, HashJoinExec, HashJoinExecBuilder, NestedLoopJoinExec, PartitionMode,
+};
+use datafusion_physical_plan::operator_statistics::{
+    ClosureStatisticsProvider, StatisticsRegistry, StatisticsResult,
+};
 use datafusion_physical_plan::projection::ProjectionExec;
+use datafusion_physical_plan::repartition::RepartitionExec;
+use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion_physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
+    ChildrenPropertiesMode, ExecutionPlanProperties, ReplaceChildrenOptions,
+};
+use datafusion_physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, StatisticsArgs,
+    StatisticsContext,
     execution_plan::{Boundedness, EmissionType},
 };
 
 use futures::Stream;
+use object_store::memory::InMemory;
 use rstest::rstest;
+
+use super::pushdown_utils::TestScanBuilder;
 
 /// Return statistics for empty table
 fn empty_statistics() -> Statistics {
@@ -68,6 +83,16 @@ fn get_thresholds() -> (usize, usize) {
         optimizer_options.hash_join_single_partition_threshold_rows,
         optimizer_options.hash_join_single_partition_threshold,
     )
+}
+
+/// The byte size [`small_statistics`] derives from the configured threshold.
+fn small_byte_size() -> usize {
+    get_thresholds().1 / 128
+}
+
+/// The byte size [`big_statistics`] derives from the configured threshold.
+fn big_byte_size() -> usize {
+    get_thresholds().1 * 2
 }
 
 /// Return statistics for small table
@@ -232,7 +257,6 @@ async fn test_join_with_swap() {
         .unwrap();
 
     let swapping_projection = optimized_join
-        .as_any()
         .downcast_ref::<ProjectionExec>()
         .expect("A proj is required to swap columns back to their original order");
 
@@ -246,25 +270,100 @@ async fn test_join_with_swap() {
 
     let swapped_join = swapping_projection
         .input()
-        .as_any()
         .downcast_ref::<HashJoinExec>()
         .expect("The type of the plan should not be changed");
 
     assert_eq!(
-        swapped_join
-            .left()
-            .partition_statistics(None)
+        StatisticsContext::new()
+            .compute(swapped_join.left().as_ref(), &StatisticsArgs::new())
             .unwrap()
             .total_byte_size,
-        Precision::Inexact(8192)
+        Precision::Inexact(small_byte_size())
     );
     assert_eq!(
-        swapped_join
-            .right()
-            .partition_statistics(None)
+        StatisticsContext::new()
+            .compute(swapped_join.right().as_ref(), &StatisticsArgs::new())
             .unwrap()
             .total_byte_size,
-        Precision::Inexact(2097152)
+        Precision::Inexact(big_byte_size())
+    );
+}
+
+#[tokio::test]
+async fn test_join_with_swap_to_sort_preserving_merge_fetch_side() {
+    let (big, _) = create_big_and_small();
+    let top1_input = Arc::new(StatisticsExec::new(
+        big_statistics(),
+        Schema::new(vec![Field::new("top_col", DataType::Int32, false)]),
+    ));
+    let top1 = Arc::new(
+        SortPreservingMergeExec::new(
+            [PhysicalSortExpr::new_default(Arc::new(Column::new(
+                "top_col", 0,
+            )))]
+            .into(),
+            top1_input,
+        )
+        .with_fetch(Some(1)),
+    );
+
+    let join = Arc::new(
+        HashJoinExec::try_new(
+            Arc::clone(&big),
+            top1,
+            vec![(
+                Arc::new(Column::new_with_schema("big_col", &big.schema()).unwrap()),
+                Arc::new(Column::new("top_col", 0)),
+            )],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )
+        .unwrap(),
+    );
+
+    let optimized_join = JoinSelection::new()
+        .optimize(join, &ConfigOptions::new())
+        .unwrap();
+    let optimized_join = optimized_join
+        .downcast_ref::<ProjectionExec>()
+        .map(|projection| projection.input())
+        .unwrap_or(&optimized_join);
+    let swapped_join = optimized_join
+        .downcast_ref::<HashJoinExec>()
+        .expect("optimized plan should contain a hash join");
+
+    let left_spm = swapped_join
+        .left()
+        .downcast_ref::<SortPreservingMergeExec>()
+        .expect("SPM fetch side should become the left/build input");
+    assert_eq!(left_spm.fetch(), Some(1));
+    let statistics_context = StatisticsContext::new();
+    assert_eq!(
+        statistics_context
+            .compute(swapped_join.left().as_ref(), &StatisticsArgs::new())
+            .unwrap()
+            .num_rows,
+        Precision::Inexact(1)
+    );
+    let left_byte_size = statistics_context
+        .compute(swapped_join.left().as_ref(), &StatisticsArgs::new())
+        .unwrap()
+        .total_byte_size;
+    let right_byte_size = big_statistics().total_byte_size;
+    assert!(
+        left_byte_size.get_value() < right_byte_size.get_value(),
+        "SPM fetch side should be estimated smaller than the big side"
+    );
+    assert_eq!(
+        statistics_context
+            .compute(swapped_join.right().as_ref(), &StatisticsArgs::new())
+            .unwrap()
+            .num_rows,
+        big_statistics().num_rows
     );
 }
 
@@ -295,25 +394,22 @@ async fn test_left_join_no_swap() {
         .unwrap();
 
     let swapped_join = optimized_join
-        .as_any()
         .downcast_ref::<HashJoinExec>()
         .expect("The type of the plan should not be changed");
 
     assert_eq!(
-        swapped_join
-            .left()
-            .partition_statistics(None)
+        StatisticsContext::new()
+            .compute(swapped_join.left().as_ref(), &StatisticsArgs::new())
             .unwrap()
             .total_byte_size,
-        Precision::Inexact(8192)
+        Precision::Inexact(small_byte_size())
     );
     assert_eq!(
-        swapped_join
-            .right()
-            .partition_statistics(None)
+        StatisticsContext::new()
+            .compute(swapped_join.right().as_ref(), &StatisticsArgs::new())
             .unwrap()
             .total_byte_size,
-        Precision::Inexact(2097152)
+        Precision::Inexact(big_byte_size())
     );
 }
 
@@ -345,32 +441,266 @@ async fn test_join_with_swap_semi() {
             .optimize(Arc::new(join), &ConfigOptions::new())
             .unwrap();
 
-        let swapped_join = optimized_join
-            .as_any()
-            .downcast_ref::<HashJoinExec>()
-            .expect(
-                "A proj is not required to swap columns back to their original order",
-            );
+        let swapped_join = optimized_join.downcast_ref::<HashJoinExec>().expect(
+            "A proj is not required to swap columns back to their original order",
+        );
 
         assert_eq!(swapped_join.schema().fields().len(), 1);
         assert_eq!(
-            swapped_join
-                .left()
-                .partition_statistics(None)
+            StatisticsContext::new()
+                .compute(swapped_join.left().as_ref(), &StatisticsArgs::new())
                 .unwrap()
                 .total_byte_size,
-            Precision::Inexact(8192)
+            Precision::Inexact(small_byte_size())
         );
         assert_eq!(
-            swapped_join
-                .right()
-                .partition_statistics(None)
+            StatisticsContext::new()
+                .compute(swapped_join.right().as_ref(), &StatisticsArgs::new())
                 .unwrap()
                 .total_byte_size,
-            Precision::Inexact(2097152)
+            Precision::Inexact(big_byte_size())
         );
         assert_eq!(original_schema, swapped_join.schema());
     }
+}
+
+/// A null-aware `LeftAnti` swaps to a null-aware `RightAnti` that builds on
+/// the smaller subquery side. Besides the scalar `NOT IN`, this covers a
+/// multi-key one (a multi-column `NOT IN`, correlation scope keys, or both),
+/// which keeps the number of `NOT IN` value keys and the key order, and a
+/// filtered one (a decorrelated correlated `NOT IN`), whose filter sides are
+/// swapped with the inputs.
+///
+/// `PartitionMode::Partitioned` is deliberately not a case here: a null-aware
+/// `LeftAnti` cannot be constructed in that mode at all, so there is no input
+/// plan to optimize. See
+/// `HashJoinExec::not_in`/`NotIn::try_new`.
+#[rstest]
+#[case::collect_left(PartitionMode::CollectLeft, 1, 1, false)]
+#[case::auto(PartitionMode::Auto, 1, 1, false)]
+#[case::filter(PartitionMode::CollectLeft, 1, 1, true)]
+#[case::scope_key(PartitionMode::CollectLeft, 2, 1, false)]
+#[case::multi_column(PartitionMode::CollectLeft, 2, 2, false)]
+#[tokio::test]
+async fn test_null_aware_left_anti_swaps_to_right_anti(
+    #[case] partition_mode: PartitionMode,
+    #[case] num_keys: usize,
+    #[case] value_keys: usize,
+    #[case] with_filter: bool,
+) -> Result<()> {
+    let (big, small) = create_big_and_small();
+    let big_col = Arc::new(Column::new_with_schema("big_col", &big.schema())?) as _;
+    let small_col = Arc::new(Column::new_with_schema("small_col", &small.schema())?) as _;
+    let on = vec![(big_col, small_col); num_keys];
+    let join = HashJoinExecBuilder::new(
+        Arc::clone(&big),
+        Arc::clone(&small),
+        on,
+        JoinType::LeftAnti,
+    )
+    .with_filter(if with_filter { nl_join_filter() } else { None })
+    .with_partition_mode(partition_mode)
+    .with_null_aware(true)
+    .with_null_aware_value_keys(value_keys)
+    .build()?;
+    let original_schema = join.schema();
+
+    let optimized_join =
+        JoinSelection::new().optimize(Arc::new(join), &ConfigOptions::new())?;
+    let swapped_join = optimized_join
+        .downcast_ref::<HashJoinExec>()
+        .expect("anti join swap should not require a projection");
+
+    assert_eq!(*swapped_join.join_type(), JoinType::RightAnti);
+    assert_eq!(*swapped_join.partition_mode(), PartitionMode::CollectLeft);
+    assert!(swapped_join.null_aware);
+    assert_eq!(swapped_join.null_aware_value_keys, value_keys);
+    assert_eq!(swapped_join.on().len(), num_keys);
+    assert_eq!(swapped_join.left().schema().field(0).name(), "small_col");
+    assert_eq!(swapped_join.right().schema().field(0).name(), "big_col");
+    assert_eq!(swapped_join.schema(), original_schema);
+    let filter_sides = swapped_join
+        .filter()
+        .map(|filter| filter.column_indices().iter().map(|c| c.side).collect());
+    assert_eq!(
+        filter_sides,
+        with_filter.then(|| vec![JoinSide::Right, JoinSide::Left])
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_null_aware_auto_large_inputs_swaps_to_collect_left() -> Result<()> {
+    let bigger: Arc<dyn ExecutionPlan> = Arc::new(StatisticsExec::new(
+        bigger_statistics(),
+        Schema::new(vec![Field::new("bigger_col", DataType::Int32, false)]),
+    ));
+    let big: Arc<dyn ExecutionPlan> = Arc::new(StatisticsExec::new(
+        big_statistics(),
+        Schema::new(vec![Field::new("big_col", DataType::Int32, false)]),
+    ));
+    let join = HashJoinExec::try_new(
+        Arc::clone(&bigger),
+        Arc::clone(&big),
+        vec![(
+            Arc::new(Column::new_with_schema("bigger_col", &bigger.schema())?),
+            Arc::new(Column::new_with_schema("big_col", &big.schema())?),
+        )],
+        None,
+        &JoinType::LeftAnti,
+        None,
+        PartitionMode::Auto,
+        NullEquality::NullEqualsNothing,
+        true,
+    )?;
+
+    let optimized_join =
+        JoinSelection::new().optimize(Arc::new(join), &ConfigOptions::new())?;
+    let swapped_join = optimized_join
+        .downcast_ref::<HashJoinExec>()
+        .expect("anti join swap should not require a projection");
+
+    assert_eq!(*swapped_join.join_type(), JoinType::RightAnti);
+    assert_eq!(*swapped_join.partition_mode(), PartitionMode::CollectLeft);
+    assert!(swapped_join.null_aware);
+    assert_eq!(swapped_join.left().schema().field(0).name(), "big_col");
+    assert_eq!(swapped_join.right().schema().field(0).name(), "bigger_col");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_null_aware_left_anti_does_not_swap_when_left_is_smaller() -> Result<()> {
+    let (big, small) = create_big_and_small();
+    let join = HashJoinExec::try_new(
+        Arc::clone(&small),
+        Arc::clone(&big),
+        vec![(
+            Arc::new(Column::new_with_schema("small_col", &small.schema())?),
+            Arc::new(Column::new_with_schema("big_col", &big.schema())?),
+        )],
+        None,
+        &JoinType::LeftAnti,
+        None,
+        PartitionMode::CollectLeft,
+        NullEquality::NullEqualsNothing,
+        true,
+    )?;
+
+    let optimized_join =
+        JoinSelection::new().optimize(Arc::new(join), &ConfigOptions::new())?;
+    let unswapped_join = optimized_join
+        .downcast_ref::<HashJoinExec>()
+        .expect("join type should remain unchanged");
+
+    assert_eq!(*unswapped_join.join_type(), JoinType::LeftAnti);
+    assert_eq!(*unswapped_join.partition_mode(), PartitionMode::CollectLeft);
+    assert!(unswapped_join.null_aware);
+    assert_eq!(unswapped_join.left().schema().field(0).name(), "small_col");
+    assert_eq!(unswapped_join.right().schema().field(0).name(), "big_col");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_null_aware_left_anti_respects_disabled_join_reordering() -> Result<()> {
+    let (big, small) = create_big_and_small();
+    let join = HashJoinExec::try_new(
+        Arc::clone(&big),
+        Arc::clone(&small),
+        vec![(
+            Arc::new(Column::new_with_schema("big_col", &big.schema())?),
+            Arc::new(Column::new_with_schema("small_col", &small.schema())?),
+        )],
+        None,
+        &JoinType::LeftAnti,
+        None,
+        PartitionMode::CollectLeft,
+        NullEquality::NullEqualsNothing,
+        true,
+    )?;
+    let mut config = ConfigOptions::new();
+    config.optimizer.join_reordering = false;
+
+    let optimized_join = JoinSelection::new().optimize(Arc::new(join), &config)?;
+    let unswapped_join = optimized_join
+        .downcast_ref::<HashJoinExec>()
+        .expect("join type should remain unchanged");
+
+    assert_eq!(*unswapped_join.join_type(), JoinType::LeftAnti);
+    assert_eq!(*unswapped_join.partition_mode(), PartitionMode::CollectLeft);
+    assert!(unswapped_join.null_aware);
+    assert_eq!(unswapped_join.left().schema().field(0).name(), "big_col");
+    assert_eq!(unswapped_join.right().schema().field(0).name(), "small_col");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_join_swap_uses_context_statistics_registry() -> Result<()> {
+    let left: Arc<dyn ExecutionPlan> = Arc::new(StatisticsExec::new(
+        big_statistics(),
+        Schema::new(vec![Field::new("left_col", DataType::Int32, false)]),
+    ));
+    let right: Arc<dyn ExecutionPlan> = Arc::new(StatisticsExec::new(
+        big_statistics(),
+        Schema::new(vec![Field::new("right_col", DataType::Int32, false)]),
+    ));
+    let join = HashJoinExec::try_new(
+        Arc::clone(&left),
+        Arc::clone(&right),
+        vec![(
+            Arc::new(Column::new_with_schema("left_col", &left.schema())?),
+            Arc::new(Column::new_with_schema("right_col", &right.schema())?),
+        )],
+        None,
+        &JoinType::LeftAnti,
+        None,
+        PartitionMode::Auto,
+        NullEquality::NullEqualsNothing,
+        false,
+    )?;
+
+    // Reports `right` as much smaller than its real stats: the swap below only
+    // happens if `context`'s registry is actually threaded through.
+    let mut registry = StatisticsRegistry::new();
+    registry.register(Arc::new(ClosureStatisticsProvider::with_matches(
+        |plan| plan.schema().field(0).name() == "right_col",
+        |_plan, _child_stats| Ok(StatisticsResult::Computed(small_statistics().into())),
+    )));
+
+    struct ContextWithRegistry {
+        config: ConfigOptions,
+        registry: StatisticsRegistry,
+    }
+
+    impl PhysicalOptimizerContext for ContextWithRegistry {
+        fn config_options(&self) -> &ConfigOptions {
+            &self.config
+        }
+
+        fn statistics_registry(&self) -> Option<&StatisticsRegistry> {
+            Some(&self.registry)
+        }
+    }
+
+    let context = ContextWithRegistry {
+        config: ConfigOptions::new(),
+        registry,
+    };
+
+    let optimized_join =
+        JoinSelection::new().optimize_with_context(Arc::new(join), &context)?;
+    let swapped_join = optimized_join
+        .downcast_ref::<HashJoinExec>()
+        .expect("optimize_with_context should return a HashJoinExec");
+
+    assert_eq!(*swapped_join.join_type(), JoinType::RightAnti);
+    assert_eq!(swapped_join.left().schema().field(0).name(), "right_col");
+    assert_eq!(swapped_join.right().schema().field(0).name(), "left_col");
+
+    Ok(())
 }
 
 #[tokio::test]
@@ -401,29 +731,24 @@ async fn test_join_with_swap_mark() {
             .optimize(Arc::new(join), &ConfigOptions::new())
             .unwrap();
 
-        let swapped_join = optimized_join
-            .as_any()
-            .downcast_ref::<HashJoinExec>()
-            .expect(
-                "A proj is not required to swap columns back to their original order",
-            );
+        let swapped_join = optimized_join.downcast_ref::<HashJoinExec>().expect(
+            "A proj is not required to swap columns back to their original order",
+        );
 
         assert_eq!(swapped_join.schema().fields().len(), 2);
         assert_eq!(
-            swapped_join
-                .left()
-                .partition_statistics(None)
+            StatisticsContext::new()
+                .compute(swapped_join.left().as_ref(), &StatisticsArgs::new())
                 .unwrap()
                 .total_byte_size,
-            Precision::Inexact(8192)
+            Precision::Inexact(small_byte_size())
         );
         assert_eq!(
-            swapped_join
-                .right()
-                .partition_statistics(None)
+            StatisticsContext::new()
+                .compute(swapped_join.right().as_ref(), &StatisticsArgs::new())
                 .unwrap()
                 .total_byte_size,
-            Precision::Inexact(2097152)
+            Precision::Inexact(big_byte_size())
         );
         assert_eq!(original_schema, swapped_join.schema());
     }
@@ -534,25 +859,22 @@ async fn test_join_no_swap() {
         .unwrap();
 
     let swapped_join = optimized_join
-        .as_any()
         .downcast_ref::<HashJoinExec>()
         .expect("The type of the plan should not be changed");
 
     assert_eq!(
-        swapped_join
-            .left()
-            .partition_statistics(None)
+        StatisticsContext::new()
+            .compute(swapped_join.left().as_ref(), &StatisticsArgs::new())
             .unwrap()
             .total_byte_size,
-        Precision::Inexact(8192)
+        Precision::Inexact(small_byte_size())
     );
     assert_eq!(
-        swapped_join
-            .right()
-            .partition_statistics(None)
+        StatisticsContext::new()
+            .compute(swapped_join.right().as_ref(), &StatisticsArgs::new())
             .unwrap()
             .total_byte_size,
-        Precision::Inexact(2097152)
+        Precision::Inexact(big_byte_size())
     );
 }
 
@@ -583,7 +905,6 @@ async fn test_nl_join_with_swap(join_type: JoinType) {
         .unwrap();
 
     let swapping_projection = optimized_join
-        .as_any()
         .downcast_ref::<ProjectionExec>()
         .expect("A proj is required to swap columns back to their original order");
 
@@ -597,7 +918,6 @@ async fn test_nl_join_with_swap(join_type: JoinType) {
 
     let swapped_join = swapping_projection
         .input()
-        .as_any()
         .downcast_ref::<NestedLoopJoinExec>()
         .expect("The type of the plan should not be changed");
 
@@ -616,20 +936,18 @@ async fn test_nl_join_with_swap(join_type: JoinType) {
     );
 
     assert_eq!(
-        swapped_join
-            .left()
-            .partition_statistics(None)
+        StatisticsContext::new()
+            .compute(swapped_join.left().as_ref(), &StatisticsArgs::new())
             .unwrap()
             .total_byte_size,
-        Precision::Inexact(8192)
+        Precision::Inexact(small_byte_size())
     );
     assert_eq!(
-        swapped_join
-            .right()
-            .partition_statistics(None)
+        StatisticsContext::new()
+            .compute(swapped_join.right().as_ref(), &StatisticsArgs::new())
             .unwrap()
             .total_byte_size,
-        Precision::Inexact(2097152)
+        Precision::Inexact(big_byte_size())
     );
 }
 
@@ -664,7 +982,6 @@ async fn test_nl_join_with_swap_no_proj(join_type: JoinType) {
         .unwrap();
 
     let swapped_join = optimized_join
-        .as_any()
         .downcast_ref::<NestedLoopJoinExec>()
         .expect("The type of the plan should not be changed");
 
@@ -690,20 +1007,18 @@ async fn test_nl_join_with_swap_no_proj(join_type: JoinType) {
     );
 
     assert_eq!(
-        swapped_join
-            .left()
-            .partition_statistics(None)
+        StatisticsContext::new()
+            .compute(swapped_join.left().as_ref(), &StatisticsArgs::new())
             .unwrap()
             .total_byte_size,
-        Precision::Inexact(8192)
+        Precision::Inexact(small_byte_size())
     );
     assert_eq!(
-        swapped_join
-            .right()
-            .partition_statistics(None)
+        StatisticsContext::new()
+            .compute(swapped_join.right().as_ref(), &StatisticsArgs::new())
             .unwrap()
             .total_byte_size,
-        Precision::Inexact(2097152)
+        Precision::Inexact(big_byte_size())
     );
 }
 
@@ -758,7 +1073,9 @@ async fn test_hash_join_swap_on_joins_with_projections(
     let swapped = join
         .swap_inputs(PartitionMode::Partitioned)
         .expect("swap_hash_join must support joins with projections");
-    let swapped_join = swapped.as_any().downcast_ref::<HashJoinExec>().expect(
+    let swapped_join = swapped
+        .downcast_ref::<HashJoinExec>()
+        .expect(
             "ProjectionExec won't be added above if HashJoinExec contains embedded projection",
         );
 
@@ -770,7 +1087,6 @@ async fn test_hash_join_swap_on_joins_with_projections(
 
 fn assert_col_expr(expr: &Arc<dyn PhysicalExpr>, name: &str, index: usize) {
     let col = expr
-        .as_any()
         .downcast_ref::<Column>()
         .expect("Projection items should be Column expression");
     assert_eq!(col.name(), name);
@@ -925,18 +1241,15 @@ fn check_join_partition_mode(
 
     if !is_swapped {
         let swapped_join = optimized_join
-            .as_any()
             .downcast_ref::<HashJoinExec>()
             .expect("The type of the plan should not be changed");
         assert_eq!(*swapped_join.partition_mode(), expected_mode);
     } else {
         let swapping_projection = optimized_join
-            .as_any()
             .downcast_ref::<ProjectionExec>()
             .expect("A proj is required to swap columns back to their original order");
         let swapped_join = swapping_projection
             .input()
-            .as_any()
             .downcast_ref::<HashJoinExec>()
             .expect("The type of the plan should not be changed");
 
@@ -979,7 +1292,7 @@ impl RecordBatchStream for UnboundedStream {
 pub struct UnboundedExec {
     batch_produce: Option<usize>,
     batch: RecordBatch,
-    cache: PlanProperties,
+    cache: Arc<PlanProperties>,
 }
 
 impl UnboundedExec {
@@ -995,7 +1308,7 @@ impl UnboundedExec {
         Self {
             batch_produce,
             batch,
-            cache,
+            cache: Arc::new(cache),
         }
     }
 
@@ -1048,11 +1361,7 @@ impl ExecutionPlan for UnboundedExec {
         Self::static_name()
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn properties(&self) -> &PlanProperties {
+    fn properties(&self) -> &Arc<PlanProperties> {
         &self.cache
     }
 
@@ -1060,11 +1369,22 @@ impl ExecutionPlan for UnboundedExec {
         vec![]
     }
 
-    fn with_new_children(
+    fn replace_children(
         self: Arc<Self>,
         _: Vec<Arc<dyn ExecutionPlan>>,
+        _: ReplaceChildrenOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         Ok(self)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.replace_children(
+            children,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
     }
 
     fn execute(
@@ -1077,6 +1397,13 @@ impl ExecutionPlan for UnboundedExec {
             count: 0,
             batch: self.batch.clone(),
         }))
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
     }
 }
 
@@ -1091,7 +1418,7 @@ pub enum SourceType {
 pub struct StatisticsExec {
     stats: Statistics,
     schema: Arc<Schema>,
-    cache: PlanProperties,
+    cache: Arc<PlanProperties>,
 }
 
 impl StatisticsExec {
@@ -1105,7 +1432,7 @@ impl StatisticsExec {
         Self {
             stats,
             schema: Arc::new(schema),
-            cache,
+            cache: Arc::new(cache),
         }
     }
 
@@ -1149,11 +1476,7 @@ impl ExecutionPlan for StatisticsExec {
         Self::static_name()
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn properties(&self) -> &PlanProperties {
+    fn properties(&self) -> &Arc<PlanProperties> {
         &self.cache
     }
 
@@ -1161,11 +1484,22 @@ impl ExecutionPlan for StatisticsExec {
         vec![]
     }
 
-    fn with_new_children(
+    fn replace_children(
         self: Arc<Self>,
         _: Vec<Arc<dyn ExecutionPlan>>,
+        _: ReplaceChildrenOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         Ok(self)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.replace_children(
+            children,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
     }
 
     fn execute(
@@ -1176,16 +1510,23 @@ impl ExecutionPlan for StatisticsExec {
         unimplemented!("This plan only serves for testing statistics")
     }
 
-    fn statistics(&self) -> Result<Statistics> {
-        Ok(self.stats.clone())
-    }
-
-    fn partition_statistics(&self, partition: Option<usize>) -> Result<Statistics> {
-        Ok(if partition.is_some() {
+    fn statistics_from_inputs(
+        &self,
+        _input_stats: &[Arc<Statistics>],
+        args: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
+        Ok(Arc::new(if args.partition().is_some() {
             Statistics::new_unknown(&self.schema)
         } else {
             self.stats.clone()
-        })
+        }))
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
     }
 }
 
@@ -1228,8 +1569,8 @@ struct TestCase {
     expecting_swap: bool,
 }
 
-#[tokio::test]
-async fn test_join_with_swap_full() -> Result<()> {
+#[test]
+fn test_join_with_swap_full() -> Result<()> {
     // NOTE: Currently, some initial conditions are not viable after join order selection.
     //       For example, full join always comes in partitioned mode. See the warning in
     //       function "swap". If this changes in the future, we should update these tests.
@@ -1276,13 +1617,13 @@ async fn test_join_with_swap_full() -> Result<()> {
         },
     ];
     for case in cases.into_iter() {
-        test_join_with_maybe_swap_unbounded_case(case).await?
+        test_join_with_maybe_swap_unbounded_case(case)?
     }
     Ok(())
 }
 
-#[tokio::test]
-async fn test_cases_without_collect_left_check() -> Result<()> {
+#[test]
+fn test_cases_without_collect_left_check() -> Result<()> {
     let mut cases = vec![];
     let join_types = vec![JoinType::LeftSemi, JoinType::Inner];
     for join_type in join_types {
@@ -1369,13 +1710,13 @@ async fn test_cases_without_collect_left_check() -> Result<()> {
     }
 
     for case in cases.into_iter() {
-        test_join_with_maybe_swap_unbounded_case(case).await?
+        test_join_with_maybe_swap_unbounded_case(case)?
     }
     Ok(())
 }
 
-#[tokio::test]
-async fn test_not_support_collect_left() -> Result<()> {
+#[test]
+fn test_not_support_collect_left() -> Result<()> {
     let mut cases = vec![];
     // After [JoinSelection] optimization, these join types cannot run in CollectLeft mode except
     // [JoinType::LeftSemi]
@@ -1424,13 +1765,13 @@ async fn test_not_support_collect_left() -> Result<()> {
     }
 
     for case in cases.into_iter() {
-        test_join_with_maybe_swap_unbounded_case(case).await?
+        test_join_with_maybe_swap_unbounded_case(case)?
     }
     Ok(())
 }
 
-#[tokio::test]
-async fn test_not_supporting_swaps_possible_collect_left() -> Result<()> {
+#[test]
+fn test_not_supporting_swaps_possible_collect_left() -> Result<()> {
     let mut cases = vec![];
     let the_ones_not_support_collect_left =
         vec![JoinType::Right, JoinType::RightAnti, JoinType::RightSemi];
@@ -1524,12 +1865,12 @@ async fn test_not_supporting_swaps_possible_collect_left() -> Result<()> {
     }
 
     for case in cases.into_iter() {
-        test_join_with_maybe_swap_unbounded_case(case).await?
+        test_join_with_maybe_swap_unbounded_case(case)?
     }
     Ok(())
 }
 
-async fn test_join_with_maybe_swap_unbounded_case(t: TestCase) -> Result<()> {
+fn test_join_with_maybe_swap_unbounded_case(t: TestCase) -> Result<()> {
     let left_unbounded = t.initial_sources_unbounded.0 == SourceType::Unbounded;
     let right_unbounded = t.initial_sources_unbounded.1 == SourceType::Unbounded;
     let left_exec = Arc::new(UnboundedExec::new(
@@ -1570,10 +1911,9 @@ async fn test_join_with_maybe_swap_unbounded_case(t: TestCase) -> Result<()> {
         JoinSelection::new().optimize(Arc::clone(&join), &ConfigOptions::new())?;
 
     // If swap did happen
-    let projection_added = optimized_join_plan.as_any().is::<ProjectionExec>();
+    let projection_added = optimized_join_plan.is::<ProjectionExec>();
     let plan = if projection_added {
         let proj = optimized_join_plan
-            .as_any()
             .downcast_ref::<ProjectionExec>()
             .expect("A proj is required to swap columns back to their original order");
         Arc::<dyn ExecutionPlan>::clone(proj.input())
@@ -1587,7 +1927,7 @@ async fn test_join_with_maybe_swap_unbounded_case(t: TestCase) -> Result<()> {
         join_type,
         mode,
         ..
-    }) = plan.as_any().downcast_ref::<HashJoinExec>()
+    }) = plan.downcast_ref::<HashJoinExec>()
     {
         let left_changed = Arc::ptr_eq(left, &right_exec);
         let right_changed = Arc::ptr_eq(right, &left_exec);
@@ -1619,6 +1959,543 @@ async fn test_join_with_maybe_swap_unbounded_case(t: TestCase) -> Result<()> {
                 t.expecting_swap
             )
         );
+    }
+    Ok(())
+}
+
+#[rstest]
+#[case(PartitionMode::CollectLeft)]
+#[case(PartitionMode::Partitioned)]
+#[tokio::test]
+async fn test_join_selection_skips_hash_join_with_dynamic_filter(
+    #[case] partition_mode: PartitionMode,
+) -> Result<()> {
+    // Left has larger statistics than right, which would normally trigger swap
+    let (big, small) = create_big_and_small();
+    let on = vec![(
+        Arc::new(Column::new_with_schema("big_col", &big.schema())?) as PhysicalExprRef,
+        Arc::new(Column::new_with_schema("small_col", &small.schema())?)
+            as PhysicalExprRef,
+    )];
+
+    let dynamic_filter = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![Arc::clone(&on[0].1)],
+        lit(true),
+    ));
+
+    #[expect(deprecated)]
+    let join = Arc::new(
+        HashJoinExec::try_new(
+            Arc::clone(&big),
+            Arc::clone(&small),
+            on,
+            None,
+            &JoinType::Inner,
+            None,
+            partition_mode,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?
+        .with_dynamic_filter_expr(dynamic_filter)?,
+    );
+
+    let original_schema = join.schema();
+
+    // JoinSelection must not fail and must leave the join unchanged
+    let optimized = JoinSelection::new().optimize(join, &ConfigOptions::new())?;
+    let optimized_join = optimized
+        .downcast_ref::<HashJoinExec>()
+        .expect("join should remain HashJoinExec without wrapping projection");
+
+    assert_eq!(*optimized_join.partition_mode(), partition_mode);
+    assert_eq!(*optimized_join.join_type(), JoinType::Inner);
+    assert!(Arc::ptr_eq(optimized_join.left(), &big));
+    assert!(Arc::ptr_eq(optimized_join.right(), &small));
+    assert_eq!(optimized_join.schema(), original_schema);
+    assert_eq!(optimized_join.dynamic_expressions_produced().len(), 1);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_join_selection_skips_unbounded_hash_join_with_dynamic_filter() -> Result<()>
+{
+    let left_exec: Arc<dyn ExecutionPlan> = Arc::new(UnboundedExec::new(
+        None,
+        RecordBatch::new_empty(Arc::new(Schema::new(vec![Field::new(
+            "a",
+            DataType::Int32,
+            false,
+        )]))),
+        2,
+    ));
+    let right_exec: Arc<dyn ExecutionPlan> = Arc::new(UnboundedExec::new(
+        Some(1),
+        RecordBatch::new_empty(Arc::new(Schema::new(vec![Field::new(
+            "b",
+            DataType::Int32,
+            false,
+        )]))),
+        2,
+    ));
+
+    let on = vec![(
+        col("a", &left_exec.schema())?,
+        col("b", &right_exec.schema())?,
+    )];
+
+    let dynamic_filter = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![Arc::clone(&on[0].1)],
+        lit(true),
+    ));
+
+    #[expect(deprecated)]
+    let join = Arc::new(
+        HashJoinExec::try_new(
+            Arc::clone(&left_exec),
+            Arc::clone(&right_exec),
+            on,
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )?
+        .with_dynamic_filter_expr(dynamic_filter)?,
+    );
+
+    let original_schema = join.schema();
+
+    // hash_join_swap_subrule would normally swap unbounded left with bounded right,
+    // but must skip this join because it has a dynamic filter.
+    let optimized = JoinSelection::new().optimize(join, &ConfigOptions::new())?;
+    let optimized_join = optimized
+        .downcast_ref::<HashJoinExec>()
+        .expect("join should remain HashJoinExec without wrapping projection");
+
+    assert_eq!(*optimized_join.partition_mode(), PartitionMode::Partitioned);
+    assert_eq!(*optimized_join.join_type(), JoinType::Inner);
+    assert!(Arc::ptr_eq(optimized_join.left(), &left_exec));
+    assert!(Arc::ptr_eq(optimized_join.right(), &right_exec));
+    assert_eq!(optimized_join.schema(), original_schema);
+    assert_eq!(optimized_join.dynamic_expressions_produced().len(), 1);
+
+    Ok(())
+}
+
+/// End-to-end regression for #26106: let `FilterPushdown::new_post_optimization()`
+/// wire up a real dynamic filter, then ensure `JoinSelection` leaves the join
+/// untouched and the plan still executes with correct results.
+///
+/// The build side reports larger statistics than the probe side so that
+/// `should_swap_join_order` returns true: without the dynamic-filter guard,
+/// `JoinSelection` would attempt `swap_inputs` and fail.
+#[tokio::test]
+async fn test_join_selection_skips_real_dynamic_filter_pushdown() -> Result<()> {
+    let build_schema = Arc::new(Schema::new(vec![
+        Field::new("build_a", DataType::Utf8, false),
+        Field::new("build_b", DataType::Utf8, false),
+    ]));
+    let build_scan = TestScanBuilder::new(Arc::clone(&build_schema))
+        .with_support(true)
+        .with_batches(vec![
+            record_batch!(
+                ("build_a", Utf8, ["aa", "ab"]),
+                ("build_b", Utf8, ["ba", "bb"])
+            )
+            .unwrap(),
+        ])
+        .build();
+
+    let probe_schema = Arc::new(Schema::new(vec![
+        Field::new("probe_a", DataType::Utf8, false),
+        Field::new("probe_b", DataType::Utf8, false),
+    ]));
+    let probe_scan = TestScanBuilder::new(Arc::clone(&probe_schema))
+        .with_support(true)
+        .with_batches(vec![
+            record_batch!(
+                ("probe_a", Utf8, ["aa", "ab", "ac"]),
+                ("probe_b", Utf8, ["ba", "bb", "bc"])
+            )
+            .unwrap(),
+        ])
+        .build();
+
+    let partition_count = 4;
+    let build_repartition = Arc::new(
+        RepartitionExec::try_new(
+            build_scan,
+            Partitioning::Hash(
+                vec![
+                    col("build_a", &build_schema)?,
+                    col("build_b", &build_schema)?,
+                ],
+                partition_count,
+            ),
+        )
+        .unwrap(),
+    );
+    let probe_repartition = Arc::new(
+        RepartitionExec::try_new(
+            probe_scan,
+            Partitioning::Hash(
+                vec![
+                    col("probe_a", &probe_schema)?,
+                    col("probe_b", &probe_schema)?,
+                ],
+                partition_count,
+            ),
+        )
+        .unwrap(),
+    );
+
+    let on = vec![
+        (
+            col("build_a", &build_schema)?,
+            col("probe_a", &probe_schema)?,
+        ),
+        (
+            col("build_b", &build_schema)?,
+            col("probe_b", &probe_schema)?,
+        ),
+    ];
+    let join = Arc::new(
+        HashJoinExec::try_new(
+            build_repartition,
+            probe_repartition,
+            on,
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::Partitioned,
+            NullEquality::NullEqualsNothing,
+            false,
+        )
+        .unwrap(),
+    ) as Arc<dyn ExecutionPlan>;
+
+    let mut config = ConfigOptions::new();
+    config.execution.parquet.pushdown_filters = true;
+
+    // Real optimizer wiring (not manual `with_dynamic_filter_expr`)
+    let with_filter = FilterPushdown::new_post_optimization().optimize(join, &config)?;
+    let join_with_filter = with_filter
+        .downcast_ref::<HashJoinExec>()
+        .expect("plan should still be a HashJoinExec after pushdown");
+    assert!(
+        !join_with_filter.dynamic_expressions_produced().is_empty(),
+        "FilterPushdown should have created a dynamic filter"
+    );
+    let orig_left = Arc::clone(join_with_filter.left());
+    let orig_right = Arc::clone(join_with_filter.right());
+
+    // Both `TestScanBuilder` inputs report the same 123-byte size, and after
+    // `FilterPushdown` wires the dynamic filter the probe side reports Absent
+    // stats, so force both sides: build looks larger than probe. Without the
+    // dynamic-filter guard this makes `JoinSelection` attempt the swap and
+    // fail in `swap_inputs`.
+    let mut registry = StatisticsRegistry::new();
+    registry.register(Arc::new(ClosureStatisticsProvider::with_matches(
+        |plan| {
+            plan.schema()
+                .fields()
+                .iter()
+                .any(|f| f.name().starts_with("build_"))
+        },
+        |_plan, _child_stats| Ok(StatisticsResult::Computed(big_statistics().into())),
+    )));
+    registry.register(Arc::new(ClosureStatisticsProvider::with_matches(
+        |plan| {
+            plan.schema()
+                .fields()
+                .iter()
+                .any(|f| f.name().starts_with("probe_"))
+        },
+        |_plan, _child_stats| Ok(StatisticsResult::Computed(small_statistics().into())),
+    )));
+
+    struct ContextWithRegistry {
+        config: ConfigOptions,
+        registry: StatisticsRegistry,
+    }
+
+    impl PhysicalOptimizerContext for ContextWithRegistry {
+        fn config_options(&self) -> &ConfigOptions {
+            &self.config
+        }
+
+        fn statistics_registry(&self) -> Option<&StatisticsRegistry> {
+            Some(&self.registry)
+        }
+    }
+
+    let context = ContextWithRegistry {
+        config: config.clone(),
+        registry,
     };
+
+    // JoinSelection must not fail in `swap_inputs` and must leave the join as-is
+    let after_selection =
+        JoinSelection::new().optimize_with_context(with_filter, &context)?;
+    let final_join = after_selection
+        .downcast_ref::<HashJoinExec>()
+        .expect("JoinSelection must leave dynamic-filter join as HashJoinExec");
+    assert!(!final_join.dynamic_expressions_produced().is_empty());
+    assert_eq!(*final_join.partition_mode(), PartitionMode::Partitioned);
+    assert!(
+        Arc::ptr_eq(final_join.left(), &orig_left),
+        "build side must not be swapped"
+    );
+    assert!(
+        Arc::ptr_eq(final_join.right(), &orig_right),
+        "probe side must not be swapped"
+    );
+
+    // The wired plan must still execute and return the 2 matching rows
+    let session_config = SessionConfig::new();
+    let session_ctx = SessionContext::new_with_config(session_config);
+    session_ctx.register_object_store(
+        ObjectStoreUrl::parse("test://").unwrap().as_ref(),
+        Arc::new(InMemory::new()),
+    );
+    let task_ctx = session_ctx.task_ctx();
+    let batches = collect(after_selection, task_ctx).await?;
+    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(
+        total_rows, 2,
+        "expected 2 inner-join matches, got {batches:?}"
+    );
+
+    Ok(())
+}
+
+/// A session whose physical optimizer runs [`JoinSelection`] right after
+/// [`EnsureRequirements`] instead of before it. `JoinSelection` must then leave
+/// a valid plan by itself, because no later `EnsureRequirements` pass repairs
+/// the requirements it breaks.
+fn session_with_join_selection_after_enforcement() -> SessionContext {
+    let mut rules = PhysicalOptimizer::new().rules;
+    let position = |rules: &[Arc<dyn PhysicalOptimizerRule + Send + Sync>],
+                    name: &str| {
+        rules.iter().position(|rule| rule.name() == name).unwrap()
+    };
+    let join_selection = rules.remove(position(&rules, JoinSelection::new().name()));
+    let enforcement = position(&rules, EnsureRequirements::new().name());
+    rules.insert(enforcement + 1, join_selection);
+    let state = SessionStateBuilder::new()
+        .with_config(SessionConfig::new().with_target_partitions(2))
+        .with_default_features()
+        .with_physical_optimizer_rules(rules)
+        .build();
+    SessionContext::new_with_state(state)
+}
+
+/// `EnsureRequirements` merges the larger input of the cross join into one
+/// partition for the build side. Swapping the inputs afterwards would build on
+/// the smaller input's two partitions, which nothing merges again.
+#[tokio::test]
+async fn join_selection_after_enforcement_keeps_merged_build_side() -> Result<()> {
+    let ctx = session_with_join_selection_after_enforcement();
+    let big = [
+        record_batch!(("a", Int32, [1, 2]))?,
+        record_batch!(("a", Int32, [3, 4]))?,
+    ];
+    let small = [
+        record_batch!(("b", Int32, [10]))?,
+        record_batch!(("b", Int32, [20]))?,
+    ];
+    for (name, batches) in [("big", big), ("small", small)] {
+        let schema = batches[0].schema();
+        let partitions = batches.into_iter().map(|batch| vec![batch]).collect();
+        ctx.register_table(name, Arc::new(MemTable::try_new(schema, partitions)?))?;
+    }
+
+    let batches = ctx
+        .sql("SELECT a, b FROM big, small ORDER BY a, b")
+        .await?
+        .collect()
+        .await?;
+    assert_snapshot!(batches_to_string(&batches), @r"
+    +---+----+
+    | a | b  |
+    +---+----+
+    | 1 | 10 |
+    | 1 | 20 |
+    | 2 | 10 |
+    | 2 | 20 |
+    | 3 | 10 |
+    | 3 | 20 |
+    | 4 | 10 |
+    | 4 | 20 |
+    +---+----+
+    ");
+    Ok(())
+}
+
+/// Before `EnsureRequirements` runs, the larger input of a cross join can have
+/// one partition only because it is one batch, and `JoinSelection` still moves it
+/// to the probe side so the smaller input is built.
+#[tokio::test]
+async fn join_selection_swaps_larger_single_partition_input() -> Result<()> {
+    let ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(2));
+    let big = RecordBatch::try_from_iter([(
+        "a",
+        Arc::new(Int32Array::from_iter_values(0..10_000)) as ArrayRef,
+    )])?;
+    let small = [
+        record_batch!(("b", Int32, [10]))?,
+        record_batch!(("b", Int32, [20]))?,
+    ];
+    ctx.register_table(
+        "big",
+        Arc::new(MemTable::try_new(big.schema(), vec![vec![big]])?),
+    )?;
+    let schema = small[0].schema();
+    let partitions = small.into_iter().map(|batch| vec![batch]).collect();
+    ctx.register_table("small", Arc::new(MemTable::try_new(schema, partitions)?))?;
+
+    let plan = ctx
+        .sql("SELECT a, b FROM big, small")
+        .await?
+        .create_physical_plan()
+        .await?;
+    assert_snapshot!(displayable(plan.as_ref()).indent(true), @r"
+    ProjectionExec: expr=[a@1 as a, b@0 as b]
+      CrossJoinExec
+        CoalescePartitionsExec
+          DataSourceExec: partitions=2, partition_sizes=[1, 1]
+        RepartitionExec: partitioning=RoundRobinBatch(2), input_partitions=1
+          DataSourceExec: partitions=1, partition_sizes=[1]
+    ");
+    Ok(())
+}
+
+/// A cross join as `EnsureRequirements` leaves it: the larger input, merged into
+/// one partition, is the build side of the smaller input `probe`.
+fn enforced_cross_join(
+    big: Arc<dyn ExecutionPlan>,
+    probe: Arc<dyn ExecutionPlan>,
+) -> Arc<dyn ExecutionPlan> {
+    Arc::new(CrossJoinExec::new(
+        Arc::new(CoalescePartitionsExec::new(big)),
+        probe,
+    ))
+}
+
+/// The join's output had two partitions without a key, which nothing above it
+/// can rely on, so after the swap the larger input is probed in its own two
+/// partitions instead of one.
+#[test]
+fn join_selection_after_enforcement_drops_merge_from_probe_side() -> Result<()> {
+    let (big, small) = create_big_and_small();
+    let join = enforced_cross_join(big, small);
+
+    let optimized = JoinSelection::new().optimize(join, &ConfigOptions::new())?;
+    assert_snapshot!(displayable(optimized.as_ref()).indent(true), @r"
+    ProjectionExec: expr=[big_col@1 as big_col, small_col@0 as small_col]
+      CrossJoinExec
+        CoalescePartitionsExec
+          StatisticsExec: col_count=1, row_count=Inexact(1024)
+        StatisticsExec: col_count=1, row_count=Inexact(262144)
+    ");
+    Ok(())
+}
+
+/// The join's output was hash partitioned, which something above it, such as a
+/// partitioned join, can rely on. A swap would give the output the larger
+/// input's partitioning, so the join is kept.
+#[test]
+fn join_selection_after_enforcement_keeps_join_with_hash_partitioned_output() -> Result<()>
+{
+    let (big, small) = create_big_and_small();
+    let key = col("small_col", &small.schema())?;
+    let small = Arc::new(RepartitionExec::try_new(
+        small,
+        Partitioning::Hash(vec![key], 2),
+    )?);
+    let join = enforced_cross_join(big, small);
+
+    let optimized = JoinSelection::new().optimize(join, &ConfigOptions::new())?;
+    assert_snapshot!(displayable(optimized.as_ref()).indent(true), @r"
+    CrossJoinExec
+      CoalescePartitionsExec
+        StatisticsExec: col_count=1, row_count=Inexact(262144)
+      RepartitionExec: partitioning=Hash([small_col@0], 2), input_partitions=2
+        StatisticsExec: col_count=1, row_count=Inexact(1024)
+    ");
+    Ok(())
+}
+
+/// The cross join's output is hash partitioned like the aggregate it probes,
+/// and the partitioned join above relies on that. Swapping the cross join would
+/// give its output the other input's partitioning, so it is kept.
+#[tokio::test]
+async fn join_selection_after_enforcement_keeps_output_key_for_partitioned_parent()
+-> Result<()> {
+    let ctx = session_with_join_selection_after_enforcement();
+    for threshold in ["", "_rows"] {
+        ctx.sql(&format!(
+            "SET datafusion.optimizer.hash_join_single_partition_threshold{threshold} = 0"
+        ))
+        .await?
+        .collect()
+        .await?;
+    }
+    let tables = [
+        (
+            "big",
+            [
+                record_batch!(("a", Int32, [1, 2]))?,
+                record_batch!(("a", Int32, [3, 4]))?,
+            ],
+        ),
+        (
+            "small",
+            [
+                record_batch!(("k", Int32, [1]))?,
+                record_batch!(("k", Int32, [2]))?,
+            ],
+        ),
+        (
+            "t",
+            [
+                record_batch!(("k", Int32, [1]))?,
+                record_batch!(("k", Int32, [2]))?,
+            ],
+        ),
+    ];
+    for (name, batches) in tables {
+        let schema = batches[0].schema();
+        let partitions = batches.into_iter().map(|batch| vec![batch]).collect();
+        ctx.register_table(name, Arc::new(MemTable::try_new(schema, partitions)?))?;
+    }
+
+    let batches = ctx
+        .sql(
+            "SELECT x.a, x.k \
+             FROM (SELECT a, s.k FROM big, (SELECT k FROM small GROUP BY k) s) x \
+             JOIN t ON x.k = t.k \
+             ORDER BY x.a, x.k",
+        )
+        .await?
+        .collect()
+        .await?;
+    assert_snapshot!(batches_to_string(&batches), @r"
+    +---+---+
+    | a | k |
+    +---+---+
+    | 1 | 1 |
+    | 1 | 2 |
+    | 2 | 1 |
+    | 2 | 2 |
+    | 3 | 1 |
+    | 3 | 2 |
+    | 4 | 1 |
+    | 4 | 2 |
+    +---+---+
+    ");
     Ok(())
 }

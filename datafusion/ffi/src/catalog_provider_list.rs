@@ -1,53 +1,40 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::any::Any;
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use abi_stable::StableAbi;
-use abi_stable::std_types::{ROption, RString, RVec};
 use datafusion_catalog::{CatalogProvider, CatalogProviderList};
 use datafusion_proto::logical_plan::{
     DefaultLogicalExtensionCodec, LogicalExtensionCodec,
 };
+use stabby::string::String as SString;
+use stabby::vec::Vec as SVec;
 use tokio::runtime::Handle;
 
 use crate::catalog_provider::{FFI_CatalogProvider, ForeignCatalogProvider};
 use crate::execution::FFI_TaskContextProvider;
 use crate::proto::logical_extension_codec::FFI_LogicalExtensionCodec;
+use crate::util::FFI_Option;
 
 /// A stable struct for sharing [`CatalogProviderList`] across FFI boundaries.
 #[repr(C)]
-#[derive(Debug, StableAbi)]
+#[derive(Debug)]
 pub struct FFI_CatalogProviderList {
     /// Register a catalog
     pub register_catalog: unsafe extern "C" fn(
         &Self,
-        name: RString,
+        name: SString,
         catalog: &FFI_CatalogProvider,
-    ) -> ROption<FFI_CatalogProvider>,
+    ) -> FFI_Option<FFI_CatalogProvider>,
 
     /// List of existing catalogs
-    pub catalog_names: unsafe extern "C" fn(&Self) -> RVec<RString>,
+    pub catalog_names: unsafe extern "C" fn(&Self) -> SVec<SString>,
 
     /// Access a catalog
     pub catalog:
-        unsafe extern "C" fn(&Self, name: RString) -> ROption<FFI_CatalogProvider>,
+        unsafe extern "C" fn(&Self, name: SString) -> FFI_Option<FFI_CatalogProvider>,
 
     pub logical_codec: FFI_LogicalExtensionCodec,
 
@@ -75,12 +62,12 @@ unsafe impl Send for FFI_CatalogProviderList {}
 unsafe impl Sync for FFI_CatalogProviderList {}
 
 struct ProviderPrivateData {
-    provider: Arc<dyn CatalogProviderList + Send>,
+    provider: Arc<dyn CatalogProviderList>,
     runtime: Option<Handle>,
 }
 
 impl FFI_CatalogProviderList {
-    unsafe fn inner(&self) -> &Arc<dyn CatalogProviderList + Send> {
+    unsafe fn inner(&self) -> &Arc<dyn CatalogProviderList> {
         unsafe {
             let private_data = self.private_data as *const ProviderPrivateData;
             &(*private_data).provider
@@ -97,7 +84,7 @@ impl FFI_CatalogProviderList {
 
 unsafe extern "C" fn catalog_names_fn_wrapper(
     provider: &FFI_CatalogProviderList,
-) -> RVec<RString> {
+) -> SVec<SString> {
     unsafe {
         let names = provider.inner().catalog_names();
         names.into_iter().map(|s| s.into()).collect()
@@ -106,13 +93,13 @@ unsafe extern "C" fn catalog_names_fn_wrapper(
 
 unsafe extern "C" fn register_catalog_fn_wrapper(
     provider: &FFI_CatalogProviderList,
-    name: RString,
+    name: SString,
     catalog: &FFI_CatalogProvider,
-) -> ROption<FFI_CatalogProvider> {
+) -> FFI_Option<FFI_CatalogProvider> {
     unsafe {
         let runtime = provider.runtime();
         let inner_provider = provider.inner();
-        let catalog: Arc<dyn CatalogProvider + Send> = catalog.into();
+        let catalog: Arc<dyn CatalogProvider> = catalog.into();
 
         inner_provider
             .register_catalog(name.into(), catalog)
@@ -129,8 +116,8 @@ unsafe extern "C" fn register_catalog_fn_wrapper(
 
 unsafe extern "C" fn catalog_fn_wrapper(
     provider: &FFI_CatalogProviderList,
-    name: RString,
-) -> ROption<FFI_CatalogProvider> {
+    name: SString,
+) -> FFI_Option<FFI_CatalogProvider> {
     unsafe {
         let runtime = provider.runtime();
         let inner_provider = provider.inner();
@@ -151,7 +138,7 @@ unsafe extern "C" fn release_fn_wrapper(provider: &mut FFI_CatalogProviderList) 
     unsafe {
         debug_assert!(!provider.private_data.is_null());
         let private_data =
-            Box::from_raw(provider.private_data as *mut ProviderPrivateData);
+            Box::from_raw(provider.private_data.cast::<ProviderPrivateData>());
         drop(private_data);
         provider.private_data = std::ptr::null_mut();
     }
@@ -167,7 +154,8 @@ unsafe extern "C" fn clone_fn_wrapper(
         let private_data = Box::into_raw(Box::new(ProviderPrivateData {
             provider: Arc::clone(&(*old_private_data).provider),
             runtime,
-        })) as *mut c_void;
+        }))
+        .cast::<c_void>();
 
         FFI_CatalogProviderList {
             register_catalog: register_catalog_fn_wrapper,
@@ -192,7 +180,7 @@ impl Drop for FFI_CatalogProviderList {
 impl FFI_CatalogProviderList {
     /// Creates a new [`FFI_CatalogProviderList`].
     pub fn new(
-        provider: Arc<dyn CatalogProviderList + Send>,
+        provider: Arc<dyn CatalogProviderList>,
         runtime: Option<Handle>,
         task_ctx_provider: impl Into<FFI_TaskContextProvider>,
         logical_codec: Option<Arc<dyn LogicalExtensionCodec>>,
@@ -208,10 +196,14 @@ impl FFI_CatalogProviderList {
         Self::new_with_ffi_codec(provider, runtime, logical_codec)
     }
     pub fn new_with_ffi_codec(
-        provider: Arc<dyn CatalogProviderList + Send>,
+        provider: Arc<dyn CatalogProviderList>,
         runtime: Option<Handle>,
         logical_codec: FFI_LogicalExtensionCodec,
     ) -> Self {
+        if let Some(provider) = provider.downcast_ref::<ForeignCatalogProviderList>() {
+            return provider.0.clone();
+        }
+
         let private_data = Box::new(ProviderPrivateData { provider, runtime });
 
         Self {
@@ -222,7 +214,7 @@ impl FFI_CatalogProviderList {
             clone: clone_fn_wrapper,
             release: release_fn_wrapper,
             version: super::version,
-            private_data: Box::into_raw(private_data) as *mut c_void,
+            private_data: Box::into_raw(private_data).cast::<c_void>(),
             library_marker_id: crate::get_library_marker_id,
         }
     }
@@ -238,14 +230,14 @@ pub struct ForeignCatalogProviderList(FFI_CatalogProviderList);
 unsafe impl Send for ForeignCatalogProviderList {}
 unsafe impl Sync for ForeignCatalogProviderList {}
 
-impl From<&FFI_CatalogProviderList> for Arc<dyn CatalogProviderList + Send> {
+impl From<&FFI_CatalogProviderList> for Arc<dyn CatalogProviderList> {
     fn from(provider: &FFI_CatalogProviderList) -> Self {
         if (provider.library_marker_id)() == crate::get_library_marker_id() {
             return Arc::clone(unsafe { provider.inner() });
         }
 
         Arc::new(ForeignCatalogProviderList(provider.clone()))
-            as Arc<dyn CatalogProviderList + Send>
+            as Arc<dyn CatalogProviderList>
     }
 }
 
@@ -256,18 +248,13 @@ impl Clone for FFI_CatalogProviderList {
 }
 
 impl CatalogProviderList for ForeignCatalogProviderList {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn register_catalog(
         &self,
         name: String,
         catalog: Arc<dyn CatalogProvider>,
     ) -> Option<Arc<dyn CatalogProvider>> {
         unsafe {
-            let catalog = match catalog.as_any().downcast_ref::<ForeignCatalogProvider>()
-            {
+            let catalog = match catalog.downcast_ref::<ForeignCatalogProvider>() {
                 Some(s) => &s.0,
                 None => &FFI_CatalogProvider::new_with_ffi_codec(
                     catalog,
@@ -325,7 +312,7 @@ mod tests {
             FFI_CatalogProviderList::new(catalog_list, None, task_ctx_provider, None);
         ffi_catalog_list.library_marker_id = crate::mock_foreign_marker_id;
 
-        let foreign_catalog_list: Arc<dyn CatalogProviderList + Send> =
+        let foreign_catalog_list: Arc<dyn CatalogProviderList> =
             (&ffi_catalog_list).into();
 
         let prior_catalog_names = foreign_catalog_list.catalog_names();
@@ -366,22 +353,20 @@ mod tests {
             FFI_CatalogProviderList::new(catalog_list, None, task_ctx_provider, None);
 
         // Verify local libraries can be downcast to their original
-        let foreign_catalog_list: Arc<dyn CatalogProviderList + Send> =
+        let foreign_catalog_list: Arc<dyn CatalogProviderList> =
             (&ffi_catalog_list).into();
         assert!(
             foreign_catalog_list
-                .as_any()
                 .downcast_ref::<MemoryCatalogProviderList>()
                 .is_some()
         );
 
         // Verify different library markers generate foreign providers
         ffi_catalog_list.library_marker_id = crate::mock_foreign_marker_id;
-        let foreign_catalog_list: Arc<dyn CatalogProviderList + Send> =
+        let foreign_catalog_list: Arc<dyn CatalogProviderList> =
             (&ffi_catalog_list).into();
         assert!(
             foreign_catalog_list
-                .as_any()
                 .downcast_ref::<ForeignCatalogProviderList>()
                 .is_some()
         );

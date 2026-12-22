@@ -1,36 +1,24 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::{cmp::Ordering, sync::Arc, vec};
+use std::{cmp::Ordering, collections::HashSet, str::FromStr, sync::Arc, vec};
 
 use super::{
     Unparser, dialect::CharacterLengthStyle, dialect::DateFieldExtractStyle,
     rewrite::TableAliasRewriter,
 };
 use datafusion_common::{
-    Column, DataFusionError, Result, ScalarValue, assert_eq_or_internal_err,
-    internal_err,
+    Column, DFSchema, DataFusionError, Result, ScalarValue, TableReference,
+    assert_eq_or_internal_err, internal_err,
     tree_node::{Transformed, TransformedResult, TreeNode},
 };
 use datafusion_expr::{
-    Aggregate, Expr, LogicalPlan, LogicalPlanBuilder, Projection, SortExpr, Unnest,
-    Window, expr, utils::grouping_set_to_exprlist,
+    Aggregate, Expr, Filter, LogicalPlan, LogicalPlanBuilder, Projection, SortExpr,
+    Unnest, Window, expr, utils::grouping_set_to_exprlist,
 };
 
+use arrow::compute::DatePart;
 use indexmap::IndexSet;
 use sqlparser::ast;
 use sqlparser::tokenizer::Span;
@@ -54,7 +42,12 @@ pub(crate) fn find_agg_node_within_select(
     // Agg nodes explicitly return immediately with a single node
     if let LogicalPlan::Aggregate(agg) = input {
         Some(agg)
-    } else if let LogicalPlan::TableScan(_) = input {
+    } else if matches!(
+        input,
+        LogicalPlan::TableScan(_)
+            | LogicalPlan::Subquery(_)
+            | LogicalPlan::SubqueryAlias(_)
+    ) {
         None
     } else if let LogicalPlan::Projection(_) = input {
         if already_projected {
@@ -181,6 +174,32 @@ pub(crate) fn unproject_unnest_expr(expr: Expr, unnest: &Unnest) -> Result<Expr>
             Ok(Transformed::no(sub_expr))
 
         }).map(|e| e.data)
+}
+
+/// Like `unproject_unnest_expr`, but for Snowflake FLATTEN:
+/// transforms `__unnest_placeholder(...)` column references into
+/// `Expr::Column(Column { relation: Some(alias), name: "VALUE" })`.
+pub(crate) fn unproject_unnest_expr_as_flatten_value(
+    expr: Expr,
+    unnest: &Unnest,
+    flatten_alias: &str,
+) -> Result<Expr> {
+    expr.transform(|sub_expr| {
+        if let Expr::Column(col_ref) = &sub_expr
+            && unnest
+                .list_type_columns
+                .iter()
+                .any(|e| e.1.output_column.name == col_ref.name)
+        {
+            let value_col = Expr::Column(Column::new(
+                Some(TableReference::bare(flatten_alias)),
+                "VALUE",
+            ));
+            return Ok(Transformed::yes(value_col));
+        }
+        Ok(Transformed::no(sub_expr))
+    })
+    .map(|e| e.data)
 }
 
 /// Recursively identify all Column expressions and transform them into the appropriate
@@ -358,11 +377,16 @@ pub(crate) fn try_transform_to_simple_table_scan_with_filters(
             }
             LogicalPlan::TableScan(table_scan) => {
                 let table_schema = table_scan.source.schema();
+                let filter_schema = DFSchema::try_from_qualified_schema(
+                    table_scan.table_name.clone(),
+                    table_schema.as_ref(),
+                )?;
                 // optional rewriter if table has an alias
                 let mut filter_alias_rewriter =
                     table_alias.as_ref().map(|alias_name| TableAliasRewriter {
-                        table_schema: &table_schema,
+                        table_schema: &filter_schema,
                         alias_name: alias_name.clone(),
+                        rewrite_unqualified: true,
                     });
 
                 // rewrite filters to use table alias if present
@@ -417,15 +441,15 @@ pub(crate) fn date_part_to_sql(
 ) -> Result<Option<ast::Expr>> {
     match (style, date_part_args.len()) {
         (DateFieldExtractStyle::Extract, 2) => {
-            let date_expr = unparser.expr_to_sql(&date_part_args[1])?;
+            let date_expr = unparser.expr_to_sql_with_nesting(&date_part_args[1])?;
             if let Expr::Literal(ScalarValue::Utf8(Some(field)), _) = &date_part_args[0] {
-                let field = match field.to_lowercase().as_str() {
-                    "year" => ast::DateTimeField::Year,
-                    "month" => ast::DateTimeField::Month,
-                    "day" => ast::DateTimeField::Day,
-                    "hour" => ast::DateTimeField::Hour,
-                    "minute" => ast::DateTimeField::Minute,
-                    "second" => ast::DateTimeField::Second,
+                let field = match DatePart::from_str(field) {
+                    Ok(DatePart::Year) => ast::DateTimeField::Year,
+                    Ok(DatePart::Month) => ast::DateTimeField::Month,
+                    Ok(DatePart::Day) => ast::DateTimeField::Day,
+                    Ok(DatePart::Hour) => ast::DateTimeField::Hour,
+                    Ok(DatePart::Minute) => ast::DateTimeField::Minute,
+                    Ok(DatePart::Second) => ast::DateTimeField::Second,
                     _ => return Ok(None),
                 };
 
@@ -437,16 +461,16 @@ pub(crate) fn date_part_to_sql(
             }
         }
         (DateFieldExtractStyle::Strftime, 2) => {
-            let column = unparser.expr_to_sql(&date_part_args[1])?;
+            let column = unparser.expr_to_sql_with_nesting(&date_part_args[1])?;
 
             if let Expr::Literal(ScalarValue::Utf8(Some(field)), _) = &date_part_args[0] {
-                let field = match field.to_lowercase().as_str() {
-                    "year" => "%Y",
-                    "month" => "%m",
-                    "day" => "%d",
-                    "hour" => "%H",
-                    "minute" => "%M",
-                    "second" => "%S",
+                let field = match DatePart::from_str(field) {
+                    Ok(DatePart::Year) => "%Y",
+                    Ok(DatePart::Month) => "%m",
+                    Ok(DatePart::Day) => "%d",
+                    Ok(DatePart::Hour) => "%H",
+                    Ok(DatePart::Minute) => "%M",
+                    Ok(DatePart::Second) => "%S",
                     _ => return Ok(None),
                 };
 
@@ -483,7 +507,7 @@ pub(crate) fn date_part_to_sql(
             ));
         }
         _ => {}
-    };
+    }
 
     Ok(None)
 }
@@ -571,4 +595,28 @@ pub(crate) fn sqlite_date_trunc_to_sql(
     }
 
     Ok(None)
+}
+
+/// Returns true if any column used by a `Filter` depends on aliased expressions by its input. This
+/// should only happen when we have a Filter + Projection plan.
+pub(crate) fn filter_depends_on_input_alias(filter: &Filter) -> bool {
+    match filter.input.as_ref() {
+        LogicalPlan::Projection(projection) => {
+            let alias = projection
+                .expr
+                .iter()
+                .filter_map(|e| match e {
+                    Expr::Alias(a) => Some((&a.relation, &a.name)),
+                    _ => None,
+                })
+                .collect::<HashSet<_>>();
+
+            filter
+                .predicate
+                .column_refs()
+                .iter()
+                .any(|c| alias.contains(&(&c.relation, &c.name)))
+        }
+        _ => false,
+    }
 }

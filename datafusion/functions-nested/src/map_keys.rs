@@ -1,33 +1,20 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`ScalarUDFImpl`] definitions for map_keys function.
 
 use crate::utils::{get_map_entry_field, make_scalar_function};
 use arrow::array::{Array, ArrayRef, ListArray};
-use arrow::datatypes::{DataType, Field};
+use arrow::datatypes::{DataType, Field, FieldRef};
+use datafusion_common::datatype::FieldExt;
 use datafusion_common::utils::take_function_args;
-use datafusion_common::{Result, cast::as_map_array, exec_err};
+use datafusion_common::{Result, cast::as_map_array, exec_err, internal_err};
 use datafusion_expr::{
-    ArrayFunctionSignature, ColumnarValue, Documentation, ScalarUDFImpl, Signature,
-    TypeSignature, Volatility,
+    ArrayFunctionSignature, ColumnarValue, Documentation, ScalarFunctionArgs,
+    ScalarUDFImpl, Signature, TypeSignature, Volatility,
 };
 use datafusion_macros::user_doc;
-use std::any::Any;
 use std::sync::Arc;
 
 make_udf_expr_and_func!(
@@ -79,10 +66,6 @@ impl MapKeysFunc {
 }
 
 impl ScalarUDFImpl for MapKeysFunc {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn name(&self) -> &str {
         "map_keys"
     }
@@ -91,21 +74,34 @@ impl ScalarUDFImpl for MapKeysFunc {
         &self.signature
     }
 
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        let [map_type] = take_function_args(self.name(), arg_types)?;
-        let map_fields = get_map_entry_field(map_type)?;
-        // internal array nullability is true to be in sync with DuckDB
-        Ok(DataType::List(Arc::new(Field::new_list_field(
-            map_fields.first().unwrap().data_type().clone(),
-            true,
-        ))))
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+        internal_err!("return_field_from_args should be used instead")
     }
 
-    fn invoke_with_args(
+    fn return_field_from_args(
         &self,
-        args: datafusion_expr::ScalarFunctionArgs,
-    ) -> Result<ColumnarValue> {
-        make_scalar_function(map_keys_inner)(&args.args)
+        args: datafusion_expr::ReturnFieldArgs,
+    ) -> Result<FieldRef> {
+        let [map_field] = take_function_args(self.name(), args.arg_fields)?;
+        let map_fields = get_map_entry_field(map_field.data_type())?;
+        let item = map_fields[0]
+            .as_ref()
+            .clone()
+            .into_list_item()
+            .with_nullable(true);
+        Ok(Field::new(
+            self.name(),
+            DataType::List(Arc::new(item)),
+            map_field.is_nullable(),
+        )
+        .into())
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let DataType::List(item) = args.return_field.data_type() else {
+            return internal_err!("map_keys return field must be a List");
+        };
+        make_scalar_function(|args| map_keys_inner(args, item))(&args.args)
     }
 
     fn documentation(&self) -> Option<&Documentation> {
@@ -113,7 +109,7 @@ impl ScalarUDFImpl for MapKeysFunc {
     }
 }
 
-fn map_keys_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
+fn map_keys_inner(args: &[ArrayRef], item: &FieldRef) -> Result<ArrayRef> {
     let [map_arg] = take_function_args("map_keys", args)?;
 
     let map_array = match map_arg.data_type() {
@@ -122,8 +118,7 @@ fn map_keys_inner(args: &[ArrayRef]) -> Result<ArrayRef> {
     };
 
     Ok(Arc::new(ListArray::new(
-        // internal array nullability is true to be in sync with DuckDB
-        Arc::new(Field::new_list_field(map_array.key_type().clone(), true)),
+        Arc::clone(item),
         map_array.offsets().clone(),
         Arc::clone(map_array.keys()),
         map_array.nulls().cloned(),

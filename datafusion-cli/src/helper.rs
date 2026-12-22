@@ -1,30 +1,18 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Helper that helps with interactive editing, including multi-line parsing and validation,
 //! and auto-completion for file name during creating external table.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 
-use crate::highlighter::{NoSyntaxHighlighter, SyntaxHighlighter};
+use crate::highlighter::{Color, NoSyntaxHighlighter, SyntaxHighlighter};
 
-use datafusion::sql::parser::{DFParser, Statement};
+use datafusion::sql::parser::{DFParser, DFParserBuilder, Statement};
 use datafusion::sql::sqlparser::dialect::dialect_from_str;
-use datafusion_common::config::Dialect;
+use datafusion_common::config::{Dialect, SqlParserOptions};
 
 use rustyline::completion::{Completer, FilenameCompleter, Pair};
 use rustyline::error::ReadlineError;
@@ -33,10 +21,18 @@ use rustyline::hint::Hinter;
 use rustyline::validate::{ValidationContext, ValidationResult, Validator};
 use rustyline::{Context, Helper, Result};
 
+/// Default suggestion shown when the input line is empty.
+const DEFAULT_HINT_SUGGESTION: &str = " \\? for help, \\q to quit";
+
 pub struct CliHelper {
     completer: FilenameCompleter,
     dialect: Dialect,
+    recursion_limit: usize,
     highlighter: Box<dyn Highlighter>,
+    /// Tracks whether to show the default hint. Set to `false` once the user
+    /// types anything, so the hint doesn't reappear after deleting back to
+    /// an empty line. Reset to `true` when the line is submitted.
+    show_hint: Cell<bool>,
 }
 
 impl CliHelper {
@@ -49,7 +45,9 @@ impl CliHelper {
         Self {
             completer: FilenameCompleter::new(),
             dialect: *dialect,
+            recursion_limit: SqlParserOptions::default().recursion_limit.get(),
             highlighter,
+            show_hint: Cell::new(true),
         }
     }
 
@@ -59,20 +57,34 @@ impl CliHelper {
         }
     }
 
+    /// Sets the parser options (dialect and recursion limit) used when
+    /// validating input, see `datafusion.sql_parser.*`.
+    pub fn set_parser_options(&mut self, options: &SqlParserOptions) {
+        self.set_dialect(&options.dialect);
+        self.recursion_limit = options.recursion_limit.get();
+    }
+
+    /// Re-enable the default hint for the next prompt.
+    pub fn reset_hint(&self) {
+        self.show_hint.set(true);
+    }
+
     fn validate_input(&self, input: &str) -> Result<ValidationResult> {
         if let Some(sql) = input.strip_suffix(';') {
-            let dialect = match dialect_from_str(self.dialect) {
-                Some(dialect) => dialect,
-                None => {
-                    return Ok(ValidationResult::Invalid(Some(format!(
-                        "  🤔 Invalid dialect: {}",
-                        self.dialect
-                    ))));
-                }
+            let Some(dialect) = dialect_from_str(self.dialect) else {
+                return Ok(ValidationResult::Invalid(Some(format!(
+                    "  🤔 Invalid dialect: {}",
+                    self.dialect
+                ))));
             };
             let lines = split_from_semicolon(sql);
             for line in lines {
-                match DFParser::parse_sql_with_dialect(&line, dialect.as_ref()) {
+                let statements = DFParserBuilder::new(line.as_str())
+                    .with_dialect(dialect.as_ref())
+                    .with_recursion_limit(self.recursion_limit)
+                    .build()
+                    .and_then(|mut parser| parser.parse_statements());
+                match statements {
                     Ok(statements) if statements.is_empty() => {
                         return Ok(ValidationResult::Invalid(Some(
                             "  🤔 You entered an empty statement".to_string(),
@@ -110,10 +122,22 @@ impl Highlighter for CliHelper {
     fn highlight_char(&self, line: &str, pos: usize, kind: CmdKind) -> bool {
         self.highlighter.highlight_char(line, pos, kind)
     }
+
+    fn highlight_hint<'h>(&self, hint: &'h str) -> Cow<'h, str> {
+        Color::gray(hint).into()
+    }
 }
 
 impl Hinter for CliHelper {
     type Hint = String;
+
+    fn hint(&self, line: &str, _pos: usize, _ctx: &Context<'_>) -> Option<String> {
+        if !line.is_empty() {
+            self.show_hint.set(false);
+        }
+        (self.show_hint.get() && line.trim().is_empty())
+            .then(|| DEFAULT_HINT_SUGGESTION.to_owned())
+    }
 }
 
 /// returns true if the current position is after the open quote for
@@ -121,12 +145,9 @@ impl Hinter for CliHelper {
 fn is_open_quote_for_location(line: &str, pos: usize) -> bool {
     let mut sql = line[..pos].to_string();
     sql.push('\'');
-    if let Ok(stmts) = DFParser::parse_sql(&sql)
-        && let Some(Statement::CreateExternalTable(_)) = stmts.back()
-    {
-        return true;
-    }
-    false
+    DFParser::parse_sql(&sql).is_ok_and(|stmts| {
+        matches!(stmts.back(), Some(Statement::CreateExternalTable(_)))
+    })
 }
 
 impl Completer for CliHelper {
@@ -141,7 +162,7 @@ impl Completer for CliHelper {
         if is_open_quote_for_location(line, pos) {
             self.completer.complete(line, pos, ctx)
         } else {
-            Ok((0, Vec::with_capacity(0)))
+            Ok((0, Vec::new()))
         }
     }
 }
@@ -149,7 +170,9 @@ impl Completer for CliHelper {
 impl Validator for CliHelper {
     fn validate(&self, ctx: &mut ValidationContext<'_>) -> Result<ValidationResult> {
         let input = ctx.input().trim_end();
-        self.validate_input(input)
+        let result = self.validate_input(input);
+        self.reset_hint();
+        result
     }
 }
 
@@ -158,7 +181,7 @@ impl Helper for CliHelper {}
 /// Splits a string which consists of multiple queries.
 pub(crate) fn split_from_semicolon(sql: &str) -> Vec<String> {
     let mut commands = Vec::new();
-    let mut current_command = String::new();
+    let mut current_command = String::with_capacity(sql.len());
     let mut in_single_quote = false;
     let mut in_double_quote = false;
 
@@ -191,6 +214,8 @@ mod tests {
     use std::io::{BufRead, Cursor};
 
     use super::*;
+
+    use datafusion_common::config::ConfigNonZeroUsize;
 
     fn readline_direct(
         mut reader: impl BufRead,
@@ -283,17 +308,45 @@ mod tests {
         let mut validator = CliHelper::default();
 
         // should be invalid in generic dialect
-        let result =
-            readline_direct(Cursor::new(r"select 1 # 2;".as_bytes()), &validator)?;
+        let result = readline_direct(Cursor::new(br"select 1 # 2;"), &validator)?;
         assert!(
             matches!(result, ValidationResult::Invalid(Some(e)) if e.contains("Invalid statement"))
         );
 
         // valid in postgresql dialect
         validator.set_dialect(&Dialect::PostgreSQL);
-        let result =
-            readline_direct(Cursor::new(r"select 1 # 2;".as_bytes()), &validator)?;
+        let result = readline_direct(Cursor::new(br"select 1 # 2;"), &validator)?;
         assert!(matches!(result, ValidationResult::Valid(None)));
+
+        Ok(())
+    }
+
+    #[test]
+    fn sql_recursion_limit() -> Result<()> {
+        let mut validator = CliHelper::default();
+        let nested = |depth: usize| {
+            format!("select {}1{};", "abs(".repeat(depth), ")".repeat(depth))
+        };
+        let with_limit = |limit: usize| SqlParserOptions {
+            recursion_limit: ConfigNonZeroUsize::try_new(limit).unwrap(),
+            ..Default::default()
+        };
+
+        // exceeds the default recursion limit
+        let result = readline_direct(Cursor::new(nested(60)), &validator)?;
+        assert!(
+            matches!(result, ValidationResult::Invalid(Some(e)) if e.contains("RecursionLimitExceeded"))
+        );
+
+        validator.set_parser_options(&with_limit(100));
+        let result = readline_direct(Cursor::new(nested(60)), &validator)?;
+        assert!(matches!(result, ValidationResult::Valid(None)));
+
+        validator.set_parser_options(&with_limit(5));
+        let result = readline_direct(Cursor::new(nested(10)), &validator)?;
+        assert!(
+            matches!(result, ValidationResult::Invalid(Some(e)) if e.contains("RecursionLimitExceeded"))
+        );
 
         Ok(())
     }

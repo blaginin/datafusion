@@ -1,23 +1,9 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Negation (-) expression
 
-use std::any::Any;
 use std::hash::Hash;
 use std::sync::Arc;
 
@@ -29,9 +15,10 @@ use arrow::{
     datatypes::{DataType, Schema},
     record_batch::RecordBatch,
 };
-use datafusion_common::{Result, internal_err, plan_err};
+use datafusion_common::{Result, ScalarValue, internal_err, plan_err};
 use datafusion_expr::interval_arithmetic::Interval;
-use datafusion_expr::sort_properties::ExprProperties;
+use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
+#[expect(deprecated)]
 use datafusion_expr::statistics::Distribution::{
     self, Bernoulli, Exponential, Gaussian, Generic, Uniform,
 };
@@ -79,11 +66,6 @@ impl std::fmt::Display for NegativeExpr {
 }
 
 impl PhysicalExpr for NegativeExpr {
-    /// Return a reference to Any that can be used for downcasting
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn data_type(&self, input_schema: &Schema) -> Result<DataType> {
         self.arg.data_type(input_schema)
     }
@@ -120,10 +102,9 @@ impl PhysicalExpr for NegativeExpr {
     }
 
     /// Given the child interval of a NegativeExpr, it calculates the NegativeExpr's interval.
-    /// It replaces the upper and lower bounds after multiplying them with -1.
-    /// Ex: `(a, b]` => `[-b, -a)`
+    /// Reflects the bounds unless signed integer negation can wrap.
     fn evaluate_bounds(&self, children: &[&Interval]) -> Result<Interval> {
-        children[0].arithmetic_negate()
+        negate_bounds(children[0])
     }
 
     /// Returns a new [`Interval`] of a NegativeExpr  that has the existing `interval` given that
@@ -133,13 +114,14 @@ impl PhysicalExpr for NegativeExpr {
         interval: &Interval,
         children: &[&Interval],
     ) -> Result<Option<Vec<Interval>>> {
-        let negated_interval = interval.arithmetic_negate()?;
+        let negated_interval = negate_bounds(interval)?;
 
         Ok(children[0]
             .intersect(negated_interval)?
             .map(|result| vec![result]))
     }
 
+    #[expect(deprecated)]
     fn evaluate_statistics(&self, children: &[&Distribution]) -> Result<Distribution> {
         match children[0] {
             Uniform(u) => Distribution::new_uniform(u.range().arithmetic_negate()?),
@@ -164,12 +146,20 @@ impl PhysicalExpr for NegativeExpr {
         }
     }
 
-    /// The ordering of a [`NegativeExpr`] is simply the reverse of its child.
+    /// Negation reverses ordering only when the input cannot cross a wrap.
     fn get_properties(&self, children: &[ExprProperties]) -> Result<ExprProperties> {
         Ok(ExprProperties {
-            sort_properties: -children[0].sort_properties,
-            range: children[0].range.clone().arithmetic_negate()?,
+            sort_properties: if children[0].sort_properties != SortProperties::Singleton
+                && negation_may_wrap(&children[0].range)
+            {
+                SortProperties::Unordered
+            } else {
+                -children[0].sort_properties
+            },
+            range: negate_bounds(&children[0].range)?,
             preserves_lex_ordering: false,
+            // Negation is one-to-one but reverses the ordering direction.
+            strictly_order_preserving: false,
         })
     }
 
@@ -177,6 +167,67 @@ impl PhysicalExpr for NegativeExpr {
         write!(f, "(- ")?;
         self.arg.fmt_sql(f)?;
         write!(f, ")")
+    }
+
+    #[cfg(feature = "proto")]
+    fn try_to_proto(
+        &self,
+        ctx: &datafusion_physical_expr_common::physical_expr::proto_encode::PhysicalExprEncodeCtx<'_>,
+    ) -> Result<Option<datafusion_proto_models::protobuf::PhysicalExprNode>> {
+        use datafusion_proto_models::protobuf;
+
+        let Self { arg } = self;
+        Ok(Some(protobuf::PhysicalExprNode {
+            expr_id: None,
+            expr_type: Some(protobuf::physical_expr_node::ExprType::Negative(Box::new(
+                protobuf::PhysicalNegativeNode {
+                    expr: Some(Box::new(ctx.encode_child(arg)?)),
+                },
+            ))),
+        }))
+    }
+}
+
+fn negate_bounds(range: &Interval) -> Result<Interval> {
+    if range.data_type() == DataType::Null {
+        return Ok(range.clone());
+    }
+    if range.data_type().is_signed_integer() && negation_may_wrap(range) {
+        // Do not derive bounds across a possible integer wrap.
+        return Interval::make_unbounded(&range.data_type());
+    }
+    range.arithmetic_negate()
+}
+
+// Signed integer array negation wraps at the minimum value.
+fn negation_may_wrap(range: &Interval) -> bool {
+    let data_type = range.data_type();
+    data_type == DataType::Null
+        || (data_type.is_signed_integer()
+            && (range.lower().is_null()
+                || ScalarValue::min(&data_type).as_ref() == Some(range.lower())))
+}
+
+#[cfg(feature = "proto")]
+impl NegativeExpr {
+    /// Reconstruct a [`NegativeExpr`] from its protobuf representation.
+    pub fn try_from_proto(
+        node: &datafusion_proto_models::protobuf::PhysicalExprNode,
+        ctx: &datafusion_physical_expr_common::physical_expr::proto_decode::PhysicalExprDecodeCtx<'_>,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        use datafusion_physical_expr_common::expect_expr_variant;
+        use datafusion_proto_models::protobuf;
+
+        let n = expect_expr_variant!(
+            node,
+            protobuf::physical_expr_node::ExprType::Negative,
+            "Negative",
+        );
+        let protobuf::PhysicalNegativeNode { expr } = n.as_ref();
+        let expr =
+            ctx.decode_required_expression(expr.as_deref(), "NegativeExpr", "expr")?;
+
+        Ok(Arc::new(NegativeExpr::new(expr)))
     }
 }
 
@@ -214,10 +265,9 @@ mod tests {
     use datafusion_common::{DataFusionError, ScalarValue};
 
     use datafusion_physical_expr_common::physical_expr::fmt_sql;
-    use paste::paste;
 
     macro_rules! test_array_negative_op {
-        ($DATA_TY:tt, $($VALUE:expr),*   ) => {
+        ($DATA_TY:tt, $ARRAY_TY:ty, $($VALUE:expr),*   ) => {
             let schema = Schema::new(vec![Field::new("a", DataType::$DATA_TY, true)]);
             let expr = negative(col("a", &schema)?, &schema)?;
             assert_eq!(expr.data_type(&schema)?, DataType::$DATA_TY);
@@ -230,8 +280,8 @@ mod tests {
             )+
             arr.push(None);
             arr_expected.push(None);
-            let input = paste!{[<$DATA_TY Array>]::from(arr)};
-            let expected = &paste!{[<$DATA_TY Array>]::from(arr_expected)};
+            let input = <$ARRAY_TY>::from(arr);
+            let expected = &<$ARRAY_TY>::from(arr_expected);
             let batch =
                 RecordBatch::try_new(Arc::new(schema.clone()), vec![Arc::new(input)])?;
             let result = expr.evaluate(&batch)?.into_array(batch.num_rows()).expect("Failed to convert to array");
@@ -243,13 +293,142 @@ mod tests {
 
     #[test]
     fn array_negative_op() -> Result<()> {
-        test_array_negative_op!(Int8, 2i8, 1i8);
-        test_array_negative_op!(Int16, 234i16, 123i16);
-        test_array_negative_op!(Int32, 2345i32, 1234i32);
-        test_array_negative_op!(Int64, 23456i64, 12345i64);
-        test_array_negative_op!(Float32, 2345.0f32, 1234.0f32);
-        test_array_negative_op!(Float64, 23456.0f64, 12345.0f64);
+        test_array_negative_op!(Int8, Int8Array, 2i8, 1i8);
+        test_array_negative_op!(Int16, Int16Array, 234i16, 123i16);
+        test_array_negative_op!(Int32, Int32Array, 2345i32, 1234i32);
+        test_array_negative_op!(Int64, Int64Array, 23456i64, 12345i64);
+        test_array_negative_op!(Float32, Float32Array, 2345.0f32, 1234.0f32);
+        test_array_negative_op!(Float64, Float64Array, 23456.0f64, 12345.0f64);
         Ok(())
+    }
+
+    #[test]
+    fn test_wrapping_negation_properties() {
+        let expr = NegativeExpr::new(Arc::new(Column::new("a", 0)));
+        let ordered = SortProperties::Ordered(Default::default());
+        for data_type in [Int8, Int16, Int32, Int64] {
+            let minimum = ScalarValue::min(&data_type).unwrap();
+            let full = Interval::make_unbounded(&data_type).unwrap();
+            let singleton = Interval::try_new(minimum.clone(), minimum.clone()).unwrap();
+            for range in [
+                full.clone(),
+                singleton.clone(),
+                Interval::try_new(ScalarValue::try_from(&data_type).unwrap(), minimum)
+                    .unwrap(),
+            ] {
+                let child = ExprProperties::new_unknown()
+                    .with_range(range.clone())
+                    .with_order(ordered);
+                let result = expr.get_properties(&[child]).unwrap();
+                assert_eq!(result.sort_properties, SortProperties::Unordered);
+                assert_eq!(result.range, full);
+                assert_eq!(expr.evaluate_bounds(&[&range]).unwrap(), full);
+                assert_eq!(
+                    expr.propagate_constraints(&range, &[&full]).unwrap(),
+                    Some(vec![full.clone()])
+                );
+            }
+            let child = ExprProperties::new_unknown()
+                .with_range(singleton)
+                .with_order(SortProperties::Singleton);
+            assert_eq!(
+                expr.get_properties(&[child]).unwrap().sort_properties,
+                SortProperties::Singleton
+            );
+        }
+    }
+
+    #[test]
+    fn test_non_wrapping_negation_properties() {
+        let expr = NegativeExpr::new(Arc::new(Column::new("a", 0)));
+        let ranges = [
+            Interval::make(Some(i8::MIN + 1), Some(1_i8)).unwrap(),
+            Interval::make(Some(i16::MIN + 1), Some(1_i16)).unwrap(),
+            Interval::make(Some(i32::MIN + 1), Some(1_i32)).unwrap(),
+            Interval::make(Some(i64::MIN + 1), Some(1_i64)).unwrap(),
+            // An unbounded upper bound cannot introduce MIN when the lower bound excludes it.
+            Interval::make(Some(i8::MIN + 1), None).unwrap(),
+            Interval::make(Some(i16::MIN + 1), None).unwrap(),
+            Interval::make(Some(i32::MIN + 1), None).unwrap(),
+            Interval::make(Some(i64::MIN + 1), None).unwrap(),
+            Interval::make(Some(-2_f32), Some(1_f32)).unwrap(),
+            Interval::make(Some(-2_f64), Some(1_f64)).unwrap(),
+            Interval::make_unbounded(&Float32).unwrap(),
+            Interval::make_unbounded(&Float64).unwrap(),
+        ];
+        for range in ranges {
+            let expected_range = range.arithmetic_negate().unwrap();
+            for descending in [false, true] {
+                for nulls_first in [false, true] {
+                    let ordered = SortProperties::Ordered(arrow::compute::SortOptions {
+                        descending,
+                        nulls_first,
+                    });
+                    let child = ExprProperties::new_unknown()
+                        .with_range(range.clone())
+                        .with_order(ordered);
+                    let result = expr.get_properties(&[child]).unwrap();
+                    assert_eq!(result.sort_properties, -ordered);
+                    assert_eq!(result.range, expected_range);
+                }
+            }
+            assert_eq!(expr.evaluate_bounds(&[&range]).unwrap(), expected_range);
+            assert_eq!(
+                expr.propagate_constraints(&expected_range, &[&range])
+                    .unwrap(),
+                Some(vec![range])
+            );
+        }
+    }
+
+    #[test]
+    fn test_unknown_negation_properties() {
+        let expr = NegativeExpr::new(Arc::new(Column::new("a", 0)));
+        for order in [
+            SortProperties::Ordered(Default::default()),
+            SortProperties::Unordered,
+            SortProperties::Singleton,
+        ] {
+            let child = ExprProperties::new_unknown().with_order(order);
+            let range = child.range.clone();
+            let result = expr.get_properties(&[child]).unwrap();
+            assert_eq!(
+                result.sort_properties,
+                if order == SortProperties::Singleton {
+                    SortProperties::Singleton
+                } else {
+                    SortProperties::Unordered
+                }
+            );
+            assert_eq!(result.range, range);
+            assert_eq!(expr.evaluate_bounds(&[&range]).unwrap(), range);
+        }
+    }
+
+    #[test]
+    fn test_negation_bounds_errors() {
+        let expr = NegativeExpr::new(Arc::new(Column::new("a", 0)));
+        // Boolean intervals cannot be negated. All callers must propagate the error.
+        let range = Interval::make(Some(false), Some(true)).unwrap();
+        let child = ExprProperties::new_unknown().with_range(range.clone());
+        // Compare the error messages without call-site-dependent backtraces.
+        let expected = range.arithmetic_negate().unwrap_err().strip_backtrace();
+        assert_eq!(
+            expr.evaluate_bounds(&[&range])
+                .unwrap_err()
+                .strip_backtrace(),
+            expected
+        );
+        assert_eq!(
+            expr.get_properties(&[child]).unwrap_err().strip_backtrace(),
+            expected
+        );
+        assert_eq!(
+            expr.propagate_constraints(&range, &[&range])
+                .unwrap_err()
+                .strip_backtrace(),
+            expected
+        );
     }
 
     #[test]
@@ -265,6 +444,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(deprecated)]
     fn test_evaluate_statistics() -> Result<()> {
         let negative_expr = NegativeExpr::new(Arc::new(Column::new("a", 0)));
 
@@ -344,6 +524,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(deprecated)]
     fn test_propagate_statistics_range_holders() -> Result<()> {
         let negative_expr = NegativeExpr::new(Arc::new(Column::new("a", 0)));
         let original_child_interval = Interval::make(Some(-2), Some(3))?;
@@ -403,5 +584,113 @@ mod tests {
         assert_eq!(sql_string, "(- a)");
 
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "proto"))]
+mod proto_tests {
+    use super::*;
+    use crate::expressions::{Column, col};
+    use crate::proto_test_util::{
+        StubDecoder, StubEncoder, UnreachableDecoder, column_node,
+    };
+    use arrow::datatypes::Field;
+    use datafusion_common::DataFusionError;
+    use datafusion_physical_expr_common::physical_expr::proto_decode::PhysicalExprDecodeCtx;
+    use datafusion_physical_expr_common::physical_expr::proto_encode::PhysicalExprEncodeCtx;
+    use datafusion_proto_models::protobuf::{
+        PhysicalExprNode, PhysicalNegativeNode, physical_expr_node,
+    };
+
+    /// Build a `NegativeExpr` proto node with the given children.
+    fn negative_node(expr: Option<Box<PhysicalExprNode>>) -> PhysicalExprNode {
+        PhysicalExprNode {
+            expr_id: None,
+            expr_type: Some(physical_expr_node::ExprType::Negative(Box::new(
+                PhysicalNegativeNode { expr },
+            ))),
+        }
+    }
+
+    /// A `NegativeExpr` over a column of type Int32.
+    fn negative_fixture() -> NegativeExpr {
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
+        NegativeExpr::new(col("a", &schema).unwrap())
+    }
+
+    #[test]
+    fn try_to_proto_encodes_negative_expr() {
+        let negative = negative_fixture();
+        let encoder = StubEncoder::ok();
+        let ctx = PhysicalExprEncodeCtx::new(&encoder);
+
+        let node = negative
+            .try_to_proto(&ctx)
+            .unwrap()
+            .expect("NegativeExpr should encode to Some(node)");
+
+        assert!(node.expr_id.is_none());
+        let negative_node = match node.expr_type {
+            Some(physical_expr_node::ExprType::Negative(boxed)) => *boxed,
+            other => panic!("expected a NegativeExpr node, got {other:?}"),
+        };
+        assert!(negative_node.expr.is_some());
+    }
+
+    #[test]
+    fn try_to_proto_propagates_expr_encode_error() {
+        let negative = negative_fixture();
+        let encoder = StubEncoder::failing_on(1);
+        let ctx = PhysicalExprEncodeCtx::new(&encoder);
+        let err = negative.try_to_proto(&ctx).unwrap_err();
+        assert!(matches!(err, DataFusionError::Internal(msg) if msg.contains("call 1")));
+    }
+
+    #[test]
+    fn try_from_proto_decodes_negative_expr() {
+        let node = negative_node(Some(Box::new(column_node("a"))));
+        let schema = Schema::empty();
+        let decoder = StubDecoder::ok();
+        let ctx = PhysicalExprDecodeCtx::new(&schema, &decoder);
+
+        let decoded = NegativeExpr::try_from_proto(&node, &ctx).unwrap();
+        let negative = decoded
+            .downcast_ref::<NegativeExpr>()
+            .expect("decoded expr should be a NegativeExpr");
+        assert!(negative.arg().downcast_ref::<Column>().is_some());
+    }
+
+    #[test]
+    fn try_from_proto_rejects_non_negative_node() {
+        let node = column_node("a");
+        let schema = Schema::empty();
+        let decoder = UnreachableDecoder;
+        let ctx = PhysicalExprDecodeCtx::new(&schema, &decoder);
+        let err = NegativeExpr::try_from_proto(&node, &ctx).unwrap_err();
+        assert!(
+            matches!(err, DataFusionError::Internal(msg) if msg.contains("PhysicalExprNode is not a Negative"))
+        );
+    }
+
+    #[test]
+    fn try_from_proto_rejects_missing_expr() {
+        let node = negative_node(None);
+        let schema = Schema::empty();
+        let decoder = UnreachableDecoder;
+        let ctx = PhysicalExprDecodeCtx::new(&schema, &decoder);
+        let err = NegativeExpr::try_from_proto(&node, &ctx).unwrap_err();
+        assert!(
+            matches!(err, DataFusionError::Internal(msg) if msg.contains("NegativeExpr is missing required field 'expr'"))
+        );
+    }
+
+    #[test]
+    fn try_from_proto_propagates_expr_decode_error() {
+        let node = negative_node(Some(Box::new(column_node("a"))));
+        let schema = Schema::empty();
+        let decoder = StubDecoder::failing_on(1);
+        let ctx = PhysicalExprDecodeCtx::new(&schema, &decoder);
+        let err = NegativeExpr::try_from_proto(&node, &ctx).unwrap_err();
+        assert!(matches!(err, DataFusionError::Internal(msg) if msg.contains("call 1")));
     }
 }

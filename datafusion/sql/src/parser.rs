@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`DFParser`]: DataFusion SQL Parser based on [`sqlparser`]
 //!
@@ -21,9 +8,10 @@
 //! `CREATE EXTERNAL TABLE`
 
 use datafusion_common::DataFusionError;
-use datafusion_common::config::SqlParserOptions;
+use datafusion_common::config::{ConfigNonZeroUsize, SqlParserOptions};
+use datafusion_common::format::{ExplainFormat, ExplainStatementOptions};
 use datafusion_common::{Diagnostic, Span, sql_err};
-use sqlparser::ast::{ExprWithAlias, Ident, OrderByOptions};
+use sqlparser::ast::{ExprWithAlias, Ident, ObjectType, OrderByOptions, OrderBySort};
 use sqlparser::tokenizer::TokenWithSpan;
 use sqlparser::{
     ast::{
@@ -36,6 +24,7 @@ use sqlparser::{
 };
 use std::collections::VecDeque;
 use std::fmt;
+use std::str::FromStr;
 
 // Use `Parser::expected` instead, if possible
 macro_rules! parser_err {
@@ -55,18 +44,25 @@ fn parse_file_type(s: &str) -> Result<String, DataFusionError> {
 
 /// DataFusion specific `EXPLAIN`
 ///
-/// Syntax:
+/// Supports both the legacy keyword form and, on dialects whose
+/// [`Dialect::supports_explain_with_utility_options`] returns `true`
+/// (PostgreSQL, DuckDB, etc.), the Postgres-style parenthesized option list:
+///
 /// ```sql
+/// -- Legacy keyword form (any dialect)
 /// EXPLAIN <ANALYZE> <VERBOSE> [FORMAT format] statement
+///
+/// -- Postgres-style option form (dialect-gated)
+/// EXPLAIN (option [arg] [, ...]) statement
 /// ```
+///
+/// See [`ExplainStatementOptions`] for the list of supported options in the
+/// parenthesized form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExplainStatement {
-    /// `EXPLAIN ANALYZE ..`
-    pub analyze: bool,
-    /// `EXPLAIN .. VERBOSE ..`
-    pub verbose: bool,
-    /// `EXPLAIN .. FORMAT `
-    pub format: Option<String>,
+    /// Normalized options parsed from either the legacy keyword form or the
+    /// parenthesized option list.
+    pub options: ExplainStatementOptions,
     /// The statement to analyze. Note this is a DataFusion [`Statement`] (not a
     /// [`sqlparser::ast::Statement`] so that we can use `EXPLAIN`, `COPY`, and other
     /// DataFusion specific statements
@@ -75,22 +71,47 @@ pub struct ExplainStatement {
 
 impl fmt::Display for ExplainStatement {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self {
-            analyze,
-            verbose,
-            format,
-            statement,
-        } = self;
+        let Self { options, statement } = self;
+
+        // If only the legacy-era fields are set, print the legacy keyword
+        // form so existing round-trip tests continue to pass.
+        let uses_parenthesized = options.analyze_level.is_some()
+            || options.analyze_categories.is_some()
+            || options.show_statistics.is_some();
 
         write!(f, "EXPLAIN ")?;
-        if *analyze {
-            write!(f, "ANALYZE ")?;
-        }
-        if *verbose {
-            write!(f, "VERBOSE ")?;
-        }
-        if let Some(format) = format.as_ref() {
-            write!(f, "FORMAT {format} ")?;
+        if uses_parenthesized {
+            // Emit a parenthesized option list.
+            let mut parts: Vec<String> = Vec::new();
+            if options.analyze {
+                parts.push("ANALYZE".to_string());
+            }
+            if options.verbose {
+                parts.push("VERBOSE".to_string());
+            }
+            if let Some(format) = &options.format {
+                parts.push(format!("FORMAT {format}"));
+            }
+            if let Some(level) = options.analyze_level {
+                parts.push(format!("LEVEL {level}"));
+            }
+            if let Some(cats) = &options.analyze_categories {
+                parts.push(format!("METRICS '{cats}'"));
+            }
+            if let Some(stats) = options.show_statistics {
+                parts.push(format!("COSTS {}", if stats { "ON" } else { "OFF" }));
+            }
+            write!(f, "({}) ", parts.join(", "))?;
+        } else {
+            if options.analyze {
+                write!(f, "ANALYZE ")?;
+            }
+            if options.verbose {
+                write!(f, "VERBOSE ")?;
+            }
+            if let Some(format) = &options.format {
+                write!(f, "FORMAT {format} ")?;
+            }
         }
 
         write!(f, "{statement}")
@@ -126,8 +147,8 @@ pub struct CopyToStatement {
     pub source: CopyToSource,
     /// The URL to where the data is heading
     pub target: String,
-    /// Partition keys
-    pub partitioned_by: Vec<String>,
+    /// Partition keys, as written in the SQL text
+    pub partitioned_by: Vec<Ident>,
     /// File type (Parquet, NDJSON, CSV etc.)
     pub stored_as: Option<String>,
     /// Target specific options
@@ -150,6 +171,8 @@ impl fmt::Display for CopyToStatement {
             write!(f, " STORED AS {file_type}")?;
         }
         if !partitioned_by.is_empty() {
+            let partitioned_by: Vec<_> =
+                partitioned_by.iter().map(ToString::to_string).collect();
             write!(f, " PARTITIONED BY ({})", partitioned_by.join(", "))?;
         }
 
@@ -197,7 +220,7 @@ pub(crate) type LexOrdering = Vec<OrderByExpr>;
 /// [ PARTITIONED BY (<column_definition list> | <column list>) ]
 /// [ WITH ORDER (<ordered column list>)
 /// [ OPTIONS (<key_value_list>) ]
-/// LOCATION <literal>
+/// LOCATION <literal> | LOCATION (<literal>[, ...])
 ///
 /// <column_definition> := (<column_name> <data_type>, ...)
 ///
@@ -215,10 +238,10 @@ pub struct CreateExternalTable {
     pub columns: Vec<ColumnDef>,
     /// File type (Parquet, NDJSON, CSV, etc)
     pub file_type: String,
-    /// Path to file
-    pub location: String,
-    /// Partition Columns
-    pub table_partition_cols: Vec<String>,
+    /// Paths to files
+    pub locations: Vec<String>,
+    /// Partition columns, as written in the SQL text
+    pub table_partition_cols: Vec<Ident>,
     /// Ordered expressions
     pub order_exprs: Vec<LexOrdering>,
     /// Option to not error if table already exists
@@ -237,25 +260,113 @@ pub struct CreateExternalTable {
 
 impl fmt::Display for CreateExternalTable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "CREATE EXTERNAL TABLE ")?;
+        write!(f, "CREATE ")?;
+        if self.or_replace {
+            write!(f, "OR REPLACE ")?;
+        }
+        write!(f, "EXTERNAL TABLE ")?;
         if self.if_not_exists {
             write!(f, "IF NOT EXISTS ")?;
         }
         write!(f, "{} ", self.name)?;
         write!(f, "STORED AS {} ", self.file_type)?;
-        if !self.order_exprs.is_empty() {
+        for order in &self.order_exprs {
             write!(f, "WITH ORDER (")?;
-            let mut first = true;
-            for expr in self.order_exprs.iter().flatten() {
-                if !first {
+            for (idx, expr) in order.iter().enumerate() {
+                if idx > 0 {
                     write!(f, ", ")?;
                 }
                 write!(f, "{expr}")?;
-                first = false;
             }
             write!(f, ") ")?;
         }
-        write!(f, "LOCATION {}", self.location)
+        match self.locations.as_slice() {
+            [location] => write!(
+                f,
+                "LOCATION {}",
+                Value::SingleQuotedString(location.clone())
+            ),
+            locations => {
+                write!(f, "LOCATION (")?;
+                for (idx, location) in locations.iter().enumerate() {
+                    if idx > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", Value::SingleQuotedString(location.clone()))?;
+                }
+                write!(f, ")")
+            }
+        }
+    }
+}
+
+/// DataFusion extension `CREATE EXTERNAL CATALOG` statement.
+///
+/// ```sql
+/// CREATE [OR REPLACE] EXTERNAL CATALOG [IF NOT EXISTS] <catalog_name>
+/// STORED AS <catalog_type>
+/// [ LOCATION <literal> ]
+/// [ OPTIONS (<key_value_list>) ]
+///
+/// <key_value_list> := (<literal> <literal>, <literal> <literal>, ...)
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateExternalCatalog {
+    /// Catalog name
+    pub catalog_name: ObjectName,
+    /// The key used to look up the registered `CatalogProviderFactory`
+    pub catalog_type: String,
+    /// The physical location of the catalog, if applicable
+    pub location: Option<String>,
+    /// Option to not error if catalog already exists
+    pub if_not_exists: bool,
+    /// Option to replace the catalog if it already exists
+    pub or_replace: bool,
+    /// Catalog(provider) specific options
+    pub options: Vec<(String, Value)>,
+}
+
+impl fmt::Display for CreateExternalCatalog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CREATE ")?;
+        if self.or_replace {
+            write!(f, "OR REPLACE ")?;
+        }
+        write!(f, "EXTERNAL CATALOG ")?;
+        if self.if_not_exists {
+            write!(f, "IF NOT EXISTS ")?;
+        }
+        write!(f, "{} ", self.catalog_name)?;
+        write!(f, "STORED AS {}", self.catalog_type)?;
+        if let Some(location) = &self.location {
+            write!(
+                f,
+                " LOCATION {}",
+                Value::SingleQuotedString(location.clone())
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// DataFusion extension `DROP CATALOG` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropCatalog {
+    /// Catalog name
+    pub name: ObjectName,
+    /// Option to not error if the catalog does not exist
+    pub if_exists: bool,
+    /// Whether drop should cascade
+    pub cascade: bool,
+}
+
+impl fmt::Display for DropCatalog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "DROP CATALOG ")?;
+        if self.if_exists {
+            write!(f, "IF EXISTS ")?;
+        }
+        write!(f, "{}", self.name)
     }
 }
 
@@ -287,6 +398,8 @@ pub enum Statement {
     Statement(Box<SQLStatement>),
     /// Extension: `CREATE EXTERNAL TABLE`
     CreateExternalTable(CreateExternalTable),
+    /// Extension: `CREATE EXTERNAL CATALOG`
+    CreateExternalCatalog(CreateExternalCatalog),
     /// Extension: `COPY TO`
     CopyTo(CopyToStatement),
     /// EXPLAIN for extensions
@@ -300,6 +413,7 @@ impl fmt::Display for Statement {
         match self {
             Statement::Statement(stmt) => write!(f, "{stmt}"),
             Statement::CreateExternalTable(stmt) => write!(f, "{stmt}"),
+            Statement::CreateExternalCatalog(stmt) => write!(f, "{stmt}"),
             Statement::CopyTo(stmt) => write!(f, "{stmt}"),
             Statement::Explain(stmt) => write!(f, "{stmt}"),
             Statement::Reset(stmt) => write!(f, "{stmt}"),
@@ -307,7 +421,7 @@ impl fmt::Display for Statement {
     }
 }
 
-fn ensure_not_set<T>(field: &Option<T>, name: &str) -> Result<(), DataFusionError> {
+fn ensure_not_set<T>(field: Option<&T>, name: &str) -> Result<(), DataFusionError> {
     if field.is_some() {
         parser_err!(format!("{name} specified more than once",))?
     }
@@ -325,10 +439,18 @@ fn ensure_not_set<T>(field: &Option<T>, name: &str) -> Result<(), DataFusionErro
 pub struct DFParser<'a> {
     pub parser: Parser<'a>,
     options: SqlParserOptions,
+    /// Whether the configured dialect supports Postgres-style
+    /// `EXPLAIN (option, ...)` utility-option syntax. Cached here because
+    /// sqlparser's [`Parser::dialect`] field is private.
+    supports_explain_with_utility_options: bool,
 }
 
-/// Same as `sqlparser`
-const DEFAULT_RECURSION_LIMIT: usize = 50;
+/// Default recursion limit for SQL parsing. Higher than the `sqlparser` default
+/// (50) for backwards compatibility with older versions.
+///
+/// Newer `sqlparser` versions added recursion guards to more parse functions, so
+/// the same query consumes more depth than it used to.
+const DEFAULT_RECURSION_LIMIT: usize = 51;
 const DEFAULT_DIALECT: GenericDialect = GenericDialect {};
 
 /// Builder for [`DFParser`]
@@ -410,7 +532,7 @@ impl<'a, 'b> DFParserBuilder<'a, 'b> {
         self
     }
 
-    /// Adjust the recursion limit of sql parsing.  Defaults to 50
+    /// Adjust the recursion limit of sql parsing.  Defaults to 51
     pub fn with_recursion_limit(mut self, recursion_limit: usize) -> Self {
         self.recursion_limit = recursion_limit;
         self
@@ -434,27 +556,38 @@ impl<'a, 'b> DFParserBuilder<'a, 'b> {
                 .with_tokens_with_locations(tokens)
                 .with_recursion_limit(self.recursion_limit),
             options: SqlParserOptions {
-                recursion_limit: self.recursion_limit,
+                recursion_limit: ConfigNonZeroUsize::try_new(self.recursion_limit)?,
                 ..Default::default()
             },
+            supports_explain_with_utility_options: self
+                .dialect
+                .supports_explain_with_utility_options(),
         })
     }
 }
 
+/// Returns true when `tok` is the start of a query / parenthesized query
+/// group. Used to disambiguate `EXPLAIN (SELECT ...)` (a parenthesized query)
+/// from `EXPLAIN (ANALYZE) SELECT ...` (a Postgres-style option list).
+fn token_starts_query(tok: &Token) -> bool {
+    match tok {
+        Token::LParen => true,
+        Token::Word(Word { keyword, .. }) => matches!(
+            keyword,
+            Keyword::SELECT
+                | Keyword::WITH
+                | Keyword::VALUES
+                | Keyword::TABLE
+                | Keyword::INSERT
+                | Keyword::UPDATE
+                | Keyword::DELETE
+                | Keyword::MERGE
+        ),
+        _ => false,
+    }
+}
+
 impl<'a> DFParser<'a> {
-    #[deprecated(since = "46.0.0", note = "DFParserBuilder")]
-    pub fn new(sql: &'a str) -> Result<Self, DataFusionError> {
-        DFParserBuilder::new(sql).build()
-    }
-
-    #[deprecated(since = "46.0.0", note = "DFParserBuilder")]
-    pub fn new_with_dialect(
-        sql: &'a str,
-        dialect: &'a dyn Dialect,
-    ) -> Result<Self, DataFusionError> {
-        DFParserBuilder::new(sql).with_dialect(dialect).build()
-    }
-
     /// Parse a sql string into one or [`Statement`]s using the
     /// [`GenericDialect`].
     pub fn parse_sql(sql: &'a str) -> Result<VecDeque<Statement>, DataFusionError> {
@@ -570,6 +703,13 @@ impl<'a> DFParser<'a> {
                         self.parser.next_token(); // RESET
                         self.parse_reset()
                     }
+                    Keyword::DROP
+                        if self
+                            .parser
+                            .parse_keywords(&[Keyword::DROP, Keyword::CATALOG]) =>
+                    {
+                        self.parse_drop_catalog()
+                    }
                     _ => {
                         // use sqlparser-rs parser
                         self.parse_and_handle_statement()
@@ -640,7 +780,7 @@ impl<'a> DFParser<'a> {
         struct Builder {
             stored_as: Option<String>,
             target: Option<String>,
-            partitioned_by: Option<Vec<String>>,
+            partitioned_by: Option<Vec<Ident>>,
             options: Option<Vec<(String, Value)>>,
         }
 
@@ -657,11 +797,11 @@ impl<'a> DFParser<'a> {
                 match keyword {
                     Keyword::STORED => {
                         self.parser.expect_keyword(Keyword::AS)?;
-                        ensure_not_set(&builder.stored_as, "STORED AS")?;
+                        ensure_not_set(builder.stored_as.as_ref(), "STORED AS")?;
                         builder.stored_as = Some(self.parse_file_format()?);
                     }
                     Keyword::TO => {
-                        ensure_not_set(&builder.target, "TO")?;
+                        ensure_not_set(builder.target.as_ref(), "TO")?;
                         builder.target = Some(self.parser.parse_literal_string()?);
                     }
                     Keyword::WITH => {
@@ -673,11 +813,14 @@ impl<'a> DFParser<'a> {
                     }
                     Keyword::PARTITIONED => {
                         self.parser.expect_keyword(Keyword::BY)?;
-                        ensure_not_set(&builder.partitioned_by, "PARTITIONED BY")?;
+                        ensure_not_set(
+                            builder.partitioned_by.as_ref(),
+                            "PARTITIONED BY",
+                        )?;
                         builder.partitioned_by = Some(self.parse_partitions()?);
                     }
                     Keyword::OPTIONS => {
-                        ensure_not_set(&builder.options, "OPTIONS")?;
+                        ensure_not_set(builder.options.as_ref(), "OPTIONS")?;
                         builder.options = Some(self.parse_value_options()?);
                     }
                     _ => {
@@ -758,18 +901,46 @@ impl<'a> DFParser<'a> {
     }
 
     /// Parse a SQL `EXPLAIN`
+    ///
+    /// After the `EXPLAIN` keyword, if the dialect supports the Postgres-style
+    /// option list and the next non-whitespace token is `(`, we must
+    /// disambiguate between an option list (`EXPLAIN (ANALYZE) SELECT ...`)
+    /// and a parenthesized query (`EXPLAIN (SELECT ...)` or
+    /// `EXPLAIN (q1 EXCEPT q2) UNION ALL ...`).
     pub fn parse_explain(&mut self) -> Result<Statement, DataFusionError> {
+        if self.supports_explain_with_utility_options
+            && self.parser.peek_token().token == Token::LParen
+            && !token_starts_query(&self.parser.peek_nth_token(1).token)
+        {
+            let raw = self.parser.parse_utility_options()?;
+            let options = ExplainStatementOptions::from_utility_options(&raw)?;
+            let statement = self.parse_statement()?;
+            return Ok(Statement::Explain(ExplainStatement {
+                statement: Box::new(statement),
+                options,
+            }));
+        }
+
+        // Legacy keyword form.
         let analyze = self.parser.parse_keyword(Keyword::ANALYZE);
         let verbose = self.parser.parse_keyword(Keyword::VERBOSE);
-        let format = self.parse_explain_format()?;
+        let format = self
+            .parse_explain_format()?
+            .map(|s| ExplainFormat::from_str(&s))
+            .transpose()?;
 
         let statement = self.parse_statement()?;
 
-        Ok(Statement::Explain(ExplainStatement {
-            statement: Box::new(statement),
+        let options = ExplainStatementOptions {
             analyze,
             verbose,
             format,
+            ..Default::default()
+        };
+
+        Ok(Statement::Explain(ExplainStatement {
+            statement: Box::new(statement),
+            options,
         }))
     }
 
@@ -836,28 +1007,53 @@ impl<'a> DFParser<'a> {
             .parser
             .parse_keywords(&[Keyword::OR, Keyword::REPLACE, Keyword::EXTERNAL])
         {
-            self.parse_create_external_table(false, true)
+            self.parse_create_external(false, true)
         } else if self.parser.parse_keywords(&[
             Keyword::OR,
             Keyword::REPLACE,
             Keyword::UNBOUNDED,
             Keyword::EXTERNAL,
         ]) {
-            self.parse_create_external_table(true, true)
+            self.parse_create_external(true, true)
         } else if self.parser.parse_keyword(Keyword::EXTERNAL) {
-            self.parse_create_external_table(false, false)
+            self.parse_create_external(false, false)
         } else if self
             .parser
             .parse_keywords(&[Keyword::UNBOUNDED, Keyword::EXTERNAL])
         {
-            self.parse_create_external_table(true, false)
+            self.parse_create_external(true, false)
+        } else if self.parser.parse_keywords(&[Keyword::CATALOG]) {
+            Ok(Statement::Statement(Box::from(
+                self.parser.parse_create_database()?,
+            )))
         } else {
             Ok(Statement::Statement(Box::from(self.parser.parse_create()?)))
         }
     }
 
-    fn parse_partitions(&mut self) -> Result<Vec<String>, DataFusionError> {
-        let mut partitions: Vec<String> = vec![];
+    /// Dispatches `CREATE [OR REPLACE] [UNBOUNDED] EXTERNAL ...` (with the
+    /// leading keywords already consumed) to either `CREATE EXTERNAL TABLE`
+    /// or `CREATE EXTERNAL CATALOG`, based on the keyword that follows
+    /// `EXTERNAL`.
+    fn parse_create_external(
+        &mut self,
+        unbounded: bool,
+        or_replace: bool,
+    ) -> Result<Statement, DataFusionError> {
+        if self.parser.parse_keyword(Keyword::CATALOG) {
+            if unbounded {
+                return parser_err!(
+                    "UNBOUNDED is not supported for CREATE EXTERNAL CATALOG"
+                );
+            }
+            self.parse_create_external_catalog(or_replace)
+        } else {
+            self.parse_create_external_table(unbounded, or_replace)
+        }
+    }
+
+    fn parse_partitions(&mut self) -> Result<Vec<Ident>, DataFusionError> {
+        let mut partitions: Vec<Ident> = vec![];
         if !self.parser.consume_token(&Token::LParen)
             || self.parser.consume_token(&Token::RParen)
         {
@@ -866,8 +1062,7 @@ impl<'a> DFParser<'a> {
 
         loop {
             if let Token::Word(_) = self.parser.peek_token().token {
-                let identifier = self.parser.parse_identifier()?;
-                partitions.push(identifier.to_string());
+                partitions.push(self.parser.parse_identifier()?);
             } else {
                 return self.expected("partition name", &self.parser.peek_token());
             }
@@ -902,10 +1097,10 @@ impl<'a> DFParser<'a> {
     pub fn parse_order_by_expr(&mut self) -> Result<OrderByExpr, DataFusionError> {
         let expr = self.parser.parse_expr()?;
 
-        let asc = if self.parser.parse_keyword(Keyword::ASC) {
-            Some(true)
+        let sort = if self.parser.parse_keyword(Keyword::ASC) {
+            Some(OrderBySort::Asc)
         } else if self.parser.parse_keyword(Keyword::DESC) {
-            Some(false)
+            Some(OrderBySort::Desc)
         } else {
             None
         };
@@ -923,7 +1118,7 @@ impl<'a> DFParser<'a> {
 
         Ok(OrderByExpr {
             expr,
-            options: OrderByOptions { asc, nulls_first },
+            options: OrderByOptions { sort, nulls_first },
             with_fill: None,
         })
     }
@@ -986,7 +1181,7 @@ impl<'a> DFParser<'a> {
                 options.push(ColumnOptionDef { name: None, option });
             } else {
                 break;
-            };
+            }
         }
         Ok(ColumnDef {
             name,
@@ -1020,8 +1215,8 @@ impl<'a> DFParser<'a> {
         #[derive(Default)]
         struct Builder {
             file_type: Option<String>,
-            location: Option<String>,
-            table_partition_cols: Option<Vec<String>>,
+            locations: Option<Vec<String>>,
+            table_partition_cols: Option<Vec<Ident>>,
             order_exprs: Vec<LexOrdering>,
             options: Option<Vec<(String, Value)>>,
         }
@@ -1040,12 +1235,12 @@ impl<'a> DFParser<'a> {
                 match keyword {
                     Keyword::STORED => {
                         self.parser.expect_keyword(Keyword::AS)?;
-                        ensure_not_set(&builder.file_type, "STORED AS")?;
+                        ensure_not_set(builder.file_type.as_ref(), "STORED AS")?;
                         builder.file_type = Some(self.parse_file_format()?);
                     }
                     Keyword::LOCATION => {
-                        ensure_not_set(&builder.location, "LOCATION")?;
-                        builder.location = Some(self.parser.parse_literal_string()?);
+                        ensure_not_set(builder.locations.as_ref(), "LOCATION")?;
+                        builder.locations = Some(self.parse_locations()?);
                     }
                     Keyword::WITH => {
                         if self.parser.parse_keyword(Keyword::ORDER) {
@@ -1071,7 +1266,10 @@ impl<'a> DFParser<'a> {
                     }
                     Keyword::PARTITIONED => {
                         self.parser.expect_keyword(Keyword::BY)?;
-                        ensure_not_set(&builder.table_partition_cols, "PARTITIONED BY")?;
+                        ensure_not_set(
+                            builder.table_partition_cols.as_ref(),
+                            "PARTITIONED BY",
+                        )?;
                         // Expects either list of column names (col_name [, col_name]*)
                         // or list of column definitions (col_name datatype [, col_name datatype]* )
                         // use the token after the name to decide which parsing rule to use
@@ -1083,9 +1281,8 @@ impl<'a> DFParser<'a> {
                         } else {
                             // List of column defs
                             let (cols, cons) = self.parse_columns()?;
-                            builder.table_partition_cols = Some(
-                                cols.iter().map(|col| col.name.to_string()).collect(),
-                            );
+                            builder.table_partition_cols =
+                                Some(cols.iter().map(|col| col.name.clone()).collect());
 
                             columns.extend(cols);
 
@@ -1098,7 +1295,7 @@ impl<'a> DFParser<'a> {
                         }
                     }
                     Keyword::OPTIONS => {
-                        ensure_not_set(&builder.options, "OPTIONS")?;
+                        ensure_not_set(builder.options.as_ref(), "OPTIONS")?;
                         builder.options = Some(self.parse_value_options()?);
                     }
                     _ => {
@@ -1121,17 +1318,22 @@ impl<'a> DFParser<'a> {
                 "Missing STORED AS clause in CREATE EXTERNAL TABLE statement".into(),
             ));
         }
-        if builder.location.is_none() {
+        if builder.locations.is_none() {
             return sql_err!(ParserError::ParserError(
                 "Missing LOCATION clause in CREATE EXTERNAL TABLE statement".into(),
             ));
+        }
+
+        let locations = builder.locations.unwrap();
+        if locations.is_empty() {
+            return parser_err!("LOCATION requires at least one path");
         }
 
         let create = CreateExternalTable {
             name: table_name,
             columns,
             file_type: builder.file_type.unwrap(),
-            location: builder.location.unwrap(),
+            locations,
             table_partition_cols: builder.table_partition_cols.unwrap_or(vec![]),
             order_exprs: builder.order_exprs,
             if_not_exists,
@@ -1142,6 +1344,126 @@ impl<'a> DFParser<'a> {
             constraints,
         };
         Ok(Statement::CreateExternalTable(create))
+    }
+
+    /// Parses a `CREATE EXTERNAL CATALOG` statement, with `CREATE [OR
+    /// REPLACE] EXTERNAL CATALOG` already consumed.
+    fn parse_create_external_catalog(
+        &mut self,
+        or_replace: bool,
+    ) -> Result<Statement, DataFusionError> {
+        let if_not_exists =
+            self.parser
+                .parse_keywords(&[Keyword::IF, Keyword::NOT, Keyword::EXISTS]);
+
+        if if_not_exists && or_replace {
+            return parser_err!("'IF NOT EXISTS' cannot coexist with 'REPLACE'");
+        }
+
+        let catalog_name = self.parser.parse_object_name(true)?;
+        let mut catalog_type: Option<String> = None;
+        let mut location: Option<String> = None;
+        let mut options: Option<Vec<(String, Value)>> = None;
+
+        loop {
+            if let Some(keyword) = self.parser.parse_one_of_keywords(&[
+                Keyword::STORED,
+                Keyword::LOCATION,
+                Keyword::OPTIONS,
+            ]) {
+                match keyword {
+                    Keyword::STORED => {
+                        self.parser.expect_keyword(Keyword::AS)?;
+                        ensure_not_set(catalog_type.as_ref(), "STORED AS")?;
+                        catalog_type = Some(self.parse_file_format()?);
+                    }
+                    Keyword::LOCATION => {
+                        ensure_not_set(location.as_ref(), "LOCATION")?;
+                        location = Some(self.parser.parse_literal_string()?);
+                    }
+                    Keyword::OPTIONS => {
+                        ensure_not_set(options.as_ref(), "OPTIONS")?;
+                        options = Some(self.parse_value_options()?);
+                    }
+                    _ => {
+                        unreachable!()
+                    }
+                }
+            } else {
+                let token = self.parser.peek_token();
+                if token == Token::EOF || token == Token::SemiColon {
+                    break;
+                } else {
+                    return self.expected("end of statement or ;", &token)?;
+                }
+            }
+        }
+
+        let Some(catalog_type) = catalog_type else {
+            return sql_err!(ParserError::ParserError(
+                "Missing STORED AS clause in CREATE EXTERNAL CATALOG statement".into(),
+            ));
+        };
+
+        Ok(Statement::CreateExternalCatalog(CreateExternalCatalog {
+            catalog_name,
+            catalog_type,
+            location,
+            if_not_exists,
+            or_replace,
+            options: options.unwrap_or_default(),
+        }))
+    }
+
+    /// Parses a `DROP CATALOG` statement, with `DROP CATALOG` already consumed.
+    fn parse_drop_catalog(&mut self) -> Result<Statement, DataFusionError> {
+        let if_exists = self.parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
+        let name = self.parser.parse_object_name(true)?;
+
+        let loc = self.parser.peek_token_ref().span.start;
+        let cascade = self.parser.parse_keyword(Keyword::CASCADE);
+        let restrict = self.parser.parse_keyword(Keyword::RESTRICT);
+        if cascade && restrict {
+            return parser_err!(format!(
+                "Cannot specify both CASCADE and RESTRICT in DROP DATABASE {loc}"
+            ));
+        }
+
+        Ok(Statement::Statement(Box::new(
+            sqlparser::ast::Statement::Drop {
+                object_type: ObjectType::Database,
+                if_exists,
+                names: vec![name],
+                cascade,
+                restrict,
+                purge: false,
+                temporary: false,
+                table: None,
+            },
+        )))
+    }
+
+    /// Parses one or more external table locations.
+    fn parse_locations(&mut self) -> Result<Vec<String>, DataFusionError> {
+        if !self.parser.consume_token(&Token::LParen) {
+            return Ok(vec![self.parser.parse_literal_string()?]);
+        }
+
+        let mut locations = vec![];
+        loop {
+            locations.push(self.parser.parse_literal_string()?);
+            let comma = self.parser.consume_token(&Token::Comma);
+            if self.parser.consume_token(&Token::RParen) {
+                // Allow a trailing comma, even though it's not in standard
+                break;
+            } else if !comma {
+                return self.expected(
+                    "',' or ')' after location definition",
+                    &self.parser.peek_token(),
+                );
+            }
+        }
+        Ok(locations)
     }
 
     /// Parses the set of valid formats
@@ -1232,43 +1554,84 @@ mod tests {
         }
     }
 
+    fn make_create_external_table(location: &str) -> CreateExternalTable {
+        make_create_external_table_with_locations(&[location])
+    }
+
+    fn make_create_external_table_with_locations(
+        locations: &[&str],
+    ) -> CreateExternalTable {
+        let locations = locations
+            .iter()
+            .map(|location| location.to_string())
+            .collect::<Vec<_>>();
+
+        CreateExternalTable {
+            name: ObjectName::from(vec![Ident::from("t")]),
+            columns: vec![],
+            file_type: "CSV".to_string(),
+            locations,
+            table_partition_cols: vec![],
+            order_exprs: vec![],
+            if_not_exists: false,
+            or_replace: false,
+            temporary: false,
+            unbounded: false,
+            options: vec![],
+            constraints: vec![],
+        }
+    }
+
     #[test]
     fn create_external_table() -> Result<(), DataFusionError> {
         // positive case
         let sql = "CREATE EXTERNAL TABLE t(c1 int) STORED AS CSV LOCATION 'foo.csv'";
         let display = None;
-        let name = ObjectName::from(vec![Ident::from("t")]);
         let expected = Statement::CreateExternalTable(CreateExternalTable {
-            name: name.clone(),
             columns: vec![make_column_def("c1", DataType::Int(display))],
-            file_type: "CSV".to_string(),
-            location: "foo.csv".into(),
-            table_partition_cols: vec![],
-            order_exprs: vec![],
-            if_not_exists: false,
-            or_replace: false,
-            temporary: false,
-            unbounded: false,
-            options: vec![],
-            constraints: vec![],
+            ..make_create_external_table("foo.csv")
         });
         expect_parse_ok(sql, expected)?;
+
+        // positive case: literal comma remains part of a single path
+        let sql = "CREATE EXTERNAL TABLE t(c1 int) STORED AS CSV LOCATION 'foo,bar.csv'";
+        let expected = Statement::CreateExternalTable(CreateExternalTable {
+            columns: vec![make_column_def("c1", DataType::Int(display))],
+            ..make_create_external_table("foo,bar.csv")
+        });
+        expect_parse_ok(sql, expected)?;
+
+        // positive case: multiple locations use an explicit list
+        let sql = "CREATE EXTERNAL TABLE t(c1 int) STORED AS CSV LOCATION ('foo.csv', 'bar.csv')";
+        let expected = Statement::CreateExternalTable(CreateExternalTable {
+            columns: vec![make_column_def("c1", DataType::Int(display))],
+            ..make_create_external_table_with_locations(&["foo.csv", "bar.csv"])
+        });
+        expect_parse_ok(sql, expected)?;
+
+        assert_eq!(
+            Statement::CreateExternalTable(make_create_external_table("foo.csv"))
+                .to_string(),
+            "CREATE EXTERNAL TABLE t STORED AS CSV LOCATION 'foo.csv'"
+        );
+        assert_eq!(
+            Statement::CreateExternalTable(make_create_external_table_with_locations(&[
+                "foo.csv", "bar.csv"
+            ]))
+            .to_string(),
+            "CREATE EXTERNAL TABLE t STORED AS CSV LOCATION ('foo.csv', 'bar.csv')"
+        );
+        assert_eq!(
+            Statement::CreateExternalTable(make_create_external_table("foo'bar.csv"))
+                .to_string(),
+            "CREATE EXTERNAL TABLE t STORED AS CSV LOCATION 'foo''bar.csv'"
+        );
 
         // positive case: leading space
         let sql = "CREATE EXTERNAL TABLE t(c1 int) STORED AS CSV LOCATION 'foo.csv'     ";
         let expected = Statement::CreateExternalTable(CreateExternalTable {
-            name: name.clone(),
             columns: vec![make_column_def("c1", DataType::Int(None))],
-            file_type: "CSV".to_string(),
-            location: "foo.csv".into(),
-            table_partition_cols: vec![],
-            order_exprs: vec![],
-            if_not_exists: false,
-            or_replace: false,
-            temporary: false,
-            unbounded: false,
-            options: vec![],
-            constraints: vec![],
+            ..make_create_external_table("foo.csv")
         });
         expect_parse_ok(sql, expected)?;
 
@@ -1276,18 +1639,8 @@ mod tests {
         let sql =
             "CREATE EXTERNAL TABLE t(c1 int) STORED AS CSV LOCATION 'foo.csv'      ;";
         let expected = Statement::CreateExternalTable(CreateExternalTable {
-            name: name.clone(),
             columns: vec![make_column_def("c1", DataType::Int(None))],
-            file_type: "CSV".to_string(),
-            location: "foo.csv".into(),
-            table_partition_cols: vec![],
-            order_exprs: vec![],
-            if_not_exists: false,
-            or_replace: false,
-            temporary: false,
-            unbounded: false,
-            options: vec![],
-            constraints: vec![],
+            ..make_create_external_table("foo.csv")
         });
         expect_parse_ok(sql, expected)?;
 
@@ -1295,21 +1648,12 @@ mod tests {
         let sql = "CREATE EXTERNAL TABLE t(c1 int) STORED AS CSV LOCATION 'foo.csv' OPTIONS (format.delimiter '|')";
         let display = None;
         let expected = Statement::CreateExternalTable(CreateExternalTable {
-            name: name.clone(),
             columns: vec![make_column_def("c1", DataType::Int(display))],
-            file_type: "CSV".to_string(),
-            location: "foo.csv".into(),
-            table_partition_cols: vec![],
-            order_exprs: vec![],
-            if_not_exists: false,
-            or_replace: false,
-            temporary: false,
-            unbounded: false,
             options: vec![(
                 "format.delimiter".into(),
                 Value::SingleQuotedString("|".into()),
             )],
-            constraints: vec![],
+            ..make_create_external_table("foo.csv")
         });
         expect_parse_ok(sql, expected)?;
 
@@ -1317,18 +1661,9 @@ mod tests {
         let sql = "CREATE EXTERNAL TABLE t(c1 int) STORED AS CSV PARTITIONED BY (p1, p2) LOCATION 'foo.csv'";
         let display = None;
         let expected = Statement::CreateExternalTable(CreateExternalTable {
-            name: name.clone(),
             columns: vec![make_column_def("c1", DataType::Int(display))],
-            file_type: "CSV".to_string(),
-            location: "foo.csv".into(),
-            table_partition_cols: vec!["p1".to_string(), "p2".to_string()],
-            order_exprs: vec![],
-            if_not_exists: false,
-            or_replace: false,
-            temporary: false,
-            unbounded: false,
-            options: vec![],
-            constraints: vec![],
+            table_partition_cols: vec![Ident::new("p1"), Ident::new("p2")],
+            ..make_create_external_table("foo.csv")
         });
         expect_parse_ok(sql, expected)?;
 
@@ -1343,24 +1678,15 @@ mod tests {
              ('format.compression' 'XZ')", "XZ"),
              ("CREATE EXTERNAL TABLE t(c1 int) STORED AS CSV LOCATION 'foo.csv' OPTIONS
              ('format.compression' 'ZSTD')", "ZSTD"),
-         ];
+        ];
         for (sql, compression) in sqls {
             let expected = Statement::CreateExternalTable(CreateExternalTable {
-                name: name.clone(),
                 columns: vec![make_column_def("c1", DataType::Int(display))],
-                file_type: "CSV".to_string(),
-                location: "foo.csv".into(),
-                table_partition_cols: vec![],
-                order_exprs: vec![],
-                if_not_exists: false,
-                or_replace: false,
-                temporary: false,
-                unbounded: false,
                 options: vec![(
                     "format.compression".into(),
                     Value::SingleQuotedString(compression.into()),
                 )],
-                constraints: vec![],
+                ..make_create_external_table("foo.csv")
             });
             expect_parse_ok(sql, expected)?;
         }
@@ -1368,72 +1694,33 @@ mod tests {
         // positive case: it is ok for parquet files not to have columns specified
         let sql = "CREATE EXTERNAL TABLE t STORED AS PARQUET LOCATION 'foo.parquet'";
         let expected = Statement::CreateExternalTable(CreateExternalTable {
-            name: name.clone(),
-            columns: vec![],
             file_type: "PARQUET".to_string(),
-            location: "foo.parquet".into(),
-            table_partition_cols: vec![],
-            order_exprs: vec![],
-            if_not_exists: false,
-            or_replace: false,
-            temporary: false,
-            unbounded: false,
-            options: vec![],
-            constraints: vec![],
+            ..make_create_external_table("foo.parquet")
         });
         expect_parse_ok(sql, expected)?;
 
         // positive case: it is ok for parquet files to be other than upper case
         let sql = "CREATE EXTERNAL TABLE t STORED AS parqueT LOCATION 'foo.parquet'";
         let expected = Statement::CreateExternalTable(CreateExternalTable {
-            name: name.clone(),
-            columns: vec![],
             file_type: "PARQUET".to_string(),
-            location: "foo.parquet".into(),
-            table_partition_cols: vec![],
-            order_exprs: vec![],
-            if_not_exists: false,
-            or_replace: false,
-            temporary: false,
-            unbounded: false,
-            options: vec![],
-            constraints: vec![],
+            ..make_create_external_table("foo.parquet")
         });
         expect_parse_ok(sql, expected)?;
 
         // positive case: it is ok for avro files not to have columns specified
         let sql = "CREATE EXTERNAL TABLE t STORED AS AVRO LOCATION 'foo.avro'";
         let expected = Statement::CreateExternalTable(CreateExternalTable {
-            name: name.clone(),
-            columns: vec![],
             file_type: "AVRO".to_string(),
-            location: "foo.avro".into(),
-            table_partition_cols: vec![],
-            order_exprs: vec![],
-            if_not_exists: false,
-            or_replace: false,
-            temporary: false,
-            unbounded: false,
-            options: vec![],
-            constraints: vec![],
+            ..make_create_external_table("foo.avro")
         });
         expect_parse_ok(sql, expected)?;
 
         // positive case: it is ok for avro files not to have columns specified
         let sql = "CREATE EXTERNAL TABLE IF NOT EXISTS t STORED AS PARQUET LOCATION 'foo.parquet'";
         let expected = Statement::CreateExternalTable(CreateExternalTable {
-            name: name.clone(),
-            columns: vec![],
             file_type: "PARQUET".to_string(),
-            location: "foo.parquet".into(),
-            table_partition_cols: vec![],
-            order_exprs: vec![],
             if_not_exists: true,
-            or_replace: false,
-            temporary: false,
-            unbounded: false,
-            options: vec![],
-            constraints: vec![],
+            ..make_create_external_table("foo.parquet")
         });
         expect_parse_ok(sql, expected)?;
 
@@ -1441,39 +1728,21 @@ mod tests {
         let sql =
             "CREATE OR REPLACE EXTERNAL TABLE t STORED AS PARQUET LOCATION 'foo.parquet'";
         let expected = Statement::CreateExternalTable(CreateExternalTable {
-            name: name.clone(),
-            columns: vec![],
             file_type: "PARQUET".to_string(),
-            location: "foo.parquet".into(),
-            table_partition_cols: vec![],
-            order_exprs: vec![],
-            if_not_exists: false,
             or_replace: true,
-            temporary: false,
-            unbounded: false,
-            options: vec![],
-            constraints: vec![],
+            ..make_create_external_table("foo.parquet")
         });
         expect_parse_ok(sql, expected)?;
 
         // positive case: column definition allowed in 'partition by' clause
         let sql = "CREATE EXTERNAL TABLE t(c1 int) STORED AS CSV PARTITIONED BY (p1 int) LOCATION 'foo.csv'";
         let expected = Statement::CreateExternalTable(CreateExternalTable {
-            name: name.clone(),
             columns: vec![
                 make_column_def("c1", DataType::Int(None)),
                 make_column_def("p1", DataType::Int(None)),
             ],
-            file_type: "CSV".to_string(),
-            location: "foo.csv".into(),
-            table_partition_cols: vec!["p1".to_string()],
-            order_exprs: vec![],
-            if_not_exists: false,
-            or_replace: false,
-            temporary: false,
-            unbounded: false,
-            options: vec![],
-            constraints: vec![],
+            table_partition_cols: vec![Ident::new("p1")],
+            ..make_create_external_table("foo.csv")
         });
         expect_parse_ok(sql, expected)?;
 
@@ -1495,39 +1764,21 @@ mod tests {
         let sql =
             "CREATE EXTERNAL TABLE t STORED AS x OPTIONS ('k1' 'v1') LOCATION 'blahblah'";
         let expected = Statement::CreateExternalTable(CreateExternalTable {
-            name: name.clone(),
-            columns: vec![],
             file_type: "X".to_string(),
-            location: "blahblah".into(),
-            table_partition_cols: vec![],
-            order_exprs: vec![],
-            if_not_exists: false,
-            or_replace: false,
-            temporary: false,
-            unbounded: false,
             options: vec![("k1".into(), Value::SingleQuotedString("v1".into()))],
-            constraints: vec![],
+            ..make_create_external_table("blahblah")
         });
         expect_parse_ok(sql, expected)?;
 
         // positive case: additional options (multiple entries) can be specified
         let sql = "CREATE EXTERNAL TABLE t STORED AS x OPTIONS ('k1' 'v1', k2 v2) LOCATION 'blahblah'";
         let expected = Statement::CreateExternalTable(CreateExternalTable {
-            name: name.clone(),
-            columns: vec![],
             file_type: "X".to_string(),
-            location: "blahblah".into(),
-            table_partition_cols: vec![],
-            order_exprs: vec![],
-            if_not_exists: false,
-            or_replace: false,
-            temporary: false,
-            unbounded: false,
             options: vec![
                 ("k1".into(), Value::SingleQuotedString("v1".into())),
                 ("k2".into(), Value::SingleQuotedString("v2".into())),
             ],
-            constraints: vec![],
+            ..make_create_external_table("blahblah")
         });
         expect_parse_ok(sql, expected)?;
 
@@ -1554,28 +1805,28 @@ mod tests {
             (Some(true), Some(true)),
             (Some(true), Some(false)),
         ];
-        for (sql, (asc, nulls_first)) in sqls.iter().zip(expected.into_iter()) {
+        for (sql, (asc, nulls_first)) in sqls.iter().zip(expected) {
             let expected = Statement::CreateExternalTable(CreateExternalTable {
-                name: name.clone(),
                 columns: vec![make_column_def("c1", DataType::Int(None))],
-                file_type: "CSV".to_string(),
-                location: "foo.csv".into(),
-                table_partition_cols: vec![],
                 order_exprs: vec![vec![OrderByExpr {
                     expr: Identifier(Ident {
                         value: "c1".to_owned(),
                         quote_style: None,
                         span: Span::empty(),
                     }),
-                    options: OrderByOptions { asc, nulls_first },
+                    options: OrderByOptions {
+                        sort: asc.map(|asc| {
+                            if asc {
+                                OrderBySort::Asc
+                            } else {
+                                OrderBySort::Desc
+                            }
+                        }),
+                        nulls_first,
+                    },
                     with_fill: None,
                 }]],
-                if_not_exists: false,
-                or_replace: false,
-                temporary: false,
-                unbounded: false,
-                options: vec![],
-                constraints: vec![],
+                ..make_create_external_table("foo.csv")
             });
             expect_parse_ok(sql, expected)?;
         }
@@ -1584,14 +1835,10 @@ mod tests {
         let sql = "CREATE EXTERNAL TABLE t(c1 int, c2 int) STORED AS CSV WITH ORDER (c1 ASC, c2 DESC NULLS FIRST) LOCATION 'foo.csv'";
         let display = None;
         let expected = Statement::CreateExternalTable(CreateExternalTable {
-            name: name.clone(),
             columns: vec![
                 make_column_def("c1", DataType::Int(display)),
                 make_column_def("c2", DataType::Int(display)),
             ],
-            file_type: "CSV".to_string(),
-            location: "foo.csv".into(),
-            table_partition_cols: vec![],
             order_exprs: vec![vec![
                 OrderByExpr {
                     expr: Identifier(Ident {
@@ -1600,7 +1847,7 @@ mod tests {
                         span: Span::empty(),
                     }),
                     options: OrderByOptions {
-                        asc: Some(true),
+                        sort: Some(OrderBySort::Asc),
                         nulls_first: None,
                     },
                     with_fill: None,
@@ -1612,18 +1859,13 @@ mod tests {
                         span: Span::empty(),
                     }),
                     options: OrderByOptions {
-                        asc: Some(false),
+                        sort: Some(OrderBySort::Desc),
                         nulls_first: Some(true),
                     },
                     with_fill: None,
                 },
             ]],
-            if_not_exists: false,
-            or_replace: false,
-            temporary: false,
-            unbounded: false,
-            options: vec![],
-            constraints: vec![],
+            ..make_create_external_table("foo.csv")
         });
         expect_parse_ok(sql, expected)?;
 
@@ -1631,14 +1873,10 @@ mod tests {
         let sql = "CREATE EXTERNAL TABLE t(c1 int, c2 int) STORED AS CSV WITH ORDER (c1 - c2 ASC) LOCATION 'foo.csv'";
         let display = None;
         let expected = Statement::CreateExternalTable(CreateExternalTable {
-            name: name.clone(),
             columns: vec![
                 make_column_def("c1", DataType::Int(display)),
                 make_column_def("c2", DataType::Int(display)),
             ],
-            file_type: "CSV".to_string(),
-            location: "foo.csv".into(),
-            table_partition_cols: vec![],
             order_exprs: vec![vec![OrderByExpr {
                 expr: Expr::BinaryOp {
                     left: Box::new(Identifier(Ident {
@@ -1654,17 +1892,12 @@ mod tests {
                     })),
                 },
                 options: OrderByOptions {
-                    asc: Some(true),
+                    sort: Some(OrderBySort::Asc),
                     nulls_first: None,
                 },
                 with_fill: None,
             }]],
-            if_not_exists: false,
-            or_replace: false,
-            temporary: false,
-            unbounded: false,
-            options: vec![],
-            constraints: vec![],
+            ..make_create_external_table("foo.csv")
         });
         expect_parse_ok(sql, expected)?;
 
@@ -1681,14 +1914,12 @@ mod tests {
                      'TRUNCATE' 'NO',
                      'format.has_header' 'true')";
         let expected = Statement::CreateExternalTable(CreateExternalTable {
-            name: name.clone(),
             columns: vec![
                 make_column_def("c1", DataType::Int(None)),
                 make_column_def("c2", DataType::Float(ExactNumberInfo::None)),
             ],
             file_type: "PARQUET".to_string(),
-            location: "foo.parquet".into(),
-            table_partition_cols: vec!["c1".into()],
+            table_partition_cols: vec![Ident::new("c1")],
             order_exprs: vec![vec![OrderByExpr {
                 expr: Expr::BinaryOp {
                     left: Box::new(Identifier(Ident {
@@ -1704,14 +1935,12 @@ mod tests {
                     })),
                 },
                 options: OrderByOptions {
-                    asc: Some(true),
+                    sort: Some(OrderBySort::Asc),
                     nulls_first: None,
                 },
                 with_fill: None,
             }]],
             if_not_exists: true,
-            or_replace: false,
-            temporary: false,
             unbounded: true,
             options: vec![
                 (
@@ -1732,7 +1961,7 @@ mod tests {
                     Value::SingleQuotedString("true".into()),
                 ),
             ],
-            constraints: vec![],
+            ..make_create_external_table("foo.parquet")
         });
         expect_parse_ok(sql, expected)?;
 
@@ -1749,14 +1978,12 @@ mod tests {
                      'TRUNCATE' 'NO',
                      'format.has_header' 'true')";
         let expected = Statement::CreateExternalTable(CreateExternalTable {
-            name: name.clone(),
             columns: vec![
                 make_column_def("c1", DataType::Int(None)),
                 make_column_def("c2", DataType::Float(ExactNumberInfo::None)),
             ],
             file_type: "PARQUET".to_string(),
-            location: "foo.parquet".into(),
-            table_partition_cols: vec!["c1".into()],
+            table_partition_cols: vec![Ident::new("c1")],
             order_exprs: vec![vec![OrderByExpr {
                 expr: Expr::BinaryOp {
                     left: Box::new(Identifier(Ident {
@@ -1772,14 +1999,12 @@ mod tests {
                     })),
                 },
                 options: OrderByOptions {
-                    asc: Some(true),
+                    sort: Some(OrderBySort::Asc),
                     nulls_first: None,
                 },
                 with_fill: None,
             }]],
-            if_not_exists: false,
             or_replace: true,
-            temporary: false,
             unbounded: true,
             options: vec![
                 (
@@ -1800,11 +2025,156 @@ mod tests {
                     Value::SingleQuotedString("true".into()),
                 ),
             ],
-            constraints: vec![],
+            ..make_create_external_table("foo.parquet")
         });
         expect_parse_ok(sql, expected)?;
 
         // For error cases, see: `create_external_table.slt`
+
+        Ok(())
+    }
+
+    fn make_create_external_catalog(catalog_type: &str) -> CreateExternalCatalog {
+        CreateExternalCatalog {
+            catalog_name: ObjectName::from(vec![Ident::from("c")]),
+            catalog_type: catalog_type.to_string(),
+            location: None,
+            if_not_exists: false,
+            or_replace: false,
+            options: vec![],
+        }
+    }
+
+    #[test]
+    fn create_external_catalog() -> Result<(), DataFusionError> {
+        // minimal: just STORED AS
+        let sql = "CREATE EXTERNAL CATALOG c STORED AS ICEBERG";
+        let expected = Statement::CreateExternalCatalog(CreateExternalCatalog {
+            catalog_type: "ICEBERG".to_string(),
+            ..make_create_external_catalog("ICEBERG")
+        });
+        expect_parse_ok(sql, expected)?;
+
+        // with LOCATION
+        let sql = "CREATE EXTERNAL CATALOG c STORED AS ICEBERG LOCATION 's3://bucket/warehouse'";
+        let expected = Statement::CreateExternalCatalog(CreateExternalCatalog {
+            location: Some("s3://bucket/warehouse".to_string()),
+            ..make_create_external_catalog("ICEBERG")
+        });
+        expect_parse_ok(sql, expected)?;
+
+        // with OPTIONS
+        let sql = "CREATE EXTERNAL CATALOG c STORED AS ICEBERG OPTIONS ('catalog.uri' 'http://rest:8181', 'warehouse' 'c')";
+        let expected = Statement::CreateExternalCatalog(CreateExternalCatalog {
+            options: vec![
+                (
+                    "catalog.uri".into(),
+                    Value::SingleQuotedString("http://rest:8181".into()),
+                ),
+                ("warehouse".into(), Value::SingleQuotedString("c".into())),
+            ],
+            ..make_create_external_catalog("ICEBERG")
+        });
+        expect_parse_ok(sql, expected)?;
+
+        // IF NOT EXISTS
+        let sql = "CREATE EXTERNAL CATALOG IF NOT EXISTS c STORED AS ICEBERG";
+        let expected = Statement::CreateExternalCatalog(CreateExternalCatalog {
+            if_not_exists: true,
+            ..make_create_external_catalog("ICEBERG")
+        });
+        expect_parse_ok(sql, expected)?;
+
+        // OR REPLACE
+        let sql = "CREATE OR REPLACE EXTERNAL CATALOG c STORED AS ICEBERG";
+        let expected = Statement::CreateExternalCatalog(CreateExternalCatalog {
+            or_replace: true,
+            ..make_create_external_catalog("ICEBERG")
+        });
+        expect_parse_ok(sql, expected)?;
+
+        // IF NOT EXISTS and OR REPLACE cannot coexist
+        expect_parse_error(
+            "CREATE OR REPLACE EXTERNAL CATALOG IF NOT EXISTS c STORED AS ICEBERG",
+            "'IF NOT EXISTS' cannot coexist with 'REPLACE'",
+        );
+
+        // missing STORED AS
+        expect_parse_error(
+            "CREATE EXTERNAL CATALOG c",
+            "Missing STORED AS clause in CREATE EXTERNAL CATALOG statement",
+        );
+
+        // UNBOUNDED is not applicable to catalogs
+        expect_parse_error(
+            "CREATE UNBOUNDED EXTERNAL CATALOG c STORED AS ICEBERG",
+            "UNBOUNDED is not supported for CREATE EXTERNAL CATALOG",
+        );
+
+        // Display round-trip
+        verified_stmt("CREATE EXTERNAL CATALOG c STORED AS ICEBERG");
+        verified_stmt("CREATE OR REPLACE EXTERNAL CATALOG c STORED AS ICEBERG");
+        verified_stmt("CREATE EXTERNAL CATALOG IF NOT EXISTS c STORED AS ICEBERG");
+        verified_stmt(
+            "CREATE EXTERNAL CATALOG c STORED AS ICEBERG LOCATION 's3://bucket/warehouse'",
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn drop_catalog() -> Result<(), DataFusionError> {
+        let sql = "DROP CATALOG c";
+        let expected = Statement::Statement(Box::new(sqlparser::ast::Statement::Drop {
+            object_type: ObjectType::Database,
+            if_exists: false,
+            names: vec![ObjectName::from(vec![Ident::from("c")])],
+            cascade: false,
+            restrict: false,
+            purge: false,
+            temporary: false,
+            table: None,
+        }));
+        expect_parse_ok(sql, expected)?;
+
+        let sql = "DROP CATALOG IF EXISTS c";
+        let expected = Statement::Statement(Box::new(sqlparser::ast::Statement::Drop {
+            object_type: ObjectType::Database,
+            if_exists: true,
+            names: vec![ObjectName::from(vec![Ident::from("c")])],
+            cascade: false,
+            restrict: false,
+            purge: false,
+            temporary: false,
+            table: None,
+        }));
+        expect_parse_ok(sql, expected)?;
+
+        let sql = "DROP CATALOG c CASCADE";
+        let expected = Statement::Statement(Box::new(sqlparser::ast::Statement::Drop {
+            object_type: ObjectType::Database,
+            if_exists: false,
+            names: vec![ObjectName::from(vec![Ident::from("c")])],
+            cascade: true,
+            restrict: false,
+            purge: false,
+            temporary: false,
+            table: None,
+        }));
+        expect_parse_ok(sql, expected)?;
+
+        let sql = "DROP CATALOG IF EXISTS c CASCADE";
+        let expected = Statement::Statement(Box::new(sqlparser::ast::Statement::Drop {
+            object_type: ObjectType::Database,
+            if_exists: true,
+            names: vec![ObjectName::from(vec![Ident::from("c")])],
+            cascade: true,
+            restrict: false,
+            purge: false,
+            temporary: false,
+            table: None,
+        }));
+        expect_parse_ok(sql, expected)?;
 
         Ok(())
     }
@@ -1873,9 +2243,14 @@ mod tests {
                 options: vec![],
             });
             let expected = Statement::Explain(ExplainStatement {
-                analyze,
-                verbose,
-                format: None,
+                options: ExplainStatementOptions {
+                    analyze,
+                    verbose,
+                    format: None,
+                    analyze_level: None,
+                    analyze_categories: None,
+                    show_statistics: None,
+                },
                 statement: Box::new(expected_copy),
             });
             assert_eq!(verified_stmt(sql), expected);
@@ -1894,9 +2269,7 @@ mod tests {
             panic!("Expected statement, got {statement:?}");
         };
 
-        let query = if let SQLStatement::Query(query) = statement {
-            query
-        } else {
+        let SQLStatement::Query(query) = statement else {
             panic!("Expected query, got {statement:?}");
         };
 
@@ -1934,12 +2307,26 @@ mod tests {
     }
 
     #[test]
+    fn copy_to_partitioned_by_quoted_identifier() -> Result<(), DataFusionError> {
+        let sql = r#"COPY foo TO bar STORED AS CSV PARTITIONED BY ("'a'", B)"#;
+        let expected = Statement::CopyTo(CopyToStatement {
+            source: object_name("foo"),
+            target: "bar".to_string(),
+            partitioned_by: vec![Ident::with_quote('"', "'a'"), Ident::new("B")],
+            stored_as: Some("CSV".to_owned()),
+            options: vec![],
+        });
+        assert_eq!(verified_stmt(sql), expected);
+        Ok(())
+    }
+
+    #[test]
     fn copy_to_partitioned_by() -> Result<(), DataFusionError> {
         let sql = "COPY foo TO bar STORED AS CSV PARTITIONED BY (a) OPTIONS ('row_group_size' '55')";
         let expected = Statement::CopyTo(CopyToStatement {
             source: object_name("foo"),
             target: "bar".to_string(),
-            partitioned_by: vec!["a".to_string()],
+            partitioned_by: vec![Ident::new("a")],
             stored_as: Some("CSV".to_owned()),
             options: vec![(
                 "row_group_size".to_string(),
@@ -2070,21 +2457,10 @@ mod tests {
                     options: vec![],
                 }),
                 {
-                    let name = ObjectName::from(vec![Ident::from("t")]);
                     let display = None;
                     Statement::CreateExternalTable(CreateExternalTable {
-                        name: name.clone(),
                         columns: vec![make_column_def("c1", DataType::Int(display))],
-                        file_type: "CSV".to_string(),
-                        location: "foo.csv".into(),
-                        table_partition_cols: vec![],
-                        order_exprs: vec![],
-                        if_not_exists: false,
-                        or_replace: false,
-                        temporary: false,
-                        unbounded: false,
-                        options: vec![],
-                        constraints: vec![],
+                        ..make_create_external_table("foo.csv")
                     })
                 },
                 {
@@ -2202,5 +2578,165 @@ mod tests {
             "1234 as foo    bar",
             "Expected: end of expression, found: bar",
         )
+    }
+
+    // ------------------------------------------------------------------
+    // Postgres-style `EXPLAIN (option, ...)` tests
+    // ------------------------------------------------------------------
+
+    fn parse_with_pg(sql: &str) -> Result<Statement, DataFusionError> {
+        let dialect = sqlparser::dialect::PostgreSqlDialect {};
+        let mut statements = DFParser::parse_sql_with_dialect(sql, &dialect)?;
+        assert_eq!(statements.len(), 1, "Expected exactly one statement");
+        Ok(statements.pop_front().unwrap())
+    }
+
+    fn parse_with_generic(sql: &str) -> Result<Statement, DataFusionError> {
+        let mut statements = DFParser::parse_sql(sql)?;
+        assert_eq!(statements.len(), 1, "Expected exactly one statement");
+        Ok(statements.pop_front().unwrap())
+    }
+
+    #[test]
+    fn explain_legacy_keyword_form_postgres_dialect() {
+        // The legacy keyword form still works under PostgreSQL dialect.
+        let stmt = parse_with_pg("EXPLAIN ANALYZE VERBOSE SELECT 1").unwrap();
+        let Statement::Explain(ExplainStatement { options, .. }) = stmt else {
+            panic!("Expected Statement::Explain");
+        };
+        assert!(options.analyze);
+        assert!(options.verbose);
+        assert!(options.format.is_none());
+        assert!(options.analyze_level.is_none());
+    }
+
+    #[test]
+    fn explain_paren_form_on_generic_supports_utility_options() {
+        // sqlparser's GenericDialect also declares
+        // `supports_explain_with_utility_options = true`, so DataFusion's
+        // default parser accepts the parenthesized form too.
+        let stmt = parse_with_generic("EXPLAIN (FORMAT TREE) SELECT 1").unwrap();
+        let Statement::Explain(ExplainStatement { options, .. }) = stmt else {
+            panic!("Expected Statement::Explain");
+        };
+        assert_eq!(options.format, Some(ExplainFormat::Tree));
+    }
+
+    #[test]
+    fn explain_paren_form_on_non_supporting_dialect_is_parse_error() {
+        // Dialects that do NOT declare support for utility options (e.g.
+        // Snowflake) must still error on the parenthesized form — proving
+        // the dialect gate itself works.
+        use sqlparser::dialect::SnowflakeDialect;
+        let dialect = SnowflakeDialect {};
+        let res =
+            DFParser::parse_sql_with_dialect("EXPLAIN (FORMAT TREE) SELECT 1", &dialect);
+        assert!(
+            res.is_err(),
+            "expected parse error under non-supporting dialect"
+        );
+    }
+
+    #[test]
+    fn explain_paren_grouping_query_is_not_mistaken_for_options() {
+        // Historic DataFusion behavior allows parentheses around the
+        // query after EXPLAIN (e.g. `EXPLAIN (SELECT ...)` or
+        // `EXPLAIN (q1 EXCEPT q2) UNION ALL (q3 EXCEPT q4)`). The dialect
+        // gate for Postgres-style options must not swallow these.
+        for sql in [
+            "EXPLAIN (SELECT 1)",
+            "EXPLAIN (WITH t AS (SELECT 1) SELECT * FROM t)",
+            "EXPLAIN (VALUES (1), (2))",
+            "EXPLAIN ((SELECT 1))",
+        ] {
+            let stmt = parse_with_pg(sql).unwrap_or_else(|e| {
+                panic!("{sql} failed under PG dialect: {e}");
+            });
+            let Statement::Explain(ExplainStatement { options, .. }) = stmt else {
+                panic!("Expected Statement::Explain for {sql}");
+            };
+            assert!(!options.analyze, "{sql} should not be ANALYZE");
+            assert!(!options.verbose, "{sql} should not be VERBOSE");
+            assert!(options.format.is_none(), "{sql} should have no FORMAT");
+        }
+    }
+
+    #[test]
+    fn explain_paren_form_analyze_verbose() {
+        let stmt = parse_with_pg("EXPLAIN (ANALYZE, VERBOSE) SELECT 1").unwrap();
+        let Statement::Explain(ExplainStatement { options, .. }) = stmt else {
+            panic!("Expected Statement::Explain");
+        };
+        assert!(options.analyze);
+        assert!(options.verbose);
+    }
+
+    #[test]
+    fn explain_paren_form_format_tree() {
+        let stmt = parse_with_pg("EXPLAIN (FORMAT tree) SELECT 1").unwrap();
+        let Statement::Explain(ExplainStatement { options, .. }) = stmt else {
+            panic!("Expected Statement::Explain");
+        };
+        assert!(!options.analyze);
+        assert_eq!(options.format, Some(ExplainFormat::Tree));
+    }
+
+    #[test]
+    fn explain_paren_form_metrics_level() {
+        use datafusion_common::format::{
+            ExplainAnalyzeCategories, MetricCategory, MetricType,
+        };
+        let stmt =
+            parse_with_pg("EXPLAIN (ANALYZE, METRICS 'rows,bytes', LEVEL dev) SELECT 1")
+                .unwrap();
+        let Statement::Explain(ExplainStatement { options, .. }) = stmt else {
+            panic!("Expected Statement::Explain");
+        };
+        assert!(options.analyze);
+        assert_eq!(options.analyze_level, Some(MetricType::Dev));
+        assert_eq!(
+            options.analyze_categories,
+            Some(ExplainAnalyzeCategories::Only(vec![
+                MetricCategory::Rows,
+                MetricCategory::Bytes,
+            ]))
+        );
+    }
+
+    #[test]
+    fn explain_paren_form_bool_spellings() {
+        let stmt =
+            parse_with_pg("EXPLAIN (ANALYZE ON, VERBOSE OFF, COSTS TRUE) SELECT 1")
+                .unwrap();
+        let Statement::Explain(ExplainStatement { options, .. }) = stmt else {
+            panic!("Expected Statement::Explain");
+        };
+        assert!(options.analyze);
+        assert!(!options.verbose);
+        assert_eq!(options.show_statistics, Some(true));
+    }
+
+    #[test]
+    fn explain_paren_form_buffers_rejected() {
+        let err = parse_with_pg("EXPLAIN (BUFFERS) SELECT 1").unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("BUFFERS"),
+            "error should mention BUFFERS: {msg}"
+        );
+        assert!(
+            msg.contains("not supported"),
+            "error should say not supported: {msg}"
+        );
+    }
+
+    #[test]
+    fn explain_paren_form_unknown_option_rejected() {
+        let err = parse_with_pg("EXPLAIN (ASDF) SELECT 1").unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("unknown EXPLAIN option"),
+            "error should describe unknown option: {msg}"
+        );
     }
 }

@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Reexports the [`datafusion_datasource_parquet`] crate, containing Parquet based [`FileSource`].
 //!
@@ -47,6 +34,7 @@ mod tests {
     use arrow_schema::{SchemaRef, TimeUnit};
     use bytes::{BufMut, BytesMut};
     use datafusion_common::config::TableParquetOptions;
+    use datafusion_common::parquet_config::DFTimeUnit;
     use datafusion_common::test_util::{batches_to_sort_string, batches_to_string};
     use datafusion_common::{Result, ScalarValue, assert_contains};
     use datafusion_datasource::file_format::FileFormat;
@@ -54,7 +42,7 @@ mod tests {
     use datafusion_datasource::source::DataSourceExec;
 
     use datafusion_datasource::file::FileSource;
-    use datafusion_datasource::{PartitionedFile, TableSchema};
+    use datafusion_datasource::{PartitionedFile, TableSchemaBuilder};
     use datafusion_datasource_parquet::source::ParquetSource;
     use datafusion_datasource_parquet::{
         DefaultParquetFileReaderFactory, ParquetFileReaderFactory, ParquetFormat,
@@ -62,10 +50,10 @@ mod tests {
     use datafusion_execution::object_store::ObjectStoreUrl;
     use datafusion_expr::{Expr, col, lit, when};
     use datafusion_physical_expr::planner::logical2physical;
-    use datafusion_physical_plan::analyze::AnalyzeExec;
+    use datafusion_physical_plan::analyze::AnalyzeExecBuilder;
     use datafusion_physical_plan::collect;
     use datafusion_physical_plan::metrics::{
-        ExecutionPlanMetricsSet, MetricType, MetricValue, MetricsSet,
+        ExecutionPlanMetricsSet, MetricValue, MetricsSet,
     };
     use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 
@@ -231,20 +219,22 @@ mod tests {
             let parquet_exec =
                 self.build_parquet_exec(file_group.clone(), Arc::clone(&parquet_source));
 
-            let analyze_exec = Arc::new(AnalyzeExec::new(
-                false,
-                false,
-                vec![MetricType::SUMMARY, MetricType::DEV],
-                // use a new ParquetSource to avoid sharing execution metrics
-                self.build_parquet_exec(
-                    file_group.clone(),
-                    self.build_file_source(Arc::clone(table_schema)),
-                ),
-                Arc::new(Schema::new(vec![
-                    Field::new("plan_type", DataType::Utf8, true),
-                    Field::new("plan", DataType::Utf8, true),
-                ])),
-            ));
+            let analyze_exec = Arc::new(
+                AnalyzeExecBuilder::new(
+                    false,
+                    false,
+                    // use a new ParquetSource to avoid sharing execution metrics
+                    self.build_parquet_exec(
+                        file_group.clone(),
+                        self.build_file_source(Arc::clone(table_schema)),
+                    ),
+                    Arc::new(Schema::new(vec![
+                        Field::new("plan_type", DataType::Utf8, true),
+                        Field::new("plan", DataType::Utf8, true),
+                    ])),
+                )
+                .build(),
+            );
 
             let session_ctx = SessionContext::new();
             let task_ctx = session_ctx.task_ctx();
@@ -324,8 +314,10 @@ mod tests {
             .sum::<usize>();
         assert_eq!(total_rows, 0, "Expected no rows to match the predicate");
         let metrics = rt.parquet_exec.metrics().unwrap();
-        let metric = get_value(&metrics, "pushdown_rows_pruned");
-        assert_eq!(metric, 3, "Expected all rows to be pruned");
+        // The filter is NULL for every row, so the row group is pruned and no
+        // row reaches the pushed down filter.
+        assert_eq!(get_value(&metrics, "row_groups_pruned_statistics"), 1);
+        assert_eq!(get_value(&metrics, "pushdown_rows_pruned"), 0);
 
         // If we explicitly allow nulls the rest of the predicate should work
         let filter = col("c2").is_null().and(col("c1").eq(lit(1_i32)));
@@ -382,8 +374,10 @@ mod tests {
             .sum::<usize>();
         assert_eq!(total_rows, 0, "Expected no rows to match the predicate");
         let metrics = rt.parquet_exec.metrics().unwrap();
-        let metric = get_value(&metrics, "pushdown_rows_pruned");
-        assert_eq!(metric, 3, "Expected all rows to be pruned");
+        // The filter is NULL for every row, so the row group is pruned and no
+        // row reaches the pushed down filter.
+        assert_eq!(get_value(&metrics, "row_groups_pruned_statistics"), 1);
+        assert_eq!(get_value(&metrics, "pushdown_rows_pruned"), 0);
 
         // If we explicitly allow nulls the rest of the predicate should work
         let filter = col("c2").is_null().and(col("c1").eq(lit(1_i32)));
@@ -444,8 +438,10 @@ mod tests {
             .sum::<usize>();
         assert_eq!(total_rows, 0, "Expected no rows to match the predicate");
         let metrics = rt.parquet_exec.metrics().unwrap();
-        let metric = get_value(&metrics, "pushdown_rows_pruned");
-        assert_eq!(metric, 3, "Expected all rows to be pruned");
+        // The filter is NULL for every row, so the row group is pruned and no
+        // row reaches the pushed down filter.
+        assert_eq!(get_value(&metrics, "row_groups_pruned_statistics"), 1);
+        assert_eq!(get_value(&metrics, "pushdown_rows_pruned"), 0);
 
         // If we explicitly allow nulls the rest of the predicate should work
         let filter = col("c2").is_null().and(col("c1").eq(lit(1_i32)));
@@ -506,8 +502,10 @@ mod tests {
             .sum::<usize>();
         assert_eq!(total_rows, 0, "Expected no rows to match the predicate");
         let metrics = rt.parquet_exec.metrics().unwrap();
-        let metric = get_value(&metrics, "pushdown_rows_pruned");
-        assert_eq!(metric, 3, "Expected all rows to be pruned");
+        // The filter is NULL for every row, so the row group is pruned and no
+        // row reaches the pushed down filter.
+        assert_eq!(get_value(&metrics, "row_groups_pruned_statistics"), 1);
+        assert_eq!(get_value(&metrics, "pushdown_rows_pruned"), 0);
 
         // If we explicitly allow nulls the rest of the predicate should work
         let filter = col("c2").is_null().and(col("c3").eq(lit(7_i32)));
@@ -750,17 +748,15 @@ mod tests {
             .await
             .unwrap();
 
+        // batch1 has no `c2`, so its row group is pruned.
         insta::assert_snapshot!(batches_to_sort_string(&read),@r"
-        +-----+----+----+
-        | c1  | c3 | c2 |
-        +-----+----+----+
-        |     |    |    |
-        |     | 10 | 1  |
-        |     | 20 |    |
-        |     | 20 | 2  |
-        | Foo | 10 |    |
-        | bar |    |    |
-        +-----+----+----+
+        +----+----+----+
+        | c1 | c3 | c2 |
+        +----+----+----+
+        |    |    |    |
+        |    | 10 | 1  |
+        |    | 20 | 2  |
+        +----+----+----+
         ");
     }
 
@@ -791,8 +787,10 @@ mod tests {
         +----+----+----+
         ");
         let metrics = rt.parquet_exec.metrics().unwrap();
-        // Note there are were 6 rows in total (across three batches)
-        assert_eq!(get_value(&metrics, "pushdown_rows_pruned"), 4);
+        // batch1 has no `c2`: its row group is pruned before its 3 rows are read.
+        // The pushed down filter sees only the 3 rows of batch2.
+        assert_eq!(get_value(&metrics, "row_groups_pruned_statistics"), 1);
+        assert_eq!(get_value(&metrics, "pushdown_rows_pruned"), 1);
         assert_eq!(get_value(&metrics, "pushdown_rows_matched"), 2);
     }
 
@@ -1044,23 +1042,18 @@ mod tests {
             .await
             .unwrap();
 
-        // This does not look correct since the "c2" values in the result do not in fact match the predicate `c2 == 0`
-        // but parquet pruning is not exact. If the min/max values are not defined (which they are not in this case since the it is
-        // a null array, then the pruning predicate (currently) can not be applied.
-        // In a real query where this predicate was pushed down from a filter stage instead of created directly in the `DataSourceExec`,
-        // the filter stage would be preserved as a separate execution plan stage so the actual query results would be as expected.
-
+        // batch1 has no `c2`, so `c2 = 1` is NULL for all its rows and its row
+        // group is pruned. Pruning is not exact: batch2 has a matching row, so
+        // all its rows are returned. In a real query a filter above the scan
+        // removes the other rows.
         insta::assert_snapshot!(batches_to_sort_string(&read),@r"
-        +-----+----+
-        | c1  | c2 |
-        +-----+----+
-        |     |    |
-        |     |    |
-        |     | 1  |
-        |     | 2  |
-        | Foo |    |
-        | bar |    |
-        +-----+----+
+        +----+----+
+        | c1 | c2 |
+        +----+----+
+        |    |    |
+        |    | 1  |
+        |    | 2  |
+        +----+----+
         ");
     }
 
@@ -1094,8 +1087,10 @@ mod tests {
         +----+----+
         ");
         let metrics = rt.parquet_exec.metrics().unwrap();
-        // Note there are were 6 rows in total (across three batches)
-        assert_eq!(get_value(&metrics, "pushdown_rows_pruned"), 5);
+        // batch1 has no `c2`: its row group is pruned before its 3 rows are read.
+        // The pushed down filter sees only the 3 rows of batch2.
+        assert_eq!(get_value(&metrics, "row_groups_pruned_statistics"), 1);
+        assert_eq!(get_value(&metrics, "pushdown_rows_pruned"), 2);
         assert_eq!(get_value(&metrics, "pushdown_rows_matched"), 1);
     }
 
@@ -1147,28 +1142,23 @@ mod tests {
             .await;
 
         insta::assert_snapshot!(batches_to_sort_string(&rt.batches.unwrap()), @r"
-        +------+----+
-        | c1   | c2 |
-        +------+----+
-        |      | 1  |
-        |      | 2  |
-        | Bar  |    |
-        | Bar  | 2  |
-        | Bar  | 2  |
-        | Bar2 |    |
-        | Bar3 |    |
-        | Foo  |    |
-        | Foo  | 1  |
-        | Foo  | 1  |
-        | Foo2 |    |
-        | Foo3 |    |
-        +------+----+
+        +-----+----+
+        | c1  | c2 |
+        +-----+----+
+        |     | 1  |
+        |     | 2  |
+        | Bar | 2  |
+        | Bar | 2  |
+        | Foo | 1  |
+        | Foo | 1  |
+        +-----+----+
         ");
         let metrics = rt.parquet_exec.metrics().unwrap();
 
-        // There are 4 rows pruned in each of batch2, batch3, and
-        // batch4 for a total of 12. batch1 had no pruning as c2 was
-        // filled in as null
+        // batch1 has no `c2`, so its row group is pruned before page index
+        // pruning. There are 4 rows pruned in each of batch2, batch3, and
+        // batch4 for a total of 12.
+        assert_eq!(get_value(&metrics, "row_groups_pruned_statistics"), 1);
         let (page_index_rows_pruned, page_index_rows_matched) =
             get_pruning_metric(&metrics, "page_index_rows_pruned");
         assert_eq!(page_index_rows_pruned, 12);
@@ -1353,7 +1343,7 @@ mod tests {
                 ])),
             ),
             (
-                Some("ns".to_string()),
+                Some(DFTimeUnit::Nanosecond),
                 Arc::new(Int64Array::from(vec![
                     Some(1704141296123456000),
                     Some(1704070800000000000),
@@ -1364,7 +1354,7 @@ mod tests {
                 ])),
             ),
             (
-                Some("us".to_string()),
+                Some(DFTimeUnit::Microsecond),
                 Arc::new(Int64Array::from(vec![
                     Some(1704141296123456),
                     Some(1704070800000000),
@@ -1379,7 +1369,7 @@ mod tests {
         for (time_unit, expected) in time_units_and_expected {
             let parquet_exec = scan_format(
                 &state,
-                &ParquetFormat::default().with_coerce_int96(time_unit.clone()),
+                &ParquetFormat::default().with_coerce_int96(time_unit),
                 Some(schema.clone()),
                 &testdata,
                 filename,
@@ -1428,7 +1418,7 @@ mod tests {
 
         let parquet_exec = scan_format(
             &state,
-            &ParquetFormat::default().with_coerce_int96(Some("us".to_string())),
+            &ParquetFormat::default().with_coerce_int96(Some(DFTimeUnit::Microsecond)),
             None,
             testdata,
             filename,
@@ -1641,9 +1631,8 @@ mod tests {
             ),
         ]);
 
-        let table_schema = TableSchema::new(
-            Arc::clone(&schema),
-            vec![
+        let table_schema = TableSchemaBuilder::from(&schema)
+            .with_table_partition_cols(vec![
                 Arc::new(Field::new("year", DataType::Utf8, false)),
                 Arc::new(Field::new("month", DataType::UInt8, false)),
                 Arc::new(Field::new(
@@ -1654,8 +1643,8 @@ mod tests {
                     ),
                     false,
                 )),
-            ],
-        );
+            ])
+            .build();
         let source = Arc::new(ParquetSource::new(table_schema.clone()));
         let config = FileScanConfigBuilder::new(object_store_url, source)
             .with_file(partitioned_file)
@@ -1703,7 +1692,7 @@ mod tests {
         let state = session_ctx.state();
         let location = Path::from_filesystem_path(".")
             .unwrap()
-            .child("invalid.parquet");
+            .join("invalid.parquet");
 
         let partitioned_file = PartitionedFile::new_from_meta(ObjectMeta {
             location,
@@ -1797,6 +1786,73 @@ mod tests {
             get_pruning_metric(&metrics, "page_index_pages_pruned");
         assert_eq!(page_index_pages_pruned, 3);
         assert_eq!(page_index_pages_matched, 1);
+    }
+
+    #[tokio::test]
+    async fn parquet_page_index_exec_metrics_multiple_predicates() {
+        let c1: ArrayRef =
+            Arc::new(Int32Array::from(vec![Some(1), Some(2), Some(3), Some(4)]));
+        let c2: ArrayRef = Arc::new(Int32Array::from(vec![
+            Some(11),
+            Some(12),
+            Some(13),
+            Some(14),
+        ]));
+        let batch = create_batch(vec![("a", c1), ("b", c2)]);
+
+        // matches the last page
+        let filter = col("a").gt_eq(lit(3)).and(col("b").lt_eq(lit(13)));
+        let rt = RoundTrip::new()
+            .with_predicate(filter)
+            .with_page_index_predicate()
+            .round_trip(vec![batch.clone()])
+            .await;
+        let metrics = rt.parquet_exec.metrics().unwrap();
+
+        let (page_index_rows_pruned, page_index_rows_matched) =
+            get_pruning_metric(&metrics, "page_index_rows_pruned");
+        assert_eq!(page_index_rows_pruned, 2);
+        assert_eq!(page_index_rows_matched, 2);
+        let (page_index_pages_pruned, page_index_pages_matched) =
+            get_pruning_metric(&metrics, "page_index_pages_pruned");
+        assert_eq!(page_index_pages_pruned, 1);
+        assert_eq!(page_index_pages_matched, 1);
+
+        // matches no pages
+        let filter = col("a").gt_eq(lit(3)).and(col("b").lt_eq(lit(12)));
+        let rt = RoundTrip::new()
+            .with_predicate(filter)
+            .with_page_index_predicate()
+            .round_trip(vec![batch.clone()])
+            .await;
+        let metrics = rt.parquet_exec.metrics().unwrap();
+
+        let (page_index_rows_pruned, page_index_rows_matched) =
+            get_pruning_metric(&metrics, "page_index_rows_pruned");
+        assert_eq!(page_index_rows_pruned, 4);
+        assert_eq!(page_index_rows_matched, 0);
+        let (page_index_pages_pruned, page_index_pages_matched) =
+            get_pruning_metric(&metrics, "page_index_pages_pruned");
+        assert_eq!(page_index_pages_pruned, 2);
+        assert_eq!(page_index_pages_matched, 0);
+
+        // matches both pages
+        let filter = col("a").gt_eq(lit(2)).and(col("b").lt_eq(lit(13)));
+        let rt = RoundTrip::new()
+            .with_predicate(filter)
+            .with_page_index_predicate()
+            .round_trip(vec![batch.clone()])
+            .await;
+        let metrics = rt.parquet_exec.metrics().unwrap();
+
+        let (page_index_rows_pruned, page_index_rows_matched) =
+            get_pruning_metric(&metrics, "page_index_rows_pruned");
+        assert_eq!(page_index_rows_pruned, 0);
+        assert_eq!(page_index_rows_matched, 4);
+        let (page_index_pages_pruned, page_index_pages_matched) =
+            get_pruning_metric(&metrics, "page_index_pages_pruned");
+        assert_eq!(page_index_pages_pruned, 0);
+        assert_eq!(page_index_pages_matched, 2);
     }
 
     /// Returns a string array with contents:

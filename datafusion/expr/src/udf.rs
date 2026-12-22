@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`ScalarUDF`]: Scalar User Defined Functions
 
@@ -28,7 +15,7 @@ use arrow::datatypes::{DataType, Field, FieldRef};
 #[cfg(debug_assertions)]
 use datafusion_common::assert_or_internal_err;
 use datafusion_common::config::ConfigOptions;
-use datafusion_common::{ExprSchema, Result, ScalarValue, not_impl_err};
+use datafusion_common::{Result, ScalarValue, not_impl_err};
 use datafusion_expr_common::dyn_eq::{DynEq, DynHash};
 use datafusion_expr_common::interval_arithmetic::Interval;
 use datafusion_expr_common::placement::ExpressionPlacement;
@@ -37,6 +24,25 @@ use std::cmp::Ordering;
 use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+
+/// Describes how a struct-producing UDF's output fields correspond to its
+/// input arguments. This enables the optimizer to propagate orderings
+/// through struct projections (e.g., so that sorting by a struct field
+/// can be recognized as equivalent to sorting by the source column).
+///
+/// See [`ScalarUDFImpl::struct_field_mapping`] for details.
+pub struct StructFieldMapping {
+    /// The UDF used to construct field access expressions on the output.
+    /// For example, the `get_field` UDF for accessing struct fields.
+    pub field_accessor: Arc<ScalarUDF>,
+    /// For each output field: the literal arguments to pass to the
+    /// `field_accessor` UDF (after the base expression), and the index
+    /// of the corresponding input argument that produces the field's value.
+    ///
+    /// For `named_struct('a', col1, 'b', col2)`, this would be:
+    /// `[(["a"], 1), (["b"], 3)]` — field `"a"` comes from arg index 1.
+    pub fields: Vec<(Vec<ScalarValue>, usize)>,
+}
 
 /// Logical representation of a Scalar User Defined Function.
 ///
@@ -67,7 +73,7 @@ pub struct ScalarUDF {
 
 impl PartialEq for ScalarUDF {
     fn eq(&self, other: &Self) -> bool {
-        self.inner.dyn_eq(other.inner.as_any())
+        self.inner.as_ref().dyn_eq(other.inner.as_ref() as &dyn Any)
     }
 }
 
@@ -164,18 +170,6 @@ impl ScalarUDF {
         self.inner.name()
     }
 
-    /// Returns this function's display_name.
-    ///
-    /// See [`ScalarUDFImpl::display_name`] for more details
-    #[deprecated(
-        since = "50.0.0",
-        note = "This method is unused and will be removed in a future release"
-    )]
-    pub fn display_name(&self, args: &[Expr]) -> Result<String> {
-        #[expect(deprecated)]
-        self.inner.display_name(args)
-    }
-
     /// Returns this function's schema_name.
     ///
     /// See [`ScalarUDFImpl::schema_name`] for more details
@@ -188,6 +182,14 @@ impl ScalarUDF {
     /// See [`ScalarUDF::with_aliases`] for more details
     pub fn aliases(&self) -> &[String] {
         self.inner.aliases()
+    }
+
+    /// Returns true if this function always returns NULL when any argument is
+    /// NULL.
+    ///
+    /// See [`ScalarUDFImpl::is_strict`] for more details.
+    pub fn is_strict(&self) -> bool {
+        self.inner.is_strict()
     }
 
     /// Returns this function's [`Signature`] (what input types are accepted).
@@ -217,7 +219,13 @@ impl ScalarUDF {
         self.inner.return_field_from_args(args)
     }
 
-    /// Do the function rewrite
+    /// Returns whether this scalar function should be evaluated during
+    /// constant folding for the specified literal arguments.
+    pub fn should_evaluate_const(&self, args: &[&ScalarValue]) -> bool {
+        self.inner.should_evaluate_const(args)
+    }
+
+    /// Returns this scalar function's simplification result.
     ///
     /// See [`ScalarUDFImpl::simplify`] for more details.
     pub fn simplify(
@@ -226,12 +234,6 @@ impl ScalarUDF {
         info: &SimplifyContext,
     ) -> Result<ExprSimplifyResult> {
         self.inner.simplify(args, info)
-    }
-
-    #[deprecated(since = "50.0.0", note = "Use `return_field_from_args` instead.")]
-    pub fn is_nullable(&self, args: &[Expr], schema: &dyn ExprSchema) -> bool {
-        #[expect(deprecated)]
-        self.inner.is_nullable(args, schema)
     }
 
     /// Return a preimage
@@ -261,7 +263,7 @@ impl ScalarUDF {
             let expected_type = return_field.data_type();
             assert_or_internal_err!(
                 result_data_type == *expected_type,
-                "Function '{}' returned value of type '{:?}' while the following type was promised at planning time and expected: '{:?}'",
+                "Function '{}' returned value of type '{}' while the following type was promised at planning time and expected: '{}'",
                 self.name(),
                 result_data_type,
                 expected_type
@@ -305,6 +307,14 @@ impl ScalarUDF {
         self.inner.evaluate_bounds(inputs)
     }
 
+    /// See [`ScalarUDFImpl::struct_field_mapping`] for more details.
+    pub fn struct_field_mapping(
+        &self,
+        literal_args: &[Option<ScalarValue>],
+    ) -> Option<StructFieldMapping> {
+        self.inner.struct_field_mapping(literal_args)
+    }
+
     /// Updates bounds for child expressions, given a known interval for this
     /// function. This is used to propagate constraints down through an expression
     /// tree.
@@ -341,8 +351,23 @@ impl ScalarUDF {
         self.inner.output_ordering(inputs)
     }
 
+    /// See [`ScalarUDFImpl::supports_range_key_locality_analysis`] for more details.
+    pub fn supports_range_key_locality_analysis(
+        &self,
+        argument_types: &[DataType],
+        literal_arguments: &[Option<&ScalarValue>],
+    ) -> bool {
+        self.inner
+            .supports_range_key_locality_analysis(argument_types, literal_arguments)
+    }
+
     pub fn preserves_lex_ordering(&self, inputs: &[ExprProperties]) -> Result<bool> {
         self.inner.preserves_lex_ordering(inputs)
+    }
+
+    /// See [`ScalarUDFImpl::strictly_order_preserving`] for more details.
+    pub fn strictly_order_preserving(&self, inputs: &[ExprProperties]) -> Result<bool> {
+        self.inner.strictly_order_preserving(inputs)
     }
 
     /// See [`ScalarUDFImpl::coerce_types`] for more details.
@@ -360,7 +385,7 @@ impl ScalarUDF {
 
     /// Return true if this function is an async function
     pub fn as_async(&self) -> Option<&AsyncScalarUDF> {
-        self.inner().as_any().downcast_ref::<AsyncScalarUDF>()
+        self.inner().downcast_ref::<AsyncScalarUDF>()
     }
 
     /// Returns placement information for this function.
@@ -471,7 +496,6 @@ pub struct ReturnFieldArgs<'a> {
 ///
 /// /// Implement the ScalarUDFImpl trait for AddOne
 /// impl ScalarUDFImpl for AddOne {
-///    fn as_any(&self) -> &dyn Any { self }
 ///    fn name(&self) -> &str { "add_one" }
 ///    fn signature(&self) -> &Signature { &self.signature }
 ///    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
@@ -495,10 +519,7 @@ pub struct ReturnFieldArgs<'a> {
 /// // Call the function `add_one(col)`
 /// let expr = add_one.call(vec![col("a")]);
 /// ```
-pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync {
-    /// Returns this object as an [`Any`] trait object
-    fn as_any(&self) -> &dyn Any;
-
+pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
     /// Returns this function's name
     fn name(&self) -> &str;
 
@@ -515,31 +536,20 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync {
         &[]
     }
 
-    /// Returns the user-defined display name of function, given the arguments
-    ///
-    /// This can be used to customize the output column name generated by this
-    /// function.
-    ///
-    /// Defaults to `name(args[0], args[1], ...)`
-    #[deprecated(
-        since = "50.0.0",
-        note = "This method is unused and will be removed in a future release"
-    )]
-    fn display_name(&self, args: &[Expr]) -> Result<String> {
-        let names: Vec<String> = args.iter().map(ToString::to_string).collect();
-        // TODO: join with ", " to standardize the formatting of Vec<Expr>, <https://github.com/apache/datafusion/issues/10364>
-        Ok(format!("{}({})", self.name(), names.join(",")))
-    }
-
     /// Returns the name of the column this expression would create
     ///
     /// See [`Expr::schema_name`] for details
     fn schema_name(&self, args: &[Expr]) -> Result<String> {
-        Ok(format!(
-            "{}({})",
-            self.name(),
-            schema_name_from_exprs_comma_separated_without_space(args)?
-        ))
+        /// Use an inner function to avoid code duplication over all
+        /// generic callsites as the body is the same.
+        fn inner(name: &str, args: &[Expr]) -> Result<String> {
+            Ok(format!(
+                "{}({})",
+                name,
+                schema_name_from_exprs_comma_separated_without_space(args)?
+            ))
+        }
+        inner(self.name(), args)
     }
 
     /// Returns a [`Signature`] describing the argument types for which this
@@ -564,7 +574,7 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync {
     ///
     /// If you provide an implementation for [`Self::return_field_from_args`],
     /// DataFusion will not call `return_type` (this function). While it is
-    /// valid to to put [`unimplemented!()`] or [`unreachable!()`], it is
+    /// valid to put [`unimplemented!()`] or [`unreachable!()`], it is
     /// recommended to return [`DataFusionError::Internal`] instead, which
     /// reduces the severity of symptoms if bugs occur (an error rather than a
     /// panic).
@@ -652,22 +662,28 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync {
     /// logical input even if the input is simplified (e.g. it must return the same
     /// value for `('foo' | 'bar')` as it does for ('foobar').
     fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<FieldRef> {
-        let data_types = args
-            .arg_fields
-            .iter()
-            .map(|f| f.data_type())
-            .cloned()
-            .collect::<Vec<_>>();
+        /// Use an inner function to avoid code duplication over all
+        /// generic callsites as the body is the same.
+        fn arg_fields_to_data_types(arg_fields: &[FieldRef]) -> Vec<DataType> {
+            arg_fields.iter().map(|f| f.data_type().clone()).collect()
+        }
+        let data_types = arg_fields_to_data_types(args.arg_fields);
         let return_type = self.return_type(&data_types)?;
         Ok(Arc::new(Field::new(self.name(), return_type, true)))
     }
 
-    #[deprecated(
-        since = "45.0.0",
-        note = "Use `return_field_from_args` instead. if you use `is_nullable` that returns non-nullable with `return_type`, you would need to switch to `return_field_from_args`, you might have error"
-    )]
-    fn is_nullable(&self, _args: &[Expr], _schema: &dyn ExprSchema) -> bool {
-        true
+    /// Returns true if this function always returns NULL when any argument is
+    /// NULL.
+    ///
+    /// Strict functions are NULL-propagating: if any argument evaluates to
+    /// NULL, the function result is guaranteed to be NULL. Optimizer rules can
+    /// use this property when reasoning about expression nullability and
+    /// null-rejecting filters.
+    ///
+    /// Defaults to `false` because user-defined functions may choose to accept
+    /// NULL inputs and produce non-NULL results.
+    fn is_strict(&self) -> bool {
+        false
     }
 
     /// Invoke the function returning the appropriate result.
@@ -681,6 +697,17 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync {
     /// [`ColumnarValue::values_to_arrays`] can be used to convert the arguments
     /// to arrays, which will likely be simpler code, but be slower.
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue>;
+
+    /// Returns whether this function should be evaluated during constant
+    /// folding for the specified literal arguments.
+    ///
+    /// Implementations can return `false` when evaluation is valid but may be
+    /// too expensive for planning. The expression is then preserved for
+    /// runtime evaluation. The default preserves the existing behavior of
+    /// evaluating immutable functions with literal arguments.
+    fn should_evaluate_const(&self, _args: &[&ScalarValue]) -> bool {
+        true
+    }
 
     /// Optionally apply per-UDF simplification / rewrite rules.
     ///
@@ -874,6 +901,22 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync {
     ///
     /// If the function is `ABS(a)`, and the input interval is `a: [-3, 2]`,
     /// then the output interval would be `[0, 3]`.
+    ///
+    /// # Output type
+    ///
+    /// The default implementation returns an unbounded [`DataType::Null`]
+    /// interval because the output type cannot be inferred from input intervals
+    /// alone. During physical property analysis, `ScalarFunctionExpr` uses its
+    /// resolved return type to replace any unbounded [`DataType::Null`]
+    /// interval returned here with a typed unbounded interval when supported,
+    /// including intervals returned by overrides. If the resolved type is not
+    /// supported by [`Interval::make_unbounded`], the original interval is kept.
+    /// UDFs need not override this method solely to preserve their output type
+    /// for that analysis.
+    ///
+    /// Override this method to provide more precise bounds. All intervals other
+    /// than an unbounded [`DataType::Null`] interval are preserved. The fallback
+    /// does not apply to direct calls to `PhysicalExpr::evaluate_bounds`.
     fn evaluate_bounds(&self, _input: &[&Interval]) -> Result<Interval> {
         // We cannot assume the input datatype is the same of output type.
         Interval::make_unbounded(&DataType::Null)
@@ -917,26 +960,70 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync {
             return Ok(SortProperties::Unordered);
         }
 
-        let Some(first_order) = inputs.first().map(|p| &p.sort_properties) else {
-            return Ok(SortProperties::Singleton);
-        };
+        /// Use an inner function to avoid code duplication over all
+        /// generic callsites as the body is the same.
+        fn inner(inputs: &[ExprProperties]) -> SortProperties {
+            let Some(first_order) = inputs.first().map(|p| &p.sort_properties) else {
+                return SortProperties::Singleton;
+            };
 
-        if inputs
-            .iter()
-            .skip(1)
-            .all(|input| &input.sort_properties == first_order)
-        {
-            Ok(*first_order)
-        } else {
-            Ok(SortProperties::Unordered)
+            if inputs
+                .iter()
+                .skip(1)
+                .all(|input| &input.sort_properties == first_order)
+            {
+                *first_order
+            } else {
+                SortProperties::Unordered
+            }
         }
+        Ok(inner(inputs))
+    }
+
+    /// Returns whether this function has been audited for range-key locality
+    /// analysis with these argument types and literal values.
+    ///
+    /// Range-boundary analysis has subtle correctness requirements, so the
+    /// policy is default-deny. Functions may opt in only after individual audit.
+    /// At minimum, an opted-in combination must:
+    ///
+    /// - have same-direction [`SortProperties::Ordered`] metadata over the
+    ///   admitted non-null domain when all other inputs are singleton;
+    /// - preserve nullness exactly, so successful evaluation returns null if and
+    ///   only if the range input is null.
+    ///
+    /// Callers may then prove key locality by evaluating values on both sides of
+    /// each concrete range split. Ordered metadata alone is insufficient because
+    /// a non-strict transform can collapse a split boundary.
+    ///
+    /// This does not claim a concrete partition layout or cross-input
+    /// co-partitioning compatibility. Boundary evaluation errors cause the
+    /// analysis to return `false`. This capability is not transported across FFI.
+    ///
+    /// `literal_arguments` has one entry per argument. `None` means the argument
+    /// is not a literal; `Some(value)` supplies its value, which may itself be
+    /// NULL. Non-literal expressions are not evaluated to obtain these values.
+    fn supports_range_key_locality_analysis(
+        &self,
+        _argument_types: &[DataType],
+        _literal_arguments: &[Option<&ScalarValue>],
+    ) -> bool {
+        false
     }
 
     /// Returns true if the function preserves lexicographical ordering based on
     /// the input ordering.
     ///
-    /// For example, `concat(a || b)` preserves lexicographical ordering, but `abs(a)` does not.
+    /// See [`ExprProperties::preserves_lex_ordering`] for more details
     fn preserves_lex_ordering(&self, _inputs: &[ExprProperties]) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Returns true if the function is strictly order-preserving with respect
+    /// to its `Ordered` inputs, i.e. `a.cmp(b) == f(a).cmp(f(b))`.
+    ///
+    /// See [`ExprProperties::strictly_order_preserving`] for more details
+    fn strictly_order_preserving(&self, _inputs: &[ExprProperties]) -> Result<bool> {
         Ok(false)
     }
 
@@ -962,7 +1049,31 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync {
     /// A Vec the same length as `arg_types`. DataFusion will `CAST` the function call
     /// arguments to these specific types.
     fn coerce_types(&self, _arg_types: &[DataType]) -> Result<Vec<DataType>> {
-        not_impl_err!("Function {} does not implement coerce_types", self.name())
+        /// Use an inner function to avoid code duplication over all
+        /// generic callsites as the body is the same.
+        fn inner(name: &str) -> Result<Vec<DataType>> {
+            not_impl_err!("Function {name} does not implement coerce_types")
+        }
+        inner(self.name())
+    }
+
+    /// For struct-producing functions, return how output fields map to input
+    /// arguments. This enables the optimizer to propagate orderings through
+    /// struct projections.
+    ///
+    /// `literal_args[i]` is `Some(value)` if argument `i` is a known literal,
+    /// allowing extraction of field names from arguments like
+    /// `named_struct('field_name', value, ...)`.
+    ///
+    /// For example, `named_struct('a', col1, 'b', col2)` would return a
+    /// mapping indicating that output field `'a'` (accessed via
+    /// `get_field(output, 'a')`) corresponds to input argument `col1` at
+    /// index 1, and field `'b'` corresponds to `col2` at index 3.
+    fn struct_field_mapping(
+        &self,
+        _literal_args: &[Option<ScalarValue>],
+    ) -> Option<StructFieldMapping> {
+        None
     }
 
     /// Returns the documentation for this Scalar UDF.
@@ -973,18 +1084,47 @@ pub trait ScalarUDFImpl: Debug + DynEq + DynHash + Send + Sync {
         None
     }
 
-    /// Returns placement information for this function.
+    /// Returns where in the plan this expression is best evaluated. See
+    /// [`ExpressionPlacement`]. `args` holds the placement of each argument.
     ///
-    /// This is used by optimizers to make decisions about expression placement,
-    /// such as whether to push expressions down through projections.
-    ///
-    /// The default implementation returns [`ExpressionPlacement::KeepInPlace`],
-    /// meaning the expression should be kept where it is in the plan.
-    ///
-    /// Override this method to indicate that the function can be pushed down
-    /// closer to the data source.
+    /// The default implementation returns [`ExpressionPlacement::KeepInPlace`].
     fn placement(&self, _args: &[ExpressionPlacement]) -> ExpressionPlacement {
         ExpressionPlacement::KeepInPlace
+    }
+
+    /// Mask of argument positions whose element metadata contributes to the
+    /// output of an [`ArraySignature`](crate::TypeSignature::ArraySignature)
+    /// function, or `None` to use the default `ArraySignature` element type
+    /// resolution without metadata reconciliation.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy]
+    /// for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    fn array_value_arguments(&self) -> Option<&[bool]> {
+        None
+    }
+}
+
+impl dyn ScalarUDFImpl {
+    /// Returns `true` if the implementation is of type `T`.
+    ///
+    /// Works correctly when called on `Arc<dyn ScalarUDFImpl>` via auto-deref.
+    pub fn is<T: ScalarUDFImpl>(&self) -> bool {
+        (self as &dyn Any).is::<T>()
+    }
+
+    /// Attempts to downcast to a concrete type `T`, returning `None` if the
+    /// implementation is not of that type.
+    ///
+    /// Works correctly when called on `Arc<dyn ScalarUDFImpl>` via auto-deref,
+    /// unlike `(&arc as &dyn Any).downcast_ref::<T>()` which would attempt to
+    /// downcast the `Arc` itself.
+    pub fn downcast_ref<T: ScalarUDFImpl>(&self) -> Option<&T> {
+        (self as &dyn Any).downcast_ref()
     }
 }
 
@@ -1012,17 +1152,8 @@ impl AliasedScalarUDFImpl {
 
 #[warn(clippy::missing_trait_methods)] // Delegates, so it should implement every single trait method
 impl ScalarUDFImpl for AliasedScalarUDFImpl {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn name(&self) -> &str {
         self.inner.name()
-    }
-
-    fn display_name(&self, args: &[Expr]) -> Result<String> {
-        #[expect(deprecated)]
-        self.inner.display_name(args)
     }
 
     fn schema_name(&self, args: &[Expr]) -> Result<String> {
@@ -1041,13 +1172,16 @@ impl ScalarUDFImpl for AliasedScalarUDFImpl {
         self.inner.return_field_from_args(args)
     }
 
-    fn is_nullable(&self, args: &[Expr], schema: &dyn ExprSchema) -> bool {
-        #[expect(deprecated)]
-        self.inner.is_nullable(args, schema)
+    fn is_strict(&self) -> bool {
+        self.inner.is_strict()
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         self.inner.invoke_with_args(args)
+    }
+
+    fn should_evaluate_const(&self, args: &[&ScalarValue]) -> bool {
+        self.inner.should_evaluate_const(args)
     }
 
     fn with_updated_config(&self, _config: &ConfigOptions) -> Option<ScalarUDF> {
@@ -1098,12 +1232,32 @@ impl ScalarUDFImpl for AliasedScalarUDFImpl {
         self.inner.propagate_constraints(interval, inputs)
     }
 
+    fn struct_field_mapping(
+        &self,
+        literal_args: &[Option<ScalarValue>],
+    ) -> Option<StructFieldMapping> {
+        self.inner.struct_field_mapping(literal_args)
+    }
+
     fn output_ordering(&self, inputs: &[ExprProperties]) -> Result<SortProperties> {
         self.inner.output_ordering(inputs)
     }
 
+    fn supports_range_key_locality_analysis(
+        &self,
+        argument_types: &[DataType],
+        literal_arguments: &[Option<&ScalarValue>],
+    ) -> bool {
+        self.inner
+            .supports_range_key_locality_analysis(argument_types, literal_arguments)
+    }
+
     fn preserves_lex_ordering(&self, inputs: &[ExprProperties]) -> Result<bool> {
         self.inner.preserves_lex_ordering(inputs)
+    }
+
+    fn strictly_order_preserving(&self, inputs: &[ExprProperties]) -> Result<bool> {
+        self.inner.strictly_order_preserving(inputs)
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
@@ -1116,6 +1270,10 @@ impl ScalarUDFImpl for AliasedScalarUDFImpl {
 
     fn placement(&self, args: &[ExpressionPlacement]) -> ExpressionPlacement {
         self.inner.placement(args)
+    }
+
+    fn array_value_arguments(&self) -> Option<&[bool]> {
+        self.inner.array_value_arguments()
     }
 }
 
@@ -1132,10 +1290,6 @@ mod tests {
         signature: Signature,
     }
     impl ScalarUDFImpl for TestScalarUDFImpl {
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-
         fn name(&self) -> &str {
             self.name
         }
@@ -1182,6 +1336,15 @@ mod tests {
         assert_ne!(b, o);
         assert_ne!(hash(&b), hash(&o)); // hash can collide for different values but does not collide in this test
         assert_eq!(b.partial_cmp(&o), Some(Ordering::Less));
+    }
+
+    #[test]
+    fn range_key_locality_analysis_is_disabled_by_default() {
+        let function = test_func("range_function", "a");
+        assert!(!function.supports_range_key_locality_analysis(
+            &[DataType::Int64],
+            &[Some(&ScalarValue::Int64(Some(1)))],
+        ));
     }
 
     fn test_func(name: &'static str, parameter: &'static str) -> ScalarUDF {

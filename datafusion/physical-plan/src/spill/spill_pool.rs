@@ -1,22 +1,10 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use futures::{Stream, StreamExt};
 use std::collections::VecDeque;
+use std::mem;
 use std::sync::Arc;
 use std::task::Waker;
 
@@ -25,8 +13,7 @@ use parking_lot::Mutex;
 use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
 use datafusion_common::Result;
-use datafusion_execution::disk_manager::RefCountedTempFile;
-use datafusion_execution::{RecordBatchStream, SendableRecordBatchStream};
+use datafusion_execution::{RecordBatchStream, SendableRecordBatchStream, SpillFile};
 
 use super::in_progress_spill_file::InProgressSpillFile;
 use super::spill_manager::SpillManager;
@@ -48,30 +35,34 @@ use super::spill_manager::SpillManager;
 /// **Lock ordering discipline**: Never hold both locks simultaneously to prevent deadlock.
 /// Always: acquire outer lock → release outer lock → acquire inner lock (if needed).
 struct SpillPoolShared {
-    /// Queue of ALL files (including the current write file if it exists).
-    /// Readers always read from the front of this queue (FIFO).
-    /// Each file has its own lock to enable concurrent reader/writer access.
-    files: VecDeque<Arc<Mutex<ActiveSpillFileShared>>>,
+    /// Files created by writers that the reader has not picked up yet, in creation
+    /// order. The reader moves them into its own list on every poll (see
+    /// [`SpillPoolReader`]), so this queue only ever holds files the reader has not
+    /// seen. Each file has its own lock to enable concurrent reader/writer access.
+    new_files: VecDeque<Arc<Mutex<ActiveSpillFileShared>>>,
     /// SpillManager for creating files and tracking metrics
     spill_manager: Arc<SpillManager>,
     /// Pool-level waker to notify when new files are available (single reader)
     waker: Option<Waker>,
-    /// Whether the writer has been dropped (no more files will be added)
-    writer_dropped: bool,
-    /// Writer's reference to the current file (shared by all cloned writers).
-    /// Has its own lock to allow I/O without blocking queue access.
-    current_write_file: Option<Arc<Mutex<ActiveSpillFileShared>>>,
+    /// FIFO queue of open write files. The queue may contain multiple items when multiple
+    /// writers concurrently write to the pool.
+    /// Each write file has its own lock to allow I/O without blocking queue access.
+    open_write_files: VecDeque<Arc<Mutex<ActiveSpillFileShared>>>,
+    /// Number of `SpillPoolWriter` instances that have not been dropped yet. As long as this value
+    /// is greater than zero, readers should assume batches may still be pushed. This prevents
+    /// premature EOF signaling.
+    remaining_writer_count: usize,
 }
 
 impl SpillPoolShared {
     /// Creates a new shared pool state
     fn new(spill_manager: Arc<SpillManager>) -> Self {
         Self {
-            files: VecDeque::new(),
+            new_files: VecDeque::new(),
             spill_manager,
             waker: None,
-            writer_dropped: false,
-            current_write_file: None,
+            open_write_files: VecDeque::new(),
+            remaining_writer_count: 1,
         }
     }
 
@@ -88,17 +79,101 @@ impl SpillPoolShared {
     }
 }
 
-/// Writer for a spill pool. Provides coordinated write access with FIFO semantics.
+/// Writer for a spill pool that can be cloned to produce additional writers.
 ///
-/// Created by [`channel`]. See that function for architecture diagrams and usage examples.
-///
-/// The writer is `Clone`, allowing multiple writers to coordinate on the same pool.
-/// All clones share the same current write file and coordinate file rotation.
-/// The writer automatically manages file rotation based on the `max_file_size_bytes`
-/// configured in [`channel`]. When the last writer clone is dropped, it finalizes the
-/// current file so readers can access all written data.
-#[derive(Clone)]
+/// Created by [`mpsc_channel`]. See that function for architecture diagrams and usage
+/// examples.
 pub struct SpillPoolWriter {
+    /// The underlying shared writer. Kept private and never cloned, so this pool always has
+    /// exactly one writer.
+    inner: SpillPoolSink,
+}
+
+impl SpillPoolWriter {
+    /// Spills a batch to the pool, rotating files when necessary.
+    ///
+    /// See [`mpsc_channel`] for the rotation semantics.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if disk I/O fails or disk quota is exceeded.
+    pub fn push_batch(&self, batch: &RecordBatch) -> Result<()> {
+        self.inner.push_batch(batch)
+    }
+}
+
+impl SpillPoolWriter {
+    /// Returns a new sink that can be used to spill batches to the pool.
+    ///
+    /// As an alternative to this function, it is also possible to clone the writer. The benefit
+    /// of this method is that the output type matches the type used by [`spsc_channel`]. This
+    /// enables cost-free abstraction for producers over SPSC and MPSC channels.
+    pub fn new_sink(&self) -> SpillPoolSink {
+        // Increment `remaining_writer_count`. The corresponding decrement is done in the `Drop`
+        // implementation of `SpillPoolWriter`.
+        self.inner.shared.lock().remaining_writer_count += 1;
+        SpillPoolSink {
+            max_file_size_bytes: self.inner.max_file_size_bytes,
+            shared: Arc::clone(&self.inner.shared),
+        }
+    }
+}
+
+impl Clone for SpillPoolWriter {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.new_sink(),
+        }
+    }
+}
+
+impl Drop for SpillPoolSink {
+    fn drop(&mut self) {
+        let mut shared = self.shared.lock();
+
+        shared.remaining_writer_count -= 1;
+        let is_last_writer = shared.remaining_writer_count == 0;
+
+        if !is_last_writer {
+            // Other writer clones are still active; do not finalize or
+            // signal EOF to readers.
+            return;
+        }
+
+        // Finalize any spill files that were not finished yet
+        if !shared.open_write_files.is_empty() {
+            let files = mem::take(&mut shared.open_write_files);
+            drop(shared);
+
+            for file in files {
+                let mut file_shared = file.lock();
+
+                // Finish the current writer if it exists
+                if let Some(mut writer) = file_shared.writer.take() {
+                    // Ignore errors on drop - we're in destructor
+                    let _ = writer.finish();
+                }
+
+                // Mark as finished so readers know not to wait for more data
+                file_shared.writer_finished = true;
+
+                // Wake reader waiting on this file (it's now finished)
+                file_shared.wake();
+                drop(file_shared);
+            }
+
+            shared = self.shared.lock();
+        }
+
+        // Wake pool-level readers
+        shared.wake();
+    }
+}
+
+/// Single writer for a spill pool that cannot be cloned.
+///
+/// Created by [`spsc_channel`] and [`SpillPoolWriter::new_sink`].
+pub struct SpillPoolSink {
     /// Maximum size in bytes before rotating to a new file.
     /// Typically set from configuration `datafusion.execution.max_spill_file_size_bytes`.
     max_file_size_bytes: usize,
@@ -106,40 +181,10 @@ pub struct SpillPoolWriter {
     shared: Arc<Mutex<SpillPoolShared>>,
 }
 
-impl SpillPoolWriter {
+impl SpillPoolSink {
     /// Spills a batch to the pool, rotating files when necessary.
     ///
-    /// If the current file would exceed `max_file_size_bytes` after adding
-    /// this batch, the file is finalized and a new one is started.
-    ///
-    /// See [`channel`] for overall architecture and examples.
-    ///
-    /// # File Rotation Logic
-    ///
-    /// ```text
-    /// push_batch()
-    ///      │
-    ///      ▼
-    /// Current file exists?
-    ///      │
-    ///      ├─ No ──▶ Create new file ──▶ Add to shared queue
-    ///      │                               Wake readers
-    ///      ▼
-    /// Write batch to current file
-    ///      │
-    ///      ▼
-    /// estimated_size > max_file_size_bytes?
-    ///      │
-    ///      ├─ No ──▶ Keep current file for next batch
-    ///      │
-    ///      ▼
-    /// Yes: finish() current file
-    ///      Mark writer_finished = true
-    ///      Wake readers
-    ///      │
-    ///      ▼
-    /// Next push_batch() creates new file
-    /// ```
+    /// See [`spsc_channel`] for overall architecture and examples.
     ///
     /// # Errors
     ///
@@ -155,15 +200,19 @@ impl SpillPoolWriter {
         // Fine-grained locking: Lock shared state briefly for queue access
         let mut shared = self.shared.lock();
 
-        // Create new file if we don't have one yet
-        if shared.current_write_file.is_none() {
+        // Create new file if there is none available to append to
+        let write_file = if !shared.open_write_files.is_empty() {
+            shared.open_write_files.pop_front().unwrap()
+        } else {
             let spill_manager = Arc::clone(&shared.spill_manager);
             // Release shared lock before disk I/O (fine-grained locking)
             drop(shared);
 
             let writer = spill_manager.create_in_progress_file("SpillPool")?;
             // Clone the file so readers can access it immediately
-            let file = writer.file().expect("InProgressSpillFile should always have a file when it is first created").clone();
+            let file = Arc::clone(writer.file().expect(
+                "InProgressSpillFile should always have a file when it is first created",
+            ));
 
             let file_shared = Arc::new(Mutex::new(ActiveSpillFileShared {
                 writer: Some(writer),
@@ -176,97 +225,63 @@ impl SpillPoolWriter {
 
             // Re-acquire lock and push to shared queue
             shared = self.shared.lock();
-            shared.files.push_back(Arc::clone(&file_shared));
-            shared.current_write_file = Some(file_shared);
+            shared.new_files.push_back(Arc::clone(&file_shared));
             shared.wake(); // Wake readers waiting for new files
-        }
+            file_shared
+        };
 
-        let current_write_file = shared.current_write_file.take();
         // Release shared lock before file I/O (fine-grained locking)
         // This allows readers to access the queue while we do disk I/O
         drop(shared);
 
         // Write batch to current file - lock only the specific file
-        if let Some(current_file) = current_write_file {
-            // Now lock just this file for I/O (separate from shared lock)
-            let mut file_shared = current_file.lock();
+        let mut file_shared = write_file.lock();
 
-            // Append the batch
-            if let Some(ref mut writer) = file_shared.writer {
-                writer.append_batch(batch)?;
-                file_shared.batches_written += 1;
-                file_shared.estimated_size += batch_size;
+        // Append the batch
+        if let Some(ref mut writer) = file_shared.writer {
+            writer.append_batch(batch)?;
+            // make sure we flush the writer for readers
+            writer.flush()?;
+            file_shared.batches_written += 1;
+            file_shared.estimated_size += batch_size;
+        }
+
+        // Wake reader waiting on this specific file
+        file_shared.wake();
+
+        let max_file_size_reached = file_shared.estimated_size > self.max_file_size_bytes;
+
+        if max_file_size_reached {
+            // Finish the IPC writer
+            if let Some(mut writer) = file_shared.writer.take() {
+                writer.finish()?;
             }
-
-            // Wake reader waiting on this specific file
+            // Mark as finished so readers know not to wait for more data
+            file_shared.writer_finished = true;
+            // Wake reader waiting on this file (it's now finished)
             file_shared.wake();
 
-            // Check if we need to rotate
-            let needs_rotation = file_shared.estimated_size > self.max_file_size_bytes;
-
-            if needs_rotation {
-                // Finish the IPC writer
-                if let Some(mut writer) = file_shared.writer.take() {
-                    writer.finish()?;
-                }
-                // Mark as finished so readers know not to wait for more data
-                file_shared.writer_finished = true;
-                // Wake reader waiting on this file (it's now finished)
-                file_shared.wake();
-                // Don't put back current_write_file - let it rotate
-            } else {
-                // Release file lock
-                drop(file_shared);
-                // Put back the current file for further writing
-                let mut shared = self.shared.lock();
-                shared.current_write_file = Some(current_file);
-            }
+            // Don't place `write_file` back in the `open_write_files` queue so we don't
+            // try writing to it again
+        } else {
+            // Release file lock
+            drop(file_shared);
+            // Put back the current file for further writing
+            let mut shared = self.shared.lock();
+            shared.open_write_files.push_back(write_file);
         }
 
         Ok(())
     }
 }
 
-impl Drop for SpillPoolWriter {
-    fn drop(&mut self) {
-        let mut shared = self.shared.lock();
-
-        // Finalize the current file when the last writer is dropped
-        if let Some(current_file) = shared.current_write_file.take() {
-            // Release shared lock before locking file
-            drop(shared);
-
-            let mut file_shared = current_file.lock();
-
-            // Finish the current writer if it exists
-            if let Some(mut writer) = file_shared.writer.take() {
-                // Ignore errors on drop - we're in destructor
-                let _ = writer.finish();
-            }
-
-            // Mark as finished so readers know not to wait for more data
-            file_shared.writer_finished = true;
-
-            // Wake reader waiting on this file (it's now finished)
-            file_shared.wake();
-
-            drop(file_shared);
-            shared = self.shared.lock();
-        }
-
-        // Mark writer as dropped and wake pool-level readers
-        shared.writer_dropped = true;
-        shared.wake();
-    }
-}
-
-/// Creates a paired writer and reader for a spill pool with MPSC (multi-producer, single-consumer)
-/// semantics.
+/// Creates a paired writer and reader for a spill pool with SPSC (single-producer,
+/// single-consumer) semantics and strict FIFO ordering.
 ///
-/// This is the recommended way to create a spill pool. The writer is `Clone`, allowing
-/// multiple producers to coordinate writes to the same pool. The reader can consume batches
-/// in FIFO order. The reader can start reading immediately after a writer appends a batch
-/// to the spill file, without waiting for the file to be sealed, while writers continue to
+/// If you need a spill pool that supports several producers, use [`mpsc_channel`] instead.
+///
+/// The reader can start reading immediately after the writer appends a batch
+/// to the spill file, without waiting for the file to be sealed, while the writer continues to
 /// write more data.
 ///
 /// Internally this coordinates rotating spill files based on size limits, and
@@ -293,18 +308,18 @@ impl Drop for SpillPoolWriter {
 /// │  Writer Side              Shared State              Reader Side         │
 /// │  ───────────              ────────────              ───────────         │
 /// │                                                                         │
-/// │  SpillPoolWriter    ┌────────────────────┐    SpillPoolReader           │
+/// │  SpillPoolSink      ┌────────────────────┐    RecordBatchStream         │
 /// │       │             │  VecDeque<File>    │          │                   │
 /// │       │             │  ┌────┐┌────┐      │          │                   │
 /// │  push_batch()       │  │ F1 ││ F2 │ ...  │      next().await            │
 /// │       │             │  └────┘└────┘      │          │                   │
-/// │       ▼             │   (FIFO order)     │          ▼                   │
+/// │       ▼             │                    │          ▼                   │
 /// │  ┌─────────┐        │                    │    ┌──────────┐              │
 /// │  │Current  │───────▶│ Coordination:      │◀───│ Current  │              │
 /// │  │Write    │        │ - Wakers           │    │ Read     │              │
 /// │  │File     │        │ - Batch counts     │    │ File     │              │
 /// │  └─────────┘        │ - Writer status    │    └──────────┘              │
-/// │       │             └────────────────────┘          │                   │
+/// │       │             └────────────────────┘           │                  │
 /// │       │                                              │                  │
 /// │  Size > limit?                                Read all batches?         │
 /// │       │                                              │                  │
@@ -312,7 +327,7 @@ impl Drop for SpillPoolWriter {
 /// │  Rotate to new file                            Pop from queue           │
 /// └─────────────────────────────────────────────────────────────────────────┘
 ///
-/// Writer produces → Shared FIFO queue → Reader consumes
+/// Writer produces → Shared queue → Reader consumes
 /// ```
 ///
 /// # File State Machine
@@ -355,7 +370,7 @@ impl Drop for SpillPoolWriter {
 ///
 /// # Returns
 ///
-/// A tuple of `(SpillPoolWriter, SendableRecordBatchStream)` that share the same
+/// A tuple of `(SpillPoolSink, SendableRecordBatchStream)` that share the same
 /// underlying pool. The reader is returned as a stream for immediate use with
 /// async stream combinators.
 ///
@@ -382,7 +397,7 @@ impl Drop for SpillPoolWriter {
 /// # let spill_manager = Arc::new(SpillManager::new(env, metrics, schema.clone()));
 /// #
 /// // Create channel with 1MB file size limit
-/// let (writer, mut reader) = spill_pool::channel(1024 * 1024, spill_manager);
+/// let (writer, mut reader) = spill_pool::spsc_channel(1024 * 1024, spill_manager);
 ///
 /// // Spawn writer and reader concurrently; writer wakes reader via wakers
 /// let writer_task = tokio::spawn(async move {
@@ -431,14 +446,14 @@ impl Drop for SpillPoolWriter {
 /// If instead we use file rotation, and as long as the readers can keep up with the writer,
 /// then we can ensure that once a file is fully read by all readers it can be deleted,
 /// thus bounding the maximum disk usage to roughly `max_file_size_bytes`.
-pub fn channel(
+pub fn spsc_channel(
     max_file_size_bytes: usize,
     spill_manager: Arc<SpillManager>,
-) -> (SpillPoolWriter, SendableRecordBatchStream) {
+) -> (SpillPoolSink, SendableRecordBatchStream) {
     let schema = Arc::clone(spill_manager.schema());
     let shared = Arc::new(Mutex::new(SpillPoolShared::new(spill_manager)));
 
-    let writer = SpillPoolWriter {
+    let writer = SpillPoolSink {
         max_file_size_bytes,
         shared: Arc::clone(&shared),
     };
@@ -448,6 +463,51 @@ pub fn channel(
     (writer, Box::pin(reader))
 }
 
+/// Alias for [`mpsc_channel`].
+#[deprecated(since = "55.0.0", note = "Use mpsc_channel instead")]
+pub fn channel(
+    max_file_size_bytes: usize,
+    spill_manager: Arc<SpillManager>,
+) -> (SpillPoolWriter, SendableRecordBatchStream) {
+    mpsc_channel(max_file_size_bytes, spill_manager)
+}
+
+/// Creates a paired writer and reader for a spill pool with MPSC (multi-producer,
+/// single-consumer) semantics. See [`spsc_channel`] for the general architecture description
+/// of the spill pool.
+///
+/// Additional writers can be created by cloning the returned [`SpillPoolWriter`].
+///
+/// In contrast to [`spsc_channel`], this implementation provides no guarantees regarding
+/// the read order of the returned [`SendableRecordBatchStream`].
+///
+/// If you need strict end-to-end FIFO (a single writer whose batches are read back in exact
+/// write order), use [`spsc_channel`] instead.
+///
+/// # File Management
+///
+/// The shared channel uses the same size-based rotation trigger as the [single producer channel](spsc_channel).
+/// All writers share the same pool of write files and coordinate file rotation. The number of open
+/// files is kept as small as possible. When more writes occur concurrently than there are open write
+/// files an additional file will be opened to write to. This prevents multiple writers from blocking
+/// each other.
+///
+/// When the last writer clone is dropped, it finalizes any remaining open write files so that all
+/// written data can be accessed by the reader.
+///
+/// # Returns
+///
+/// A tuple of `(SpillPoolWriter, SendableRecordBatchStream)` that share the same
+/// underlying pool. The reader is returned as a stream for immediate use with
+/// async stream combinators. The writer can be cloned to create additional writers.
+pub fn mpsc_channel(
+    max_file_size_bytes: usize,
+    spill_manager: Arc<SpillManager>,
+) -> (SpillPoolWriter, SendableRecordBatchStream) {
+    let (inner, reader) = spsc_channel(max_file_size_bytes, spill_manager);
+    (SpillPoolWriter { inner }, reader)
+}
+
 /// Shared state between writer and readers for an active spill file.
 /// Protected by a Mutex to coordinate between concurrent readers and the writer.
 struct ActiveSpillFileShared {
@@ -455,7 +515,7 @@ struct ActiveSpillFileShared {
     writer: Option<InProgressSpillFile>,
     /// The spill file, set when the writer finishes.
     /// Taken by the reader when creating a stream (the file stays open via file handles).
-    file: Option<RefCountedTempFile>,
+    file: Option<Arc<dyn SpillFile>>,
     /// Total number of batches written to this file
     batches_written: usize,
     /// Estimated size in bytes of data written to this file
@@ -480,35 +540,52 @@ impl ActiveSpillFileShared {
     }
 }
 
-/// Reader state for a SpillFile (owned by individual SpillFile instances).
+/// Reader state for a SpillPoolFile (owned by individual SpillPoolFile instances).
 /// This is kept separate from the shared state to avoid holding locks during I/O.
-struct SpillFileReader {
+struct SpillPoolFileReader {
     /// The actual stream reading from disk
     stream: SendableRecordBatchStream,
     /// Number of batches this reader has consumed
     batches_read: usize,
 }
 
-struct SpillFile {
+struct SpillPoolFile {
     /// Shared coordination state (contains writer and batch counts)
     shared: Arc<Mutex<ActiveSpillFileShared>>,
-    /// Reader state (lazy-initialized, owned by this SpillFile)
-    reader: Option<SpillFileReader>,
+    /// Reader state (lazy-initialized, owned by this SpillPoolFile)
+    reader: Option<SpillPoolFileReader>,
     /// Spill manager for creating readers
     spill_manager: Arc<SpillManager>,
 }
 
-impl Stream for SpillFile {
-    type Item = Result<RecordBatch>;
+/// Outcome of polling a single file of the pool, see [`SpillPoolFile::poll_file`].
+enum FilePoll {
+    /// A batch was read from the file, or reading it failed.
+    Item(Result<RecordBatch>),
+    /// The file's stream ended: every batch written to it has been read and the
+    /// writer has finished it (the caller verifies the latter).
+    Done,
+    /// Every batch written so far has been read, but the writer has not finished
+    /// the file. The file's waker is registered, so the task is woken when the
+    /// writer appends another batch or finishes the file.
+    CaughtUp,
+    /// The file has unread batches, but the underlying I/O is not ready yet. The
+    /// I/O has registered the task's waker.
+    Pending,
+}
 
-    fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
+impl SpillPoolFile {
+    /// Polls the file for its next batch.
+    ///
+    /// Unlike a plain stream poll this tells the caller *why* no batch is
+    /// available, so [`SpillPoolReader`] can move on to a newer file when this
+    /// one is only waiting for its writer, but keeps waiting on it while its
+    /// data is still being read from disk (which keeps batches in file order).
+    fn poll_file(&mut self, cx: &mut std::task::Context<'_>) -> FilePoll {
         use std::task::Poll;
 
         // Step 1: Lock shared state and check coordination
-        let (should_read, file) = {
+        let file = {
             let mut shared = self.shared.lock();
 
             // Determine if we can read
@@ -516,69 +593,71 @@ impl Stream for SpillFile {
 
             if batches_read < shared.batches_written {
                 // More data available to read - take the file if we don't have a reader yet
-                let file = if self.reader.is_none() {
+                if self.reader.is_none() {
                     shared.file.take()
                 } else {
                     None
-                };
-                (true, file)
+                }
             } else if shared.writer_finished {
                 // No more data and writer is done - EOF
-                return Poll::Ready(None);
+                return FilePoll::Done;
             } else {
                 // Caught up to writer, but writer still active - register waker and wait
                 shared.register_waker(cx.waker().clone());
-                return Poll::Pending;
+                return FilePoll::CaughtUp;
             }
         }; // Lock released here
 
         // Step 2: Lazy-create reader stream if needed
-        if self.reader.is_none() && should_read {
+        if self.reader.is_none() {
             if let Some(file) = file {
-                match self.spill_manager.read_spill_as_stream(file, None) {
+                // we want this unbuffered because files are actively being written to
+                match self
+                    .spill_manager
+                    .read_spill_as_stream_unbuffered(file, None)
+                {
                     Ok(stream) => {
-                        self.reader = Some(SpillFileReader {
+                        self.reader = Some(SpillPoolFileReader {
                             stream,
                             batches_read: 0,
                         });
                     }
-                    Err(e) => return Poll::Ready(Some(Err(e))),
+                    Err(e) => return FilePoll::Item(Err(e)),
                 }
             } else {
                 // File not available yet (writer hasn't finished or already taken)
                 // Register waker and wait for file to be ready
                 let mut shared = self.shared.lock();
                 shared.register_waker(cx.waker().clone());
-                return Poll::Pending;
+                return FilePoll::CaughtUp;
             }
         }
 
         // Step 3: Poll the reader stream (no lock held)
-        if let Some(reader) = &mut self.reader {
-            match reader.stream.poll_next_unpin(cx) {
-                Poll::Ready(Some(Ok(batch))) => {
-                    // Successfully read a batch - increment counter
-                    reader.batches_read += 1;
-                    Poll::Ready(Some(Ok(batch)))
-                }
-                Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
-                Poll::Ready(None) => {
-                    // Stream exhausted unexpectedly
-                    // This shouldn't happen if coordination is correct, but handle gracefully
-                    Poll::Ready(None)
-                }
-                Poll::Pending => Poll::Pending,
-            }
-        } else {
+        let Some(reader) = &mut self.reader else {
             // Should not reach here, but handle gracefully
-            Poll::Ready(None)
+            return FilePoll::Done;
+        };
+        match reader.stream.poll_next_unpin(cx) {
+            Poll::Ready(Some(Ok(batch))) => {
+                // Successfully read a batch - increment counter
+                reader.batches_read += 1;
+                FilePoll::Item(Ok(batch))
+            }
+            Poll::Ready(Some(Err(e))) => FilePoll::Item(Err(e)),
+            Poll::Ready(None) => {
+                // Stream exhausted unexpectedly
+                // This shouldn't happen if coordination is correct, but handle gracefully
+                FilePoll::Done
+            }
+            Poll::Pending => FilePoll::Pending,
         }
     }
 }
 
-/// A stream that reads from a SpillPool in FIFO order.
+/// A stream that reads from a SpillPool. The reader guarantees FIFO order if a single writer is used.
 ///
-/// Created by [`channel`]. See that function for architecture diagrams and usage examples.
+/// Created by [`spsc_channel`]. See that function for architecture diagrams and usage examples.
 ///
 /// The stream automatically handles file rotation and reads from completed files.
 /// When no data is available, it returns `Poll::Pending` and registers a waker to
@@ -593,11 +672,31 @@ impl Stream for SpillFile {
 ///
 /// This makes it suitable for continuous streaming scenarios where the writer may
 /// produce data intermittently.
+///
+/// # Reading from several open files
+///
+/// With a single writer ([`spsc_channel`]) at most one file is open for writing at
+/// a time and every earlier file is finished, so reading the files oldest first is
+/// exactly FIFO. With several writers ([`mpsc_channel`]) concurrent pushes can
+/// leave more than one file open, and a batch may land in a newer file while the
+/// oldest file is drained but not finished. The reader therefore polls every file
+/// it knows about, oldest first, and returns the first batch that is available.
+/// A file that is merely caught up with its writer is skipped; the reader only
+/// waits on a file while that file has unread batches whose bytes are still being
+/// read from disk, which keeps batches in file order (strict FIFO for one writer).
+///
+/// This matters for [`RepartitionExec`](crate::repartition::RepartitionExec), which
+/// sends a "spilled" marker through its channel after every `push_batch` and then
+/// blocks on this stream until it yields a batch. If the reader only ever drained the
+/// oldest file, it could wait for a batch that had been written to a newer file; with
+/// the channel gate closed the writers could not push anything to wake it, so the
+/// query would deadlock (<https://github.com/apache/datafusion/issues/24883>).
 pub struct SpillPoolReader {
     /// Shared reference to the spill pool
     shared: Arc<Mutex<SpillPoolShared>>,
-    /// Current SpillFile we're reading from
-    current_file: Option<SpillFile>,
+    /// Files this reader has picked up from the pool and not fully consumed yet, in
+    /// creation order. Each carries its own lazily-created stream and read position.
+    files: VecDeque<SpillPoolFile>,
     /// Schema of the spilled data
     schema: SchemaRef,
 }
@@ -605,7 +704,7 @@ pub struct SpillPoolReader {
 impl SpillPoolReader {
     /// Creates a new reader from shared pool state.
     ///
-    /// This is private - use the `channel()` function to create a reader/writer pair.
+    /// This is private - use the [`spsc_channel`] function to create a reader/writer pair.
     ///
     /// # Arguments
     ///
@@ -613,7 +712,7 @@ impl SpillPoolReader {
     fn new(shared: Arc<Mutex<SpillPoolShared>>, schema: SchemaRef) -> Self {
         Self {
             shared,
-            current_file: None,
+            files: VecDeque::new(),
             schema,
         }
     }
@@ -628,75 +727,81 @@ impl Stream for SpillPoolReader {
     ) -> std::task::Poll<Option<Self::Item>> {
         use std::task::Poll;
 
+        // `Self: Unpin`; reborrow once so `files` and `shared` can be used together
+        let this = &mut *self;
+
         loop {
-            // If we have a current file, try to read from it
-            if let Some(ref mut file) = self.current_file {
-                match file.poll_next_unpin(cx) {
-                    Poll::Ready(Some(Ok(batch))) => {
-                        // Got a batch, return it
-                        return Poll::Ready(Some(Ok(batch)));
+            // Pick up the files writers have created since the last poll, in
+            // creation order.
+            {
+                let mut shared = this.shared.lock();
+                while let Some(file_shared) = shared.new_files.pop_front() {
+                    let spill_manager = Arc::clone(&shared.spill_manager);
+                    this.files.push_back(SpillPoolFile {
+                        shared: file_shared,
+                        reader: None,
+                        spill_manager,
+                    });
+                }
+            } // Lock released here
+
+            // Poll the files oldest first and return the first available batch.
+            // A file that is finished and fully read is dropped, which releases
+            // its disk space. A file that is only waiting for its writer has
+            // registered its own waker, so we move on to the next file instead
+            // of waiting on it.
+            let mut idx = 0;
+            while idx < this.files.len() {
+                match this.files[idx].poll_file(cx) {
+                    FilePoll::Item(item) => {
+                        // Got a batch (or an error), return it
+                        return Poll::Ready(Some(item));
                     }
-                    Poll::Ready(Some(Err(e))) => {
-                        // Error reading batch
-                        return Poll::Ready(Some(Err(e)));
-                    }
-                    Poll::Ready(None) => {
-                        // Current file stream exhausted
+                    FilePoll::Done => {
+                        // File stream exhausted
                         // Check if this file is marked as writer_finished
-                        let writer_finished = { file.shared.lock().writer_finished };
+                        let writer_finished =
+                            { this.files[idx].shared.lock().writer_finished };
 
                         if writer_finished {
-                            // File is complete, pop it from the queue and move to next
-                            let mut shared = self.shared.lock();
-                            shared.files.pop_front();
-                            drop(shared); // Release lock
-
-                            // Clear current file and continue loop to get next file
-                            self.current_file = None;
-                            continue;
+                            // File is complete, drop it and move on to the next
+                            this.files.remove(idx);
                         } else {
                             // Stream exhausted but writer not finished - unexpected
                             // This shouldn't happen with proper coordination
                             return Poll::Ready(None);
                         }
                     }
-                    Poll::Pending => {
-                        // File not ready yet (waiting for writer)
-                        // Register waker so we get notified when writer adds more batches
-                        let mut shared = self.shared.lock();
-                        shared.register_waker(cx.waker().clone());
+                    FilePoll::Pending => {
+                        // The oldest file with unread batches is still being read
+                        // from disk. Wait for it rather than skipping ahead, so
+                        // batches come back in file order (FIFO for one writer).
                         return Poll::Pending;
+                    }
+                    FilePoll::CaughtUp => {
+                        // Nothing to read here until its writer appends more; a
+                        // newer file may have unread batches, so try the next one
+                        idx += 1;
                     }
                 }
             }
 
-            // No current file, need to get the next one
-            let mut shared = self.shared.lock();
+            // No known file has an unread batch
+            let mut shared = this.shared.lock();
 
-            // Peek at the front of the queue (don't pop yet)
-            if let Some(file_shared) = shared.files.front() {
-                // Create a SpillFile from the shared state
-                let spill_manager = Arc::clone(&shared.spill_manager);
-                let file_shared = Arc::clone(file_shared);
-                drop(shared); // Release lock before creating SpillFile
-
-                self.current_file = Some(SpillFile {
-                    shared: file_shared,
-                    reader: None,
-                    spill_manager,
-                });
-
-                // Continue loop to poll the new file
+            if !shared.new_files.is_empty() {
+                // A writer created a file while we were polling; pick it up
                 continue;
             }
 
-            // No files in queue - check if writer is done
-            if shared.writer_dropped {
+            if this.files.is_empty() && shared.remaining_writer_count == 0 {
                 // Writer is done and no more files will be added - EOF
                 return Poll::Ready(None);
             }
 
-            // Writer still active, register waker that will get notified when new files are added
+            // Writer still active: register the pool-level waker so we are
+            // notified when a new file is created or the last writer is dropped.
+            // Each pending file has registered its own waker for new batches.
             shared.register_waker(cx.waker().clone());
             return Poll::Pending;
         }
@@ -715,9 +820,19 @@ mod tests {
     use crate::metrics::{ExecutionPlanMetricsSet, SpillMetrics};
     use arrow::array::{ArrayRef, Int32Array};
     use arrow::datatypes::{DataType, Field, Schema};
-    use datafusion_common_runtime::SpawnedTask;
+    use datafusion_common::{DataFusionError, exec_datafusion_err};
+    use datafusion_common_runtime::{JoinSet, SpawnedTask};
+    use datafusion_execution::disk_manager::{
+        DiskManager, DiskManagerBuilder, DiskManagerMode,
+    };
     use datafusion_execution::runtime_env::RuntimeEnv;
-    use futures::StreamExt;
+    use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion_execution::{SpillFile, SpillWriter, TempFileFactory};
+    use std::pin::Pin;
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{self, Sender};
+    use std::time::Duration;
 
     fn create_test_schema() -> SchemaRef {
         Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]))
@@ -733,24 +848,35 @@ mod tests {
 
     fn create_spill_channel(
         max_file_size: usize,
+    ) -> (SpillPoolSink, SendableRecordBatchStream) {
+        let env = Arc::new(RuntimeEnv::default());
+        let metrics = SpillMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+        let schema = create_test_schema();
+        let spill_manager = Arc::new(SpillManager::new(env, metrics, schema));
+
+        spsc_channel(max_file_size, spill_manager)
+    }
+
+    fn create_shared_spill_channel(
+        max_file_size: usize,
     ) -> (SpillPoolWriter, SendableRecordBatchStream) {
         let env = Arc::new(RuntimeEnv::default());
         let metrics = SpillMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
         let schema = create_test_schema();
         let spill_manager = Arc::new(SpillManager::new(env, metrics, schema));
 
-        channel(max_file_size, spill_manager)
+        mpsc_channel(max_file_size, spill_manager)
     }
 
     fn create_spill_channel_with_metrics(
         max_file_size: usize,
-    ) -> (SpillPoolWriter, SendableRecordBatchStream, SpillMetrics) {
+    ) -> (SpillPoolSink, SendableRecordBatchStream, SpillMetrics) {
         let env = Arc::new(RuntimeEnv::default());
         let metrics = SpillMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
         let schema = create_test_schema();
         let spill_manager = Arc::new(SpillManager::new(env, metrics.clone(), schema));
 
-        let (writer, reader) = channel(max_file_size, spill_manager);
+        let (writer, reader) = spsc_channel(max_file_size, spill_manager);
         (writer, reader, metrics)
     }
 
@@ -833,8 +959,7 @@ mod tests {
         // Reader should pend since no batches were written
         let mut reader = reader;
         let result =
-            tokio::time::timeout(std::time::Duration::from_millis(100), reader.next())
-                .await;
+            tokio::time::timeout(Duration::from_millis(100), reader.next()).await;
 
         assert!(result.is_err(), "Reader should timeout on empty writer");
 
@@ -879,7 +1004,7 @@ mod tests {
         );
         assert_eq!(
             metrics.spilled_bytes.value(),
-            320,
+            312,
             "Spilled bytes should reflect data written (header + 1 batch)"
         );
         assert_eq!(
@@ -1144,7 +1269,7 @@ mod tests {
                 let batch = create_test_batch(i * 10, 10);
                 writer.push_batch(&batch).unwrap();
                 // Small delay to simulate real concurrent work
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         });
 
@@ -1170,6 +1295,57 @@ mod tests {
         writer_handle.await.unwrap();
         let batches_read = reader_handle.await.unwrap();
         assert_eq!(batches_read, 10);
+
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 10)]
+    async fn test_concurrent_writers() -> Result<()> {
+        let (writer, mut reader) = create_shared_spill_channel(1024 * 1024);
+
+        // Spawn writer tasks
+        let mut writer_join_set = JoinSet::new();
+        for w in 0..10 {
+            let writer = writer.clone();
+            writer_join_set.spawn(async move {
+                for b in 0..10 {
+                    let batch = create_test_batch((w * 100) + (b * 10), 10);
+                    writer.push_batch(&batch).unwrap();
+                }
+            });
+        }
+        drop(writer);
+
+        // Reader task (runs concurrently)
+        let reader_handle = SpawnedTask::spawn(async move {
+            let mut batch_order = vec![];
+            loop {
+                match reader.next().await {
+                    None => break,
+                    Some(batch) => {
+                        let batch = batch.unwrap();
+
+                        assert_eq!(batch.num_rows(), 10);
+
+                        let col = batch
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<Int32Array>()
+                            .unwrap();
+                        batch_order.push(col.value(0) / 10);
+                    }
+                }
+            }
+            batch_order
+        });
+
+        // Wait for both to complete
+        writer_join_set.join_all().await;
+        let mut batch_order = reader_handle.await.unwrap();
+
+        // When used with multiple writers, order is not guaranteed
+        batch_order.sort_unstable();
+        assert_eq!(batch_order, (0i32..100i32).collect::<Vec<_>>());
 
         Ok(())
     }
@@ -1292,7 +1468,7 @@ mod tests {
         let spill_manager =
             Arc::new(SpillManager::new(Arc::clone(&env), metrics.clone(), schema));
 
-        let (writer, mut reader) = channel(1024 * 1024, spill_manager);
+        let (writer, mut reader) = spsc_channel(1024 * 1024, spill_manager);
 
         // Write some batches
         for i in 0..5 {
@@ -1303,7 +1479,7 @@ mod tests {
         // Check metrics before drop - spilled_bytes already reflects written data
         let spilled_bytes_before = metrics.spilled_bytes.value();
         assert_eq!(
-            spilled_bytes_before, 1088,
+            spilled_bytes_before, 1048,
             "Spilled bytes should reflect data written (header + 5 batches)"
         );
 
@@ -1337,6 +1513,80 @@ mod tests {
         Ok(())
     }
 
+    /// Verifies that the reader stays alive as long as any writer clone exists.
+    ///
+    /// `SpillPoolWriter` is `Clone`, and in non-preserve-order repartitioning
+    /// mode multiple input partition tasks share clones of the same writer.
+    /// The reader must not see EOF until **all** clones have been dropped,
+    /// even if the queue is temporarily empty between writes from different
+    /// clones.
+    ///
+    /// The test sequence is:
+    ///
+    /// 1. writer1 writes a batch, then is dropped.
+    /// 2. The reader consumes that batch (queue is now empty).
+    /// 3. writer2 (still alive) writes a batch.
+    /// 4. The reader must see that batch.
+    /// 5. EOF is only signalled after writer2 is also dropped.
+    #[tokio::test]
+    async fn test_clone_drop_does_not_signal_eof_prematurely() -> Result<()> {
+        let (writer1, mut reader) = create_shared_spill_channel(1024 * 1024);
+        let writer2 = writer1.clone();
+
+        // Synchronization: tell writer2 when it may proceed.
+        let (proceed_tx, proceed_rx) = tokio::sync::oneshot::channel::<()>();
+
+        // Spawn writer2 — it waits for the signal before writing.
+        let writer2_handle = SpawnedTask::spawn(async move {
+            proceed_rx.await.unwrap();
+            writer2.push_batch(&create_test_batch(10, 10)).unwrap();
+            // writer2 is dropped here (last clone → true EOF)
+        });
+
+        // Writer1 writes one batch, then drops.
+        writer1.push_batch(&create_test_batch(0, 10))?;
+        drop(writer1);
+
+        // Read writer1's batch.
+        let batch1 = reader.next().await.unwrap()?;
+        assert_eq!(batch1.num_rows(), 10);
+        let col = batch1
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        assert_eq!(col.value(0), 0);
+
+        // Signal writer2 to write its batch. It will execute when the
+        // current task yields (i.e. when reader.next() returns Pending).
+        proceed_tx.send(()).unwrap();
+
+        // The reader should wait (Pending) for writer2's data, not EOF.
+        let batch2 = tokio::time::timeout(Duration::from_secs(5), reader.next())
+            .await
+            .expect("Reader timed out — should not hang");
+
+        assert!(
+            batch2.is_some(),
+            "Reader must not return EOF while a writer clone is still alive"
+        );
+        let batch2 = batch2.unwrap()?;
+        assert_eq!(batch2.num_rows(), 10);
+        let col = batch2
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        assert_eq!(col.value(0), 10);
+
+        writer2_handle.await.unwrap();
+
+        // All writers dropped — reader should see real EOF now.
+        assert!(reader.next().await.is_none());
+
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_disk_usage_decreases_as_files_consumed() -> Result<()> {
         use datafusion_execution::runtime_env::RuntimeEnvBuilder;
@@ -1358,7 +1608,7 @@ mod tests {
         let schema = create_test_schema();
         let spill_manager = Arc::new(SpillManager::new(runtime, metrics.clone(), schema));
 
-        let (writer, mut reader) = channel(batch_size, spill_manager);
+        let (writer, mut reader) = spsc_channel(batch_size - 1, spill_manager);
 
         // Step 3: Write NUM_BATCHES batches to create approximately NUM_BATCHES files
         for i in 0..NUM_BATCHES {
@@ -1369,10 +1619,8 @@ mod tests {
         // Check how many files were created (should be at least a few due to file rotation)
         let file_count = metrics.spill_file_count.value();
         assert_eq!(
-            file_count,
-            NUM_BATCHES - 1,
-            "Expected at {} files with rotation, got {file_count}",
-            NUM_BATCHES - 1
+            file_count, NUM_BATCHES,
+            "Expected at {NUM_BATCHES} files with rotation, got {file_count}"
         );
 
         // Step 4: Verify initial disk usage reflects all files
@@ -1434,5 +1682,299 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    type WriteHook = Arc<dyn Fn() + Send + Sync>;
+    /// What a read of a spill file does. The two failure modes reach the two
+    /// different error paths of [`SpillPoolFile::poll_file`]: one fails while it
+    /// builds the stream, the other fails while it polls a stream that is
+    /// already built.
+    enum ReadBehavior {
+        /// Read the real bytes, after this delay.
+        Delay(Duration),
+        /// Fail to open the file, so the stream is never built.
+        FailOpen(DataFusionError),
+        /// Open the file, then give this error as the first item of the stream.
+        FailFirstItem(DataFusionError),
+    }
+
+    type ReadHook = Arc<dyn Fn() -> ReadBehavior + Send + Sync>;
+
+    /// Test double for a spill file that runs `write_hook` before every disk
+    /// write or flush, and consults `read_hook` before every read. Writers write
+    /// while holding their file's lock, so a hook that blocks pauses a
+    /// `push_batch` at exactly the point where it has a file checked out for
+    /// writing; a read delay makes an older file's bytes arrive after a newer
+    /// file's, and a read error fails the read. Data still goes to real
+    /// temporary files.
+    struct IoHookFactory {
+        inner: Arc<DiskManager>,
+        write_hook: WriteHook,
+        read_hook: ReadHook,
+    }
+
+    impl TempFileFactory for IoHookFactory {
+        fn create_temp_file(&self, description: &str) -> Result<Arc<dyn SpillFile>> {
+            Ok(Arc::new(IoHookFile {
+                inner: self.inner.create_tmp_file(description)?,
+                write_hook: Arc::clone(&self.write_hook),
+                read_hook: Arc::clone(&self.read_hook),
+            }))
+        }
+    }
+
+    struct IoHookFile {
+        inner: Arc<dyn SpillFile>,
+        write_hook: WriteHook,
+        read_hook: ReadHook,
+    }
+
+    impl SpillFile for IoHookFile {
+        fn path(&self) -> Option<&std::path::Path> {
+            self.inner.path()
+        }
+
+        fn size(&self) -> Option<u64> {
+            self.inner.size()
+        }
+
+        fn read_stream(
+            &self,
+        ) -> Result<Pin<Box<dyn Stream<Item = Result<bytes::Bytes>> + Send>>> {
+            let delay = match (self.read_hook)() {
+                ReadBehavior::Delay(delay) => delay,
+                ReadBehavior::FailOpen(e) => return Err(e),
+                ReadBehavior::FailFirstItem(e) => {
+                    return Ok(Box::pin(futures::stream::once(async move { Err(e) })));
+                }
+            };
+            let mut inner = Some(self.inner.read_stream()?);
+            Ok(Box::pin(
+                futures::stream::once(tokio::time::sleep(delay))
+                    .flat_map(move |_| inner.take().expect("polled once")),
+            ))
+        }
+
+        fn open_writer(&self) -> Result<Box<dyn SpillWriter>> {
+            Ok(Box::new(IoHookWriter {
+                inner: self.inner.open_writer()?,
+                hook: Arc::clone(&self.write_hook),
+            }))
+        }
+    }
+
+    struct IoHookWriter {
+        inner: Box<dyn SpillWriter>,
+        hook: WriteHook,
+    }
+
+    impl std::io::Write for IoHookWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            (self.hook)();
+            self.inner.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            (self.hook)();
+            self.inner.flush()
+        }
+    }
+
+    impl SpillWriter for IoHookWriter {
+        fn finish(&mut self) -> Result<()> {
+            self.inner.finish()
+        }
+    }
+
+    /// A `SpillManager` whose files run `write_hook` before every disk write and
+    /// consult `read_hook` before every read, plus the `DiskManager` that owns
+    /// the files so tests can check disk usage.
+    fn spill_manager_with_io_hooks(
+        write_hook: WriteHook,
+        read_hook: ReadHook,
+    ) -> Result<(Arc<SpillManager>, Arc<DiskManager>)> {
+        let disk_manager = Arc::new(DiskManagerBuilder::default().build()?);
+        let runtime = RuntimeEnvBuilder::new()
+            .with_disk_manager_builder(DiskManagerBuilder::default().with_mode(
+                DiskManagerMode::Custom(Arc::new(IoHookFactory {
+                    inner: Arc::clone(&disk_manager),
+                    write_hook,
+                    read_hook,
+                })),
+            ))
+            .build_arc()?;
+        let metrics = SpillMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+        let spill_manager =
+            Arc::new(SpillManager::new(runtime, metrics, create_test_schema()));
+        Ok((spill_manager, disk_manager))
+    }
+
+    /// Holds the first disk write on the pool until the test releases it, and
+    /// reports every other write so a test can wait for a second writer to
+    /// reach a file of its own instead of sleeping.
+    struct WriteGate {
+        taken: AtomicBool,
+        entered: Barrier,
+        release: Barrier,
+        other_writes: Sender<()>,
+    }
+
+    impl WriteGate {
+        fn hold_if_first(&self) {
+            if self.taken.swap(true, Ordering::SeqCst) {
+                // A write only gets here once its writer holds a file of its
+                // own: a writer that had to wait for the held writer's file
+                // lock would not reach a write of its own at all.
+                let _ = self.other_writes.send(());
+            } else {
+                self.entered.wait();
+                self.release.wait();
+            }
+        }
+    }
+
+    /// Regression test for <https://github.com/apache/datafusion/issues/24883>.
+    ///
+    /// Two writers push concurrently. The first writer is held inside its first
+    /// write to disk (holding its file's lock) while the second writer pushes.
+    /// On the unfixed pool that leaves two open files with one batch each, and
+    /// the reader, which only ever drained the oldest file, parked on that file
+    /// once it had read its single batch even though the second batch was on
+    /// disk. `RepartitionExec` blocks on this stream once per pushed batch and,
+    /// with its channel gate closed, cannot push anything else to wake it.
+    ///
+    /// The reader must yield both batches while both writers are still alive.
+    #[tokio::test]
+    async fn test_reader_does_not_wait_on_drained_file_while_another_has_data()
+    -> Result<()> {
+        let (other_writes_tx, other_writes) = mpsc::channel();
+        let gate = Arc::new(WriteGate {
+            taken: AtomicBool::new(false),
+            entered: Barrier::new(2),
+            release: Barrier::new(2),
+            other_writes: other_writes_tx,
+        });
+        let write_hook: WriteHook = {
+            let gate = Arc::clone(&gate);
+            Arc::new(move || gate.hold_if_first())
+        };
+        let (spill_manager, _disk_manager) = spill_manager_with_io_hooks(
+            write_hook,
+            Arc::new(|| ReadBehavior::Delay(Duration::ZERO)),
+        )?;
+
+        let (writer1, mut reader) = mpsc_channel(1024 * 1024, Arc::clone(&spill_manager));
+        let writer2 = writer1.clone();
+
+        // Writer 1 pushes and is held inside its first disk write, holding its
+        // file's lock. The writers run on plain threads because `push_batch`
+        // blocks.
+        let writer1 = std::thread::spawn(move || {
+            writer1.push_batch(&create_test_batch(0, 10)).unwrap();
+            writer1
+        });
+        gate.entered.wait();
+
+        // Writer 2 pushes while writer 1 is held.
+        let writer2 = std::thread::spawn(move || {
+            writer2.push_batch(&create_test_batch(10, 10)).unwrap();
+            writer2
+        });
+        // Wait for writer 2 to reach a write of its own, so that writer 1 is
+        // only released once the pool really holds two open files. Sleeping
+        // instead would let a loaded runner schedule writer 2 after writer 1
+        // was released, and writer 2 would then reuse writer 1's returned file:
+        // a single-file run that says nothing about the case under test.
+        other_writes
+            .recv_timeout(Duration::from_secs(30))
+            .expect("writer 2 must write to a file of its own while writer 1 is held");
+        gate.release.wait();
+        let writer1 = writer1.join().unwrap();
+        let writer2 = writer2.join().unwrap();
+        assert_eq!(
+            spill_manager.metrics.spill_file_count.value(),
+            2,
+            "the writers must have written to two different files"
+        );
+
+        // Both batches are on disk and both writers are still alive, so no file
+        // is finished. The reader must yield both batches without waiting for a
+        // writer.
+        let mut values = vec![];
+        for _ in 0..2 {
+            let batch = tokio::time::timeout(Duration::from_secs(5), reader.next())
+                .await
+                .expect(
+                    "reader waited on a drained file while another file had an unread batch",
+                )
+                .expect("reader must not signal EOF while writers are alive")?;
+            assert_eq!(batch.num_rows(), 10);
+            values.push(id_of(&batch));
+        }
+        // Multiple writers: the order between their batches is not guaranteed.
+        values.sort_unstable();
+        assert_eq!(values, vec![0, 10]);
+
+        // Only once every writer is gone does the reader signal EOF.
+        drop(writer1);
+        drop(writer2);
+        assert!(reader.next().await.is_none());
+
+        Ok(())
+    }
+
+    /// A spill file that cannot be read must fail the reader rather than stall
+    /// it. `RepartitionExec` blocks on this stream after every spilled marker,
+    /// so an error that is swallowed here would hang the query exactly like the
+    /// deadlock this module guards against.
+    ///
+    /// Both error paths of `SpillPoolFile::poll_file` are covered: the file that
+    /// does not open, so the failure comes from the construction of the stream,
+    /// and the file that opens and then gives an error, so the failure comes
+    /// from a poll of a stream that the reader already holds.
+    #[tokio::test]
+    async fn test_read_errors_are_reported_to_the_reader() -> Result<()> {
+        async fn assert_reader_reports(behavior: fn() -> ReadBehavior) -> Result<()> {
+            let (spill_manager, _disk_manager) =
+                spill_manager_with_io_hooks(Arc::new(|| {}), Arc::new(behavior))?;
+            let (writer, mut reader) = spsc_channel(1024 * 1024, spill_manager);
+
+            // Nothing reads the file until the reader does, so every read that
+            // the pool makes is a read of the batch below.
+            writer.push_batch(&create_test_batch(0, 10))?;
+
+            let item = tokio::time::timeout(Duration::from_secs(5), reader.next())
+                .await
+                .expect("reader must report the read error instead of waiting")
+                .expect("reader must report the read error instead of signalling EOF");
+            let err = item.expect_err("a failed read must not produce a batch");
+            assert!(
+                err.to_string().contains("injected spill read failure"),
+                "unexpected error: {err}"
+            );
+            Ok(())
+        }
+
+        assert_reader_reports(|| {
+            ReadBehavior::FailOpen(exec_datafusion_err!("injected spill read failure"))
+        })
+        .await?;
+        assert_reader_reports(|| {
+            ReadBehavior::FailFirstItem(exec_datafusion_err!(
+                "injected spill read failure"
+            ))
+        })
+        .await?;
+
+        Ok(())
+    }
+
+    fn id_of(batch: &RecordBatch) -> i32 {
+        batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+            .value(0)
     }
 }

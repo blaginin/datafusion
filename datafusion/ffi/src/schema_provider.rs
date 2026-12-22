@@ -1,26 +1,10 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::any::Any;
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use abi_stable::StableAbi;
-use abi_stable::std_types::{ROption, RResult, RString, RVec};
 use async_ffi::{FfiFuture, FutureExt};
 use async_trait::async_trait;
 use datafusion_catalog::{SchemaProvider, TableProvider};
@@ -28,42 +12,46 @@ use datafusion_common::error::{DataFusionError, Result};
 use datafusion_proto::logical_plan::{
     DefaultLogicalExtensionCodec, LogicalExtensionCodec,
 };
+use stabby::string::String as SString;
+use stabby::vec::Vec as SVec;
 use tokio::runtime::Handle;
 
 use crate::execution::FFI_TaskContextProvider;
 use crate::proto::logical_extension_codec::FFI_LogicalExtensionCodec;
 use crate::table_provider::{FFI_TableProvider, ForeignTableProvider};
-use crate::util::FFIResult;
-use crate::{df_result, rresult_return};
+use crate::util::{FFI_Option, FFI_Result};
+use crate::{df_result, sresult_return};
 
 /// A stable struct for sharing [`SchemaProvider`] across FFI boundaries.
 #[repr(C)]
-#[derive(Debug, StableAbi)]
+#[derive(Debug)]
 pub struct FFI_SchemaProvider {
-    pub owner_name: ROption<RString>,
+    pub owner_name: FFI_Option<SString>,
 
-    pub table_names: unsafe extern "C" fn(provider: &Self) -> RVec<RString>,
+    pub table_names: unsafe extern "C" fn(provider: &Self) -> FFI_Result<SVec<SString>>,
 
     pub table: unsafe extern "C" fn(
         provider: &Self,
-        name: RString,
-    )
-        -> FfiFuture<FFIResult<ROption<FFI_TableProvider>>>,
+        name: SString,
+    ) -> FfiFuture<
+        FFI_Result<FFI_Option<FFI_TableProvider>>,
+    >,
 
     pub register_table: unsafe extern "C" fn(
         provider: &Self,
-        name: RString,
+        name: SString,
         table: FFI_TableProvider,
     )
-        -> FFIResult<ROption<FFI_TableProvider>>,
+        -> FFI_Result<FFI_Option<FFI_TableProvider>>,
 
-    pub deregister_table: unsafe extern "C" fn(
-        provider: &Self,
-        name: RString,
-    )
-        -> FFIResult<ROption<FFI_TableProvider>>,
+    pub deregister_table:
+        unsafe extern "C" fn(
+            provider: &Self,
+            name: SString,
+        ) -> FFI_Result<FFI_Option<FFI_TableProvider>>,
 
-    pub table_exist: unsafe extern "C" fn(provider: &Self, name: RString) -> bool,
+    pub table_exist:
+        unsafe extern "C" fn(provider: &Self, name: SString) -> FFI_Result<bool>,
 
     pub logical_codec: FFI_LogicalExtensionCodec,
 
@@ -91,12 +79,12 @@ unsafe impl Send for FFI_SchemaProvider {}
 unsafe impl Sync for FFI_SchemaProvider {}
 
 struct ProviderPrivateData {
-    provider: Arc<dyn SchemaProvider + Send>,
+    provider: Arc<dyn SchemaProvider>,
     runtime: Option<Handle>,
 }
 
 impl FFI_SchemaProvider {
-    unsafe fn inner(&self) -> &Arc<dyn SchemaProvider + Send> {
+    unsafe fn inner(&self) -> &Arc<dyn SchemaProvider> {
         unsafe {
             let private_data = self.private_data as *const ProviderPrivateData;
             &(*private_data).provider
@@ -113,32 +101,32 @@ impl FFI_SchemaProvider {
 
 unsafe extern "C" fn table_names_fn_wrapper(
     provider: &FFI_SchemaProvider,
-) -> RVec<RString> {
+) -> FFI_Result<SVec<SString>> {
     unsafe {
         let provider = provider.inner();
 
-        let table_names = provider.table_names();
-        table_names.into_iter().map(|s| s.into()).collect()
+        let table_names = sresult_return!(provider.table_names());
+        FFI_Result::Ok(table_names.into_iter().map(|s| s.into()).collect())
     }
 }
 
 unsafe extern "C" fn table_fn_wrapper(
     provider: &FFI_SchemaProvider,
-    name: RString,
-) -> FfiFuture<FFIResult<ROption<FFI_TableProvider>>> {
+    name: SString,
+) -> FfiFuture<FFI_Result<FFI_Option<FFI_TableProvider>>> {
     unsafe {
         let runtime = provider.runtime();
         let logical_codec = provider.logical_codec.clone();
         let provider = Arc::clone(provider.inner());
 
         async move {
-            let table = rresult_return!(provider.table(name.as_str()).await)
+            let table = sresult_return!(provider.table(name.as_str()).await)
                 .map(|t| {
                     FFI_TableProvider::new_with_ffi_codec(t, true, runtime, logical_codec)
                 })
                 .into();
 
-            RResult::ROk(table)
+            FFI_Result::Ok(table)
         }
         .into_ffi()
     }
@@ -146,9 +134,9 @@ unsafe extern "C" fn table_fn_wrapper(
 
 unsafe extern "C" fn register_table_fn_wrapper(
     provider: &FFI_SchemaProvider,
-    name: RString,
+    name: SString,
     table: FFI_TableProvider,
-) -> FFIResult<ROption<FFI_TableProvider>> {
+) -> FFI_Result<FFI_Option<FFI_TableProvider>> {
     unsafe {
         let runtime = provider.runtime();
         let logical_codec = provider.logical_codec.clone();
@@ -156,45 +144,47 @@ unsafe extern "C" fn register_table_fn_wrapper(
 
         let table = Arc::new(ForeignTableProvider(table));
 
-        let returned_table = rresult_return!(provider.register_table(name.into(), table))
+        let returned_table = sresult_return!(provider.register_table(name.into(), table))
             .map(|t| {
                 FFI_TableProvider::new_with_ffi_codec(t, true, runtime, logical_codec)
             });
 
-        RResult::ROk(returned_table.into())
+        FFI_Result::Ok(returned_table.into())
     }
 }
 
 unsafe extern "C" fn deregister_table_fn_wrapper(
     provider: &FFI_SchemaProvider,
-    name: RString,
-) -> FFIResult<ROption<FFI_TableProvider>> {
+    name: SString,
+) -> FFI_Result<FFI_Option<FFI_TableProvider>> {
     unsafe {
         let runtime = provider.runtime();
         let logical_codec = provider.logical_codec.clone();
         let provider = provider.inner();
 
-        let returned_table = rresult_return!(provider.deregister_table(name.as_str()))
+        let returned_table = sresult_return!(provider.deregister_table(name.as_str()))
             .map(|t| {
                 FFI_TableProvider::new_with_ffi_codec(t, true, runtime, logical_codec)
             });
 
-        RResult::ROk(returned_table.into())
+        FFI_Result::Ok(returned_table.into())
     }
 }
 
 unsafe extern "C" fn table_exist_fn_wrapper(
     provider: &FFI_SchemaProvider,
-    name: RString,
-) -> bool {
-    unsafe { provider.inner().table_exist(name.as_str()) }
+    name: SString,
+) -> FFI_Result<bool> {
+    unsafe {
+        FFI_Result::Ok(sresult_return!(provider.inner().table_exist(name.as_str())))
+    }
 }
 
 unsafe extern "C" fn release_fn_wrapper(provider: &mut FFI_SchemaProvider) {
     unsafe {
         debug_assert!(!provider.private_data.is_null());
         let private_data =
-            Box::from_raw(provider.private_data as *mut ProviderPrivateData);
+            Box::from_raw(provider.private_data.cast::<ProviderPrivateData>());
         drop(private_data);
         provider.private_data = std::ptr::null_mut();
     }
@@ -210,7 +200,8 @@ unsafe extern "C" fn clone_fn_wrapper(
         let private_data = Box::into_raw(Box::new(ProviderPrivateData {
             provider: Arc::clone(&(*old_private_data).provider),
             runtime,
-        })) as *mut c_void;
+        }))
+        .cast::<c_void>();
 
         FFI_SchemaProvider {
             owner_name: provider.owner_name.clone(),
@@ -238,7 +229,7 @@ impl Drop for FFI_SchemaProvider {
 impl FFI_SchemaProvider {
     /// Creates a new [`FFI_SchemaProvider`].
     pub fn new(
-        provider: Arc<dyn SchemaProvider + Send>,
+        provider: Arc<dyn SchemaProvider>,
         runtime: Option<Handle>,
         task_ctx_provider: impl Into<FFI_TaskContextProvider>,
         logical_codec: Option<Arc<dyn LogicalExtensionCodec>>,
@@ -255,10 +246,14 @@ impl FFI_SchemaProvider {
     }
 
     pub fn new_with_ffi_codec(
-        provider: Arc<dyn SchemaProvider + Send>,
+        provider: Arc<dyn SchemaProvider>,
         runtime: Option<Handle>,
         logical_codec: FFI_LogicalExtensionCodec,
     ) -> Self {
+        if let Some(provider) = provider.downcast_ref::<ForeignSchemaProvider>() {
+            return provider.0.clone();
+        }
+
         let owner_name = provider.owner_name().map(|s| s.into()).into();
         let private_data = Box::new(ProviderPrivateData { provider, runtime });
 
@@ -273,7 +268,7 @@ impl FFI_SchemaProvider {
             clone: clone_fn_wrapper,
             release: release_fn_wrapper,
             version: super::version,
-            private_data: Box::into_raw(private_data) as *mut c_void,
+            private_data: Box::into_raw(private_data).cast::<c_void>(),
             library_marker_id: crate::get_library_marker_id,
         }
     }
@@ -289,14 +284,13 @@ pub struct ForeignSchemaProvider(pub FFI_SchemaProvider);
 unsafe impl Send for ForeignSchemaProvider {}
 unsafe impl Sync for ForeignSchemaProvider {}
 
-impl From<&FFI_SchemaProvider> for Arc<dyn SchemaProvider + Send> {
+impl From<&FFI_SchemaProvider> for Arc<dyn SchemaProvider> {
     fn from(provider: &FFI_SchemaProvider) -> Self {
         if (provider.library_marker_id)() == crate::get_library_marker_id() {
             return Arc::clone(unsafe { provider.inner() });
         }
 
-        Arc::new(ForeignSchemaProvider(provider.clone()))
-            as Arc<dyn SchemaProvider + Send>
+        Arc::new(ForeignSchemaProvider(provider.clone())) as Arc<dyn SchemaProvider>
     }
 }
 
@@ -308,21 +302,17 @@ impl Clone for FFI_SchemaProvider {
 
 #[async_trait]
 impl SchemaProvider for ForeignSchemaProvider {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn owner_name(&self) -> Option<&str> {
-        let name: Option<&RString> = self.0.owner_name.as_ref().into();
+        let name: Option<&SString> = self.0.owner_name.as_ref();
         name.map(|s| s.as_str())
     }
 
-    fn table_names(&self) -> Vec<String> {
+    fn table_names(&self) -> Result<Vec<String>> {
         unsafe {
-            (self.0.table_names)(&self.0)
+            Ok(df_result!((self.0.table_names)(&self.0))?
                 .into_iter()
                 .map(|s| s.into())
-                .collect()
+                .collect())
         }
     }
 
@@ -346,7 +336,7 @@ impl SchemaProvider for ForeignSchemaProvider {
         table: Arc<dyn TableProvider>,
     ) -> Result<Option<Arc<dyn TableProvider>>> {
         unsafe {
-            let ffi_table = match table.as_any().downcast_ref::<ForeignTableProvider>() {
+            let ffi_table = match table.downcast_ref::<ForeignTableProvider>() {
                 Some(t) => t.0.clone(),
                 None => FFI_TableProvider::new_with_ffi_codec(
                     table,
@@ -375,8 +365,8 @@ impl SchemaProvider for ForeignSchemaProvider {
     }
 
     /// Returns true if table exist in the schema provider, false otherwise.
-    fn table_exist(&self, name: &str) -> bool {
-        unsafe { (self.0.table_exist)(&self.0, name.into()) }
+    fn table_exist(&self, name: &str) -> Result<bool> {
+        unsafe { df_result!((self.0.table_exist)(&self.0, name.into())) }
     }
 }
 
@@ -390,6 +380,64 @@ mod tests {
 
     fn empty_table() -> Arc<dyn TableProvider> {
         Arc::new(EmptyTable::new(Arc::new(Schema::empty())))
+    }
+
+    #[derive(Debug)]
+    struct FailingSchemaProvider;
+
+    #[async_trait]
+    impl SchemaProvider for FailingSchemaProvider {
+        fn table_names(&self) -> Result<Vec<String>> {
+            Err(DataFusionError::Internal(
+                "table_names failure from provider".to_string(),
+            ))
+        }
+
+        async fn table(&self, _name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
+            Ok(None)
+        }
+
+        fn table_exist(&self, _name: &str) -> Result<bool> {
+            Err(DataFusionError::Internal(
+                "table_exist failure from provider".to_string(),
+            ))
+        }
+    }
+
+    fn assert_ffi_error_contains(err: DataFusionError, expected: &str) {
+        let DataFusionError::Ffi(message) = err else {
+            panic!("expected FFI error, got {err:?}");
+        };
+        assert!(
+            message.contains(expected),
+            "expected error message to contain '{expected}', got '{message}'"
+        );
+    }
+
+    #[test]
+    fn test_ffi_schema_provider_propagates_failures() {
+        let (_ctx, task_ctx_provider) = crate::util::tests::test_session_and_ctx();
+
+        let mut ffi_schema_provider = FFI_SchemaProvider::new(
+            Arc::new(FailingSchemaProvider),
+            None,
+            task_ctx_provider,
+            None,
+        );
+        ffi_schema_provider.library_marker_id = crate::mock_foreign_marker_id;
+
+        let foreign_schema_provider: Arc<dyn SchemaProvider> =
+            (&ffi_schema_provider).into();
+
+        let table_names_err = foreign_schema_provider
+            .table_names()
+            .expect_err("table_names failure should cross FFI boundary");
+        assert_ffi_error_contains(table_names_err, "table_names failure from provider");
+
+        let table_exist_err = foreign_schema_provider
+            .table_exist("failing_table")
+            .expect_err("table_exist failure should cross FFI boundary");
+        assert_ffi_error_contains(table_exist_err, "table_exist failure from provider");
     }
 
     #[tokio::test]
@@ -409,10 +457,12 @@ mod tests {
             FFI_SchemaProvider::new(schema_provider, None, task_ctx_provider, None);
         ffi_schema_provider.library_marker_id = crate::mock_foreign_marker_id;
 
-        let foreign_schema_provider: Arc<dyn SchemaProvider + Send> =
+        let foreign_schema_provider: Arc<dyn SchemaProvider> =
             (&ffi_schema_provider).into();
 
-        let prior_table_names = foreign_schema_provider.table_names();
+        let prior_table_names = foreign_schema_provider
+            .table_names()
+            .expect("table names lookup should succeed");
         assert_eq!(prior_table_names.len(), 1);
         assert_eq!(prior_table_names[0], "prior_table");
 
@@ -420,21 +470,39 @@ mod tests {
         let returned_schema = foreign_schema_provider
             .register_table("prior_table".to_string(), empty_table());
         assert!(returned_schema.is_err());
-        assert_eq!(foreign_schema_provider.table_names().len(), 1);
+        assert_eq!(
+            foreign_schema_provider
+                .table_names()
+                .expect("table names lookup should succeed")
+                .len(),
+            1
+        );
 
         // Add a new table
         let returned_schema = foreign_schema_provider
             .register_table("second_table".to_string(), empty_table())
             .expect("Unable to register table");
         assert!(returned_schema.is_none());
-        assert_eq!(foreign_schema_provider.table_names().len(), 2);
+        assert_eq!(
+            foreign_schema_provider
+                .table_names()
+                .expect("table names lookup should succeed")
+                .len(),
+            2
+        );
 
         // Remove a table
         let returned_schema = foreign_schema_provider
             .deregister_table("prior_table")
             .expect("Unable to deregister table");
         assert!(returned_schema.is_some());
-        assert_eq!(foreign_schema_provider.table_names().len(), 1);
+        assert_eq!(
+            foreign_schema_provider
+                .table_names()
+                .expect("table names lookup should succeed")
+                .len(),
+            1
+        );
 
         // Retrieve non-existent table
         let returned_schema = foreign_schema_provider
@@ -442,7 +510,11 @@ mod tests {
             .await
             .expect("Unable to query table");
         assert!(returned_schema.is_none());
-        assert!(!foreign_schema_provider.table_exist("prior_table"));
+        assert!(
+            !foreign_schema_provider
+                .table_exist("prior_table")
+                .expect("table existence lookup should succeed")
+        );
 
         // Retrieve valid table
         let returned_schema = foreign_schema_provider
@@ -450,7 +522,11 @@ mod tests {
             .await
             .expect("Unable to query table");
         assert!(returned_schema.is_some());
-        assert!(foreign_schema_provider.table_exist("second_table"));
+        assert!(
+            foreign_schema_provider
+                .table_exist("second_table")
+                .expect("table existence lookup should succeed")
+        );
     }
 
     #[test]
@@ -462,20 +538,18 @@ mod tests {
             FFI_SchemaProvider::new(schema_provider, None, task_ctx_provider, None);
 
         // Verify local libraries can be downcast to their original
-        let foreign_schema: Arc<dyn SchemaProvider + Send> = (&ffi_schema).into();
+        let foreign_schema: Arc<dyn SchemaProvider> = (&ffi_schema).into();
         assert!(
             foreign_schema
-                .as_any()
                 .downcast_ref::<MemorySchemaProvider>()
                 .is_some()
         );
 
         // Verify different library markers generate foreign providers
         ffi_schema.library_marker_id = crate::mock_foreign_marker_id;
-        let foreign_schema: Arc<dyn SchemaProvider + Send> = (&ffi_schema).into();
+        let foreign_schema: Arc<dyn SchemaProvider> = (&ffi_schema).into();
         assert!(
             foreign_schema
-                .as_any()
                 .downcast_ref::<ForeignSchemaProvider>()
                 .is_some()
         );

@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`MemorySchemaProvider`]: In-memory implementations of [`SchemaProvider`].
 
@@ -21,7 +8,6 @@ use crate::{SchemaProvider, TableProvider};
 use async_trait::async_trait;
 use dashmap::DashMap;
 use datafusion_common::{DataFusionError, exec_err};
-use std::any::Any;
 use std::sync::Arc;
 
 /// Simple in-memory implementation of a schema.
@@ -47,15 +33,12 @@ impl Default for MemorySchemaProvider {
 
 #[async_trait]
 impl SchemaProvider for MemorySchemaProvider {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn table_names(&self) -> Vec<String> {
-        self.tables
+    fn table_names(&self) -> datafusion_common::Result<Vec<String>> {
+        Ok(self
+            .tables
             .iter()
             .map(|table| table.key().clone())
-            .collect()
+            .collect())
     }
 
     async fn table(
@@ -70,7 +53,7 @@ impl SchemaProvider for MemorySchemaProvider {
         name: String,
         table: Arc<dyn TableProvider>,
     ) -> datafusion_common::Result<Option<Arc<dyn TableProvider>>> {
-        if self.table_exist(name.as_str()) {
+        if self.table_exist(name.as_str())? {
             return exec_err!("The table {name} already exists");
         }
         Ok(self.tables.insert(name, table))
@@ -83,7 +66,7 @@ impl SchemaProvider for MemorySchemaProvider {
         Ok(self.tables.remove(name).map(|(_, table)| table))
     }
 
-    fn table_exist(&self, name: &str) -> bool {
-        self.tables.contains_key(name)
+    fn table_exist(&self, name: &str) -> datafusion_common::Result<bool> {
+        Ok(self.tables.contains_key(name))
     }
 }

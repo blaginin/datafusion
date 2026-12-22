@@ -1,26 +1,7 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::ffi::c_void;
-use std::hash::{Hash, Hasher};
-use std::sync::Arc;
-
-use abi_stable::StableAbi;
-use abi_stable::std_types::{ROption, RResult, RStr, RString, RVec};
 use accumulator::FFI_Accumulator;
 use accumulator_args::{FFI_AccumulatorArgs, ForeignAccumulatorArgs};
 use arrow::datatypes::{DataType, Field};
@@ -30,7 +11,8 @@ use datafusion_common::{DataFusionError, Result, ffi_datafusion_err};
 use datafusion_expr::function::AggregateFunctionSimplification;
 use datafusion_expr::type_coercion::functions::fields_with_udf;
 use datafusion_expr::{
-    Accumulator, AggregateUDF, AggregateUDFImpl, GroupsAccumulator, Signature,
+    Accumulator, AggregateUDF, AggregateUDFImpl, DistinctHandling, GroupsAccumulator,
+    Signature,
 };
 use datafusion_functions_aggregate_common::accumulator::{
     AccumulatorArgs, StateFieldsArgs,
@@ -40,13 +22,20 @@ use datafusion_proto_common::from_proto::parse_proto_fields_to_fields;
 use groups_accumulator::FFI_GroupsAccumulator;
 use prost::{DecodeError, Message};
 
+use stabby::str::Str as SStr;
+use stabby::string::String as SString;
+use stabby::vec::Vec as SVec;
+use std::ffi::c_void;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
 use crate::arrow_wrappers::WrappedSchema;
 use crate::util::{
-    FFIResult, rvec_wrapped_to_vec_datatype, rvec_wrapped_to_vec_fieldref,
+    FFI_Option, FFI_Result, rvec_wrapped_to_vec_datatype, rvec_wrapped_to_vec_fieldref,
     vec_datatype_to_rvec_wrapped, vec_fieldref_to_rvec_wrapped,
 };
 use crate::volatility::FFI_Volatility;
-use crate::{df_result, rresult, rresult_return};
+use crate::{df_result, sresult, sresult_return};
 
 mod accumulator;
 mod accumulator_args;
@@ -54,13 +43,13 @@ mod groups_accumulator;
 
 /// A stable struct for sharing a [`AggregateUDF`] across FFI boundaries.
 #[repr(C)]
-#[derive(Debug, StableAbi)]
+#[derive(Debug)]
 pub struct FFI_AggregateUDF {
     /// FFI equivalent to the `name` of a [`AggregateUDF`]
-    pub name: RString,
+    pub name: SString,
 
     /// FFI equivalent to the `aliases` of a [`AggregateUDF`]
-    pub aliases: RVec<RString>,
+    pub aliases: SVec<SString>,
 
     /// FFI equivalent to the `volatility` of a [`AggregateUDF`]
     pub volatility: FFI_Volatility,
@@ -69,8 +58,8 @@ pub struct FFI_AggregateUDF {
     /// argument fields.
     pub return_field: unsafe extern "C" fn(
         udaf: &Self,
-        arg_fields: RVec<WrappedSchema>,
-    ) -> FFIResult<WrappedSchema>,
+        arg_fields: SVec<WrappedSchema>,
+    ) -> FFI_Result<WrappedSchema>,
 
     /// FFI equivalent to the `is_nullable` of a [`AggregateUDF`]
     pub is_nullable: bool,
@@ -83,38 +72,38 @@ pub struct FFI_AggregateUDF {
     pub accumulator: unsafe extern "C" fn(
         udaf: &FFI_AggregateUDF,
         args: FFI_AccumulatorArgs,
-    ) -> FFIResult<FFI_Accumulator>,
+    ) -> FFI_Result<FFI_Accumulator>,
 
     /// FFI equivalent to [`AggregateUDF::create_sliding_accumulator`]
     pub create_sliding_accumulator: unsafe extern "C" fn(
         udaf: &FFI_AggregateUDF,
         args: FFI_AccumulatorArgs,
     )
-        -> FFIResult<FFI_Accumulator>,
+        -> FFI_Result<FFI_Accumulator>,
 
     /// FFI equivalent to [`AggregateUDF::state_fields`]
     pub state_fields: unsafe extern "C" fn(
         udaf: &FFI_AggregateUDF,
-        name: &RStr,
-        input_fields: RVec<WrappedSchema>,
+        name: &SStr,
+        input_fields: SVec<WrappedSchema>,
         return_field: WrappedSchema,
-        ordering_fields: RVec<RVec<u8>>,
+        ordering_fields: SVec<SVec<u8>>,
         is_distinct: bool,
-    ) -> FFIResult<RVec<RVec<u8>>>,
+    ) -> FFI_Result<SVec<SVec<u8>>>,
 
     /// FFI equivalent to [`AggregateUDF::create_groups_accumulator`]
     pub create_groups_accumulator:
         unsafe extern "C" fn(
             udaf: &FFI_AggregateUDF,
             args: FFI_AccumulatorArgs,
-        ) -> FFIResult<FFI_GroupsAccumulator>,
+        ) -> FFI_Result<FFI_GroupsAccumulator>,
 
     /// FFI equivalent to [`AggregateUDF::with_beneficial_ordering`]
     pub with_beneficial_ordering:
         unsafe extern "C" fn(
             udaf: &FFI_AggregateUDF,
             beneficial_ordering: bool,
-        ) -> FFIResult<ROption<FFI_AggregateUDF>>,
+        ) -> FFI_Result<FFI_Option<FFI_AggregateUDF>>,
 
     /// FFI equivalent to [`AggregateUDF::order_sensitivity`]
     pub order_sensitivity:
@@ -126,8 +115,8 @@ pub struct FFI_AggregateUDF {
     /// appropriate calls on the underlying [`AggregateUDF`]
     pub coerce_types: unsafe extern "C" fn(
         udf: &Self,
-        arg_types: RVec<WrappedSchema>,
-    ) -> FFIResult<RVec<WrappedSchema>>,
+        arg_types: SVec<WrappedSchema>,
+    ) -> FFI_Result<SVec<WrappedSchema>>,
 
     /// Used to create a clone on the provider of the udaf. This should
     /// only need to be called by the receiver of the udaf.
@@ -144,6 +133,14 @@ pub struct FFI_AggregateUDF {
     /// the foreign interface. See [`crate::get_library_marker_id`] and
     /// the crate's `README.md` for more information.
     pub library_marker_id: extern "C" fn() -> usize,
+
+    /// FFI equivalent to [`AggregateUDF::supports_null_handling_clause`]
+    pub supports_null_handling_clause:
+        unsafe extern "C" fn(udaf: &FFI_AggregateUDF) -> bool,
+
+    /// FFI equivalent to [`AggregateUDF::distinct_handling`]
+    pub distinct_handling:
+        unsafe extern "C" fn(udaf: &FFI_AggregateUDF) -> FFI_DistinctHandling,
 }
 
 unsafe impl Send for FFI_AggregateUDF {}
@@ -164,12 +161,12 @@ impl FFI_AggregateUDF {
 
 unsafe extern "C" fn return_field_fn_wrapper(
     udaf: &FFI_AggregateUDF,
-    arg_fields: RVec<WrappedSchema>,
-) -> FFIResult<WrappedSchema> {
+    arg_fields: SVec<WrappedSchema>,
+) -> FFI_Result<WrappedSchema> {
     unsafe {
         let udaf = udaf.inner();
 
-        let arg_fields = rresult_return!(rvec_wrapped_to_vec_fieldref(&arg_fields));
+        let arg_fields = sresult_return!(rvec_wrapped_to_vec_fieldref(&arg_fields));
 
         let return_field = udaf
             .return_field(&arg_fields)
@@ -178,20 +175,20 @@ unsafe extern "C" fn return_field_fn_wrapper(
             })
             .map(WrappedSchema);
 
-        rresult!(return_field)
+        sresult!(return_field)
     }
 }
 
 unsafe extern "C" fn accumulator_fn_wrapper(
     udaf: &FFI_AggregateUDF,
     args: FFI_AccumulatorArgs,
-) -> FFIResult<FFI_Accumulator> {
+) -> FFI_Result<FFI_Accumulator> {
     unsafe {
         let udaf = udaf.inner();
 
-        let accumulator_args = &rresult_return!(ForeignAccumulatorArgs::try_from(args));
+        let accumulator_args = &sresult_return!(ForeignAccumulatorArgs::try_from(args));
 
-        rresult!(
+        sresult!(
             udaf.accumulator(accumulator_args.into())
                 .map(FFI_Accumulator::from)
         )
@@ -201,13 +198,13 @@ unsafe extern "C" fn accumulator_fn_wrapper(
 unsafe extern "C" fn create_sliding_accumulator_fn_wrapper(
     udaf: &FFI_AggregateUDF,
     args: FFI_AccumulatorArgs,
-) -> FFIResult<FFI_Accumulator> {
+) -> FFI_Result<FFI_Accumulator> {
     unsafe {
         let udaf = udaf.inner();
 
-        let accumulator_args = &rresult_return!(ForeignAccumulatorArgs::try_from(args));
+        let accumulator_args = &sresult_return!(ForeignAccumulatorArgs::try_from(args));
 
-        rresult!(
+        sresult!(
             udaf.create_sliding_accumulator(accumulator_args.into())
                 .map(FFI_Accumulator::from)
         )
@@ -217,13 +214,13 @@ unsafe extern "C" fn create_sliding_accumulator_fn_wrapper(
 unsafe extern "C" fn create_groups_accumulator_fn_wrapper(
     udaf: &FFI_AggregateUDF,
     args: FFI_AccumulatorArgs,
-) -> FFIResult<FFI_GroupsAccumulator> {
+) -> FFI_Result<FFI_GroupsAccumulator> {
     unsafe {
         let udaf = udaf.inner();
 
-        let accumulator_args = &rresult_return!(ForeignAccumulatorArgs::try_from(args));
+        let accumulator_args = &sresult_return!(ForeignAccumulatorArgs::try_from(args));
 
-        rresult!(
+        sresult!(
             udaf.create_groups_accumulator(accumulator_args.into())
                 .map(FFI_GroupsAccumulator::from)
         )
@@ -249,12 +246,12 @@ unsafe extern "C" fn groups_accumulator_supported_fn_wrapper(
 unsafe extern "C" fn with_beneficial_ordering_fn_wrapper(
     udaf: &FFI_AggregateUDF,
     beneficial_ordering: bool,
-) -> FFIResult<ROption<FFI_AggregateUDF>> {
+) -> FFI_Result<FFI_Option<FFI_AggregateUDF>> {
     unsafe {
         let udaf = udaf.inner().as_ref().clone();
 
-        let result = rresult_return!(udaf.with_beneficial_ordering(beneficial_ordering));
-        let result = rresult_return!(
+        let result = sresult_return!(udaf.with_beneficial_ordering(beneficial_ordering));
+        let result = sresult_return!(
             result
                 .map(|func| func.with_beneficial_ordering(beneficial_ordering))
                 .transpose()
@@ -262,25 +259,25 @@ unsafe extern "C" fn with_beneficial_ordering_fn_wrapper(
         .flatten()
         .map(|func| FFI_AggregateUDF::from(Arc::new(func)));
 
-        RResult::ROk(result.into())
+        FFI_Result::Ok(result.into())
     }
 }
 
 unsafe extern "C" fn state_fields_fn_wrapper(
     udaf: &FFI_AggregateUDF,
-    name: &RStr,
-    input_fields: RVec<WrappedSchema>,
+    name: &SStr,
+    input_fields: SVec<WrappedSchema>,
     return_field: WrappedSchema,
-    ordering_fields: RVec<RVec<u8>>,
+    ordering_fields: SVec<SVec<u8>>,
     is_distinct: bool,
-) -> FFIResult<RVec<RVec<u8>>> {
+) -> FFI_Result<SVec<SVec<u8>>> {
     unsafe {
         let udaf = udaf.inner();
 
-        let input_fields = &rresult_return!(rvec_wrapped_to_vec_fieldref(&input_fields));
-        let return_field = rresult_return!(Field::try_from(&return_field.0)).into();
+        let input_fields = &sresult_return!(rvec_wrapped_to_vec_fieldref(&input_fields));
+        let return_field = sresult_return!(Field::try_from(&return_field.0)).into();
 
-        let ordering_fields = &rresult_return!(
+        let ordering_fields = &sresult_return!(
             ordering_fields
                 .into_iter()
                 .map(|field_bytes| datafusion_proto_common::Field::decode(
@@ -290,7 +287,7 @@ unsafe extern "C" fn state_fields_fn_wrapper(
         );
 
         let ordering_fields =
-            &rresult_return!(parse_proto_fields_to_fields(ordering_fields))
+            &sresult_return!(parse_proto_fields_to_fields(ordering_fields))
                 .into_iter()
                 .map(Arc::new)
                 .collect::<Vec<_>>();
@@ -303,8 +300,8 @@ unsafe extern "C" fn state_fields_fn_wrapper(
             is_distinct,
         };
 
-        let state_fields = rresult_return!(udaf.state_fields(args));
-        let state_fields = rresult_return!(
+        let state_fields = sresult_return!(udaf.state_fields(args));
+        let state_fields = sresult_return!(
             state_fields
                 .iter()
                 .map(|f| f.as_ref())
@@ -313,10 +310,10 @@ unsafe extern "C" fn state_fields_fn_wrapper(
                 .collect::<Result<Vec<_>>>()
         )
         .into_iter()
-        .map(|field| field.encode_to_vec().into())
+        .map(|field| field.encode_to_vec().into_iter().collect())
         .collect();
 
-        RResult::ROk(state_fields)
+        FFI_Result::Ok(state_fields)
     }
 }
 
@@ -326,26 +323,38 @@ unsafe extern "C" fn order_sensitivity_fn_wrapper(
     unsafe { udaf.inner().order_sensitivity().into() }
 }
 
+unsafe extern "C" fn supports_null_handling_clause_fn_wrapper(
+    udaf: &FFI_AggregateUDF,
+) -> bool {
+    unsafe { udaf.inner().supports_null_handling_clause() }
+}
+
+unsafe extern "C" fn distinct_handling_fn_wrapper(
+    udaf: &FFI_AggregateUDF,
+) -> FFI_DistinctHandling {
+    unsafe { udaf.inner().distinct_handling().into() }
+}
+
 unsafe extern "C" fn coerce_types_fn_wrapper(
     udaf: &FFI_AggregateUDF,
-    arg_types: RVec<WrappedSchema>,
-) -> FFIResult<RVec<WrappedSchema>> {
+    arg_types: SVec<WrappedSchema>,
+) -> FFI_Result<SVec<WrappedSchema>> {
     unsafe {
         let udaf = udaf.inner();
 
-        let arg_types = rresult_return!(rvec_wrapped_to_vec_datatype(&arg_types));
+        let arg_types = sresult_return!(rvec_wrapped_to_vec_datatype(&arg_types));
 
         let arg_fields = arg_types
             .iter()
             .map(|dt| Field::new("f", dt.clone(), true))
             .map(Arc::new)
             .collect::<Vec<_>>();
-        let return_types = rresult_return!(fields_with_udf(&arg_fields, udaf.as_ref()))
+        let return_types = sresult_return!(fields_with_udf(&arg_fields, udaf.as_ref()))
             .into_iter()
             .map(|f| f.data_type().to_owned())
             .collect::<Vec<_>>();
 
-        rresult!(vec_datatype_to_rvec_wrapped(&return_types))
+        sresult!(vec_datatype_to_rvec_wrapped(&return_types))
     }
 }
 
@@ -353,7 +362,7 @@ unsafe extern "C" fn release_fn_wrapper(udaf: &mut FFI_AggregateUDF) {
     unsafe {
         debug_assert!(!udaf.private_data.is_null());
         let private_data =
-            Box::from_raw(udaf.private_data as *mut AggregateUDFPrivateData);
+            Box::from_raw(udaf.private_data.cast::<AggregateUDFPrivateData>());
         drop(private_data);
         udaf.private_data = std::ptr::null_mut();
     }
@@ -371,8 +380,13 @@ impl Clone for FFI_AggregateUDF {
 
 impl From<Arc<AggregateUDF>> for FFI_AggregateUDF {
     fn from(udaf: Arc<AggregateUDF>) -> Self {
+        if let Some(udaf) = udaf.inner().downcast_ref::<ForeignAggregateUDF>() {
+            return udaf.udaf.clone();
+        }
+
         let name = udaf.name().into();
         let aliases = udaf.aliases().iter().map(|a| a.to_owned().into()).collect();
+        #[expect(deprecated)]
         let is_nullable = udaf.is_nullable();
         let volatility = udaf.signature().volatility.into();
 
@@ -394,8 +408,10 @@ impl From<Arc<AggregateUDF>> for FFI_AggregateUDF {
             coerce_types: coerce_types_fn_wrapper,
             clone: clone_fn_wrapper,
             release: release_fn_wrapper,
-            private_data: Box::into_raw(private_data) as *mut c_void,
+            private_data: Box::into_raw(private_data).cast::<c_void>(),
             library_marker_id: crate::get_library_marker_id,
+            supports_null_handling_clause: supports_null_handling_clause_fn_wrapper,
+            distinct_handling: distinct_handling_fn_wrapper,
         }
     }
 }
@@ -453,10 +469,6 @@ impl From<&FFI_AggregateUDF> for Arc<dyn AggregateUDFImpl> {
 }
 
 impl AggregateUDFImpl for ForeignAggregateUDF {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
     fn name(&self) -> &str {
         self.udaf.name.as_str()
     }
@@ -497,7 +509,7 @@ impl AggregateUDFImpl for ForeignAggregateUDF {
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
         unsafe {
-            let name = RStr::from_str(args.name);
+            let name = SStr::from(args.name);
             let input_fields = vec_fieldref_to_rvec_wrapped(args.input_fields)?;
             let return_field =
                 WrappedSchema(FFI_ArrowSchema::try_from(args.return_field.as_ref())?);
@@ -509,7 +521,7 @@ impl AggregateUDFImpl for ForeignAggregateUDF {
                 .map(|v| v.map_err(DataFusionError::from))
                 .collect::<Result<Vec<_>>>()?
                 .into_iter()
-                .map(|proto_field| proto_field.encode_to_vec().into())
+                .map(|proto_field| proto_field.encode_to_vec().into_iter().collect())
                 .collect();
 
             let fields = df_result!((self.udaf.state_fields)(
@@ -594,6 +606,14 @@ impl AggregateUDFImpl for ForeignAggregateUDF {
         unsafe { (self.udaf.order_sensitivity)(&self.udaf).into() }
     }
 
+    fn supports_null_handling_clause(&self) -> bool {
+        unsafe { (self.udaf.supports_null_handling_clause)(&self.udaf) }
+    }
+
+    fn distinct_handling(&self) -> DistinctHandling {
+        unsafe { (self.udaf.distinct_handling)(&self.udaf).into() }
+    }
+
     fn simplify(&self) -> Option<AggregateFunctionSimplification> {
         None
     }
@@ -609,7 +629,7 @@ impl AggregateUDFImpl for ForeignAggregateUDF {
 }
 
 #[repr(C)]
-#[derive(Debug, StableAbi)]
+#[derive(Debug)]
 pub enum FFI_AggregateOrderSensitivity {
     Insensitive,
     HardRequirement,
@@ -639,12 +659,41 @@ impl From<AggregateOrderSensitivity> for FFI_AggregateOrderSensitivity {
     }
 }
 
+#[repr(C)]
+#[derive(Debug)]
+pub enum FFI_DistinctHandling {
+    Insensitive,
+    Sensitive,
+    Unsupported,
+}
+
+impl From<FFI_DistinctHandling> for DistinctHandling {
+    fn from(value: FFI_DistinctHandling) -> Self {
+        match value {
+            FFI_DistinctHandling::Insensitive => Self::Insensitive,
+            FFI_DistinctHandling::Sensitive => Self::Sensitive,
+            FFI_DistinctHandling::Unsupported => Self::Unsupported,
+        }
+    }
+}
+
+impl From<DistinctHandling> for FFI_DistinctHandling {
+    fn from(value: DistinctHandling) -> Self {
+        match value {
+            DistinctHandling::Insensitive => Self::Insensitive,
+            DistinctHandling::Sensitive => Self::Sensitive,
+            DistinctHandling::Unsupported => Self::Unsupported,
+            // `DistinctHandling` is non_exhaustive, so map any variant added
+            // later to the default.
+            _ => Self::Sensitive,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::any::Any;
-    use std::collections::HashMap;
 
-    use arrow::datatypes::Schema;
+    use arrow::datatypes::{Metadata, Schema};
     use datafusion::common::create_array;
     use datafusion::functions_aggregate::sum::Sum;
     use datafusion::physical_expr::PhysicalSortExpr;
@@ -659,10 +708,6 @@ mod tests {
     }
 
     impl AggregateUDFImpl for SumWithCopiedMetadata {
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-
         fn name(&self) -> &str {
             self.inner.name()
         }
@@ -765,16 +810,44 @@ mod tests {
         let foreign_udaf: Arc<dyn AggregateUDFImpl> = (&local_udaf).into();
         let foreign_udaf = AggregateUDF::new_from_shared_impl(foreign_udaf);
 
-        let metadata: HashMap<String, String> =
-            [("a_key".to_string(), "a_value".to_string())]
-                .into_iter()
-                .collect();
+        let metadata = Metadata::new().with("a_key", "a_value");
         let input_field = Arc::new(
             Field::new("a", DataType::Float64, false).with_metadata(metadata.clone()),
         );
         let return_field = foreign_udaf.return_field(&[input_field])?;
 
         assert_eq!(&metadata, return_field.metadata());
+        Ok(())
+    }
+
+    #[test]
+    fn test_supports_null_handling_clause() -> Result<()> {
+        let first_value = create_test_foreign_udaf(
+            datafusion::functions_aggregate::first_last::FirstValue::new(),
+        )?;
+        assert!(first_value.supports_null_handling_clause());
+
+        let sum = create_test_foreign_udaf(Sum::new())?;
+        assert!(!sum.supports_null_handling_clause());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_distinct_handling() -> Result<()> {
+        let min = create_test_foreign_udaf(
+            datafusion::functions_aggregate::min_max::Min::new(),
+        )?;
+        assert_eq!(min.distinct_handling(), DistinctHandling::Insensitive);
+
+        let sum = create_test_foreign_udaf(Sum::new())?;
+        assert_eq!(sum.distinct_handling(), DistinctHandling::Sensitive);
+
+        let stddev = create_test_foreign_udaf(
+            datafusion::functions_aggregate::stddev::Stddev::new(),
+        )?;
+        assert_eq!(stddev.distinct_handling(), DistinctHandling::Unsupported);
+
         Ok(())
     }
 
@@ -792,6 +865,9 @@ mod tests {
         );
 
         let a_field = Arc::new(Field::new("a", DataType::Float64, true));
+
+        let expected_ordering_field =
+            Arc::new(a_field.as_ref().clone().with_name("a[ordering_0]"));
         let state_fields = foreign_udaf.state_fields(StateFieldsArgs {
             name: "a",
             input_fields: &[Field::new("f", DataType::Float64, true).into()],
@@ -801,7 +877,7 @@ mod tests {
         })?;
 
         assert_eq!(state_fields.len(), 3);
-        assert_eq!(state_fields[1], a_field);
+        assert_eq!(state_fields[1], expected_ordering_field);
         Ok(())
     }
 
@@ -848,6 +924,18 @@ mod tests {
     }
 
     #[test]
+    fn test_round_trip_all_distinct_handlings() {
+        for handling in [
+            DistinctHandling::Insensitive,
+            DistinctHandling::Sensitive,
+            DistinctHandling::Unsupported,
+        ] {
+            let ffi_handling: FFI_DistinctHandling = handling.into();
+            assert_eq!(DistinctHandling::from(ffi_handling), handling);
+        }
+    }
+
+    #[test]
     fn test_ffi_udaf_local_bypass() -> Result<()> {
         let original_udaf = Sum::new();
         let original_udaf = Arc::new(AggregateUDF::from(original_udaf));
@@ -856,17 +944,12 @@ mod tests {
 
         // Verify local libraries can be downcast to their original
         let foreign_udaf: Arc<dyn AggregateUDFImpl> = (&ffi_udaf).into();
-        assert!(foreign_udaf.as_any().downcast_ref::<Sum>().is_some());
+        assert!(foreign_udaf.is::<Sum>());
 
         // Verify different library markers generate foreign providers
         ffi_udaf.library_marker_id = crate::mock_foreign_marker_id;
         let foreign_udaf: Arc<dyn AggregateUDFImpl> = (&ffi_udaf).into();
-        assert!(
-            foreign_udaf
-                .as_any()
-                .downcast_ref::<ForeignAggregateUDF>()
-                .is_some()
-        );
+        assert!(foreign_udaf.is::<ForeignAggregateUDF>());
 
         Ok(())
     }

@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use arrow::datatypes::Schema;
 use datafusion::catalog::CatalogProvider;
@@ -26,7 +13,6 @@ use datafusion_catalog::memory::*;
 use datafusion_catalog::{SchemaProvider, TableProvider};
 use datafusion_common::test_util::batches_to_string;
 use insta::assert_snapshot;
-use std::any::Any;
 use std::sync::Arc;
 
 #[test]
@@ -83,15 +69,14 @@ fn default_register_schema_not_supported() {
     #[derive(Debug)]
     struct TestProvider {}
     impl CatalogProvider for TestProvider {
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-
-        fn schema_names(&self) -> Vec<String> {
+        fn schema_names(&self) -> datafusion_common::Result<Vec<String>> {
             unimplemented!()
         }
 
-        fn schema(&self, _name: &str) -> Option<Arc<dyn SchemaProvider>> {
+        fn schema(
+            &self,
+            _name: &str,
+        ) -> datafusion_common::Result<Option<Arc<dyn SchemaProvider>>> {
             unimplemented!()
         }
     }
@@ -105,14 +90,18 @@ fn default_register_schema_not_supported() {
             e.strip_backtrace(),
             "This feature is not implemented: Registering new schemas is not supported"
         ),
-    };
+    }
 }
 
 #[tokio::test]
 async fn test_mem_provider() {
     let provider = MemorySchemaProvider::new();
     let table_name = "test_table_exist";
-    assert!(!provider.table_exist(table_name));
+    assert!(
+        !provider
+            .table_exist(table_name)
+            .expect("table existence lookup should succeed")
+    );
     assert!(provider.deregister_table(table_name).unwrap().is_none());
     let test_table = EmptyTable::new(Arc::new(Schema::empty()));
     // register table successfully
@@ -122,7 +111,11 @@ async fn test_mem_provider() {
             .unwrap()
             .is_none()
     );
-    assert!(provider.table_exist(table_name));
+    assert!(
+        provider
+            .table_exist(table_name)
+            .expect("table existence lookup should succeed")
+    );
     let other_table = EmptyTable::new(Arc::new(Schema::empty()));
     let result = provider.register_table(table_name.to_string(), Arc::new(other_table));
     assert!(result.is_err(), "The table test_table_exist already exists");

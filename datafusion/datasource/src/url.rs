@@ -1,25 +1,12 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::sync::Arc;
 
 use datafusion_common::{DataFusionError, Result, TableReference};
-use datafusion_execution::cache::TableScopedPath;
 use datafusion_execution::cache::cache_manager::CachedFileList;
+use datafusion_execution::cache::cache_manager::TableScopedPath;
 use datafusion_execution::object_store::ObjectStoreUrl;
 use datafusion_session::Session;
 
@@ -30,7 +17,7 @@ use itertools::Itertools;
 use log::debug;
 use object_store::path::DELIMITER;
 use object_store::path::Path;
-use object_store::{ObjectMeta, ObjectStore};
+use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use url::Url;
 
 /// A parsed URL identifying files for a listing table, see [`ListingTableUrl::parse`]
@@ -220,8 +207,8 @@ impl ListingTableUrl {
     pub fn file_extension(&self) -> Option<&str> {
         if let Some(mut segments) = self.url.path_segments()
             && let Some(last_segment) = segments.next_back()
-            && last_segment.contains(".")
-            && !last_segment.ends_with(".")
+            && last_segment.contains('.')
+            && !last_segment.ends_with('.')
         {
             return last_segment.split('.').next_back();
         }
@@ -258,7 +245,7 @@ impl ListingTableUrl {
         let full_prefix = if let Some(ref p) = prefix {
             let mut parts = self.prefix.parts().collect::<Vec<_>>();
             parts.extend(p.parts());
-            Path::from_iter(parts.into_iter())
+            Path::from_iter(parts)
         } else {
             self.prefix.clone()
         };
@@ -368,14 +355,8 @@ impl ListingTableUrl {
 /// * `prefix` - Optional prefix relative to table base for filtering results
 ///
 /// # Cache Behavior:
-/// The cache key is always `table_base_path`. When a prefix-filtered listing
-/// is requested via `prefix`, the cache:
-/// - Looks up `table_base_path` in the cache
-/// - Filters results to match `table_base_path/prefix`
-/// - Returns filtered results without a storage call
-///
-/// On cache miss, the full table is always listed and cached, ensuring
-/// subsequent prefix queries can be served from cache.
+/// A full table listing can satisfy a prefix-filtered request by filtering the
+/// cached files. On cache miss, only the requested path is listed and cached.
 async fn list_with_cache<'b>(
     ctx: &'b dyn Session,
     store: &'b dyn ObjectStore,
@@ -399,29 +380,32 @@ async fn list_with_cache<'b>(
             .map(|res| res.map_err(|e| DataFusionError::ObjectStore(Box::new(e))))
             .boxed()),
         Some(cache) => {
-            // Build the filter prefix (only Some if prefix was requested)
             let filter_prefix = prefix.is_some().then(|| full_prefix.clone());
 
             let table_scoped_base_path = TableScopedPath {
                 table: table_ref.cloned(),
                 path: table_base_path.clone(),
             };
+            let table_scoped_list_path = TableScopedPath {
+                table: table_ref.cloned(),
+                path: full_prefix.clone(),
+            };
 
-            // Try cache lookup - get returns CachedFileList
             let vec = if let Some(cached) = cache.get(&table_scoped_base_path) {
                 debug!("Hit list files cache");
                 cached.files_matching_prefix(&filter_prefix)
+            } else if let Some(cached) = cache.get(&table_scoped_list_path) {
+                debug!("Hit list files cache for requested path");
+                cached.files_matching_prefix(&None)
             } else {
-                // Cache miss - always list and cache the full table
-                // This ensures we have complete data for future prefix queries
                 let mut vec = store
-                    .list(Some(table_base_path))
+                    .list(Some(&full_prefix))
                     .try_collect::<Vec<ObjectMeta>>()
                     .await?;
                 vec.shrink_to_fit(); // Right-size before caching
                 let cached: CachedFileList = vec.into();
-                let result = cached.files_matching_prefix(&filter_prefix);
-                cache.put(&table_scoped_base_path, cached);
+                let result = cached.files_matching_prefix(&None);
+                cache.put(&table_scoped_list_path, cached);
                 result
             };
             Ok(
@@ -517,17 +501,21 @@ mod tests {
     use datafusion_execution::config::SessionConfig;
     use datafusion_execution::runtime_env::RuntimeEnv;
     use datafusion_expr::execution_props::ExecutionProps;
-    use datafusion_expr::{AggregateUDF, Expr, LogicalPlan, ScalarUDF, WindowUDF};
+    use datafusion_expr::registry::ExtensionTypeRegistryRef;
+    use datafusion_expr::{
+        AggregateUDF, Expr, HigherOrderUDF, LogicalPlan, ScalarUDF, WindowUDF,
+    };
     use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
     use datafusion_physical_plan::ExecutionPlan;
+    use datafusion_session::{CatalogProviderList, EmptyCatalogProviderList};
     use object_store::{
-        GetOptions, GetResult, ListResult, MultipartUpload, PutMultipartOptions,
-        PutPayload,
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload,
+        PutMultipartOptions, PutPayload,
     };
     use std::any::Any;
     use std::collections::HashMap;
     use std::ops::Range;
-    use std::sync::Arc;
+    use std::sync::Mutex;
     use tempfile::tempdir;
 
     #[test]
@@ -536,7 +524,7 @@ mod tests {
         let root = root.to_string_lossy();
 
         let url = ListingTableUrl::parse(root).unwrap();
-        let child = url.prefix.child("partition").child("file");
+        let child = url.prefix.clone().join("partition").join("file");
 
         let prefix: Vec<_> = url.strip_prefix(&child).unwrap().collect();
         assert_eq!(prefix, vec!["partition", "file"]);
@@ -744,10 +732,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_list_files() -> Result<()> {
-        let store = MockObjectStore {
-            in_mem: object_store::memory::InMemory::new(),
-            forbidden_paths: vec!["forbidden/e.parquet".into()],
-        };
+        let store =
+            MockObjectStore::with_forbidden_paths(vec!["forbidden/e.parquet".into()]);
 
         // Create some files:
         create_file(&store, "a.parquet").await;
@@ -845,10 +831,7 @@ mod tests {
     async fn test_cache_path_equivalence() -> Result<()> {
         use datafusion_execution::runtime_env::RuntimeEnvBuilder;
 
-        let store = MockObjectStore {
-            in_mem: object_store::memory::InMemory::new(),
-            forbidden_paths: vec![],
-        };
+        let store = MockObjectStore::new();
 
         // Create test files with partition-style paths
         create_file(&store, "/table/year=2023/data1.parquet").await;
@@ -946,15 +929,138 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn test_cache_miss_with_prefix_lists_prefixed_path() -> Result<()> {
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+
+        let store = MockObjectStore::new();
+        create_file(&store, "/table/year=2023/data1.parquet").await;
+        create_file(&store, "/table/year=2024/month=06/data2.parquet").await;
+        create_file(&store, "/table/year=2024/month=12/data3.parquet").await;
+
+        let runtime = RuntimeEnvBuilder::new()
+            .with_object_list_cache_limit(1024 * 1024)
+            .build_arc()?;
+        let session = MockSession::with_runtime_env(runtime);
+        let url = ListingTableUrl::parse("/table/")?;
+        let prefix = Path::from("year=2024/month=06");
+
+        let results: Vec<String> = url
+            .list_prefixed_files(&session, &store, Some(prefix.clone()), "parquet")
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?
+            .into_iter()
+            .map(|m| m.location.to_string())
+            .collect();
+
+        assert_eq!(results, vec!["table/year=2024/month=06/data2.parquet"]);
+        assert_eq!(
+            store.list_prefixes(),
+            vec![Some(Path::from("table/year=2024/month=06"))]
+        );
+
+        let results: Vec<String> = url
+            .list_prefixed_files(&session, &store, Some(prefix), "parquet")
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?
+            .into_iter()
+            .map(|m| m.location.to_string())
+            .collect();
+
+        assert_eq!(results, vec!["table/year=2024/month=06/data2.parquet"]);
+        assert_eq!(
+            store.list_prefixes(),
+            vec![Some(Path::from("table/year=2024/month=06"))]
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_prefix_cache_does_not_satisfy_broader_listing() -> Result<()> {
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+
+        let store = MockObjectStore::new();
+        create_file(&store, "/sales/region=US/q1/data.parquet").await;
+        create_file(&store, "/sales/region=US/q2/data.parquet").await;
+        create_file(&store, "/sales/region=EU/q1.parquet").await;
+
+        let runtime = RuntimeEnvBuilder::new()
+            .with_object_list_cache_limit(1024 * 1024)
+            .build_arc()?;
+        let mut session = MockSession::with_runtime_env(runtime);
+        session
+            .config
+            .options_mut()
+            .execution
+            .listing_table_ignore_subdirectory = false;
+        let url = ListingTableUrl::parse("/sales/")?;
+
+        let q1_results: Vec<String> = url
+            .list_prefixed_files(
+                &session,
+                &store,
+                Some(Path::from("region=US/q1")),
+                "parquet",
+            )
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?
+            .into_iter()
+            .map(|m| m.location.to_string())
+            .collect();
+        assert_eq!(q1_results, vec!["sales/region=US/q1/data.parquet"]);
+
+        let us_results: Vec<String> = url
+            .list_prefixed_files(
+                &session,
+                &store,
+                Some(Path::from("region=US")),
+                "parquet",
+            )
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?
+            .into_iter()
+            .map(|m| m.location.to_string())
+            .collect();
+        assert_eq!(
+            us_results,
+            vec![
+                "sales/region=US/q1/data.parquet",
+                "sales/region=US/q2/data.parquet"
+            ]
+        );
+
+        let full_results: Vec<String> = url
+            .list_prefixed_files(&session, &store, None, "parquet")
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?
+            .into_iter()
+            .map(|m| m.location.to_string())
+            .collect();
+        assert_eq!(full_results.len(), 3);
+        assert_eq!(
+            store.list_prefixes(),
+            vec![
+                Some(Path::from("sales/region=US/q1")),
+                Some(Path::from("sales/region=US")),
+                Some(Path::from("sales"))
+            ]
+        );
+
+        Ok(())
+    }
+
     /// Tests that prefix queries can be served from a cached full-table listing
     #[tokio::test]
     async fn test_cache_serves_partition_from_full_listing() -> Result<()> {
         use datafusion_execution::runtime_env::RuntimeEnvBuilder;
 
-        let store = MockObjectStore {
-            in_mem: object_store::memory::InMemory::new(),
-            forbidden_paths: vec![],
-        };
+        let store = MockObjectStore::new();
 
         // Create test files
         create_file(&store, "/sales/region=US/q1.parquet").await;
@@ -979,6 +1085,7 @@ mod tests {
             .map(|m| m.location.to_string())
             .collect();
         assert_eq!(full_results.len(), 3);
+        assert_eq!(store.list_prefixes(), vec![Some(Path::from("sales"))]);
 
         // Second: query with prefix (should be served from cache)
         let mut us_results: Vec<String> = url
@@ -1000,6 +1107,7 @@ mod tests {
             us_results,
             vec!["sales/region=US/q1.parquet", "sales/region=US/q2.parquet"]
         );
+        assert_eq!(store.list_prefixes(), vec![Some(Path::from("sales"))]);
 
         // Third: different prefix (also from cache)
         let eu_results: Vec<String> = url
@@ -1017,6 +1125,7 @@ mod tests {
             .collect();
 
         assert_eq!(eu_results, vec!["sales/region=EU/q1.parquet"]);
+        assert_eq!(store.list_prefixes(), vec![Some(Path::from("sales"))]);
 
         Ok(())
     }
@@ -1076,6 +1185,25 @@ mod tests {
     struct MockObjectStore {
         in_mem: object_store::memory::InMemory,
         forbidden_paths: Vec<Path>,
+        list_prefixes: Arc<Mutex<Vec<Option<Path>>>>,
+    }
+
+    impl MockObjectStore {
+        fn new() -> Self {
+            Self::with_forbidden_paths(vec![])
+        }
+
+        fn with_forbidden_paths(forbidden_paths: Vec<Path>) -> Self {
+            Self {
+                in_mem: object_store::memory::InMemory::new(),
+                forbidden_paths,
+                list_prefixes: Default::default(),
+            }
+        }
+
+        fn list_prefixes(&self) -> Vec<Option<Path>> {
+            self.list_prefixes.lock().unwrap().clone()
+        }
     }
 
     impl std::fmt::Display for MockObjectStore {
@@ -1108,7 +1236,14 @@ mod tests {
             location: &Path,
             options: GetOptions,
         ) -> object_store::Result<GetResult> {
-            self.in_mem.get_opts(location, options).await
+            if options.head && self.forbidden_paths.contains(location) {
+                Err(object_store::Error::PermissionDenied {
+                    path: location.to_string(),
+                    source: "forbidden".into(),
+                })
+            } else {
+                self.in_mem.get_opts(location, options).await
+            }
         }
 
         async fn get_ranges(
@@ -1119,25 +1254,18 @@ mod tests {
             self.in_mem.get_ranges(location, ranges).await
         }
 
-        async fn head(&self, location: &Path) -> object_store::Result<ObjectMeta> {
-            if self.forbidden_paths.contains(location) {
-                Err(object_store::Error::PermissionDenied {
-                    path: location.to_string(),
-                    source: "forbidden".into(),
-                })
-            } else {
-                self.in_mem.head(location).await
-            }
-        }
-
-        async fn delete(&self, location: &Path) -> object_store::Result<()> {
-            self.in_mem.delete(location).await
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            self.in_mem.delete_stream(locations)
         }
 
         fn list(
             &self,
             prefix: Option<&Path>,
         ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.list_prefixes.lock().unwrap().push(prefix.cloned());
             self.in_mem.list(prefix)
         }
 
@@ -1148,16 +1276,13 @@ mod tests {
             self.in_mem.list_with_delimiter(prefix).await
         }
 
-        async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
-            self.in_mem.copy(from, to).await
-        }
-
-        async fn copy_if_not_exists(
+        async fn copy_opts(
             &self,
             from: &Path,
             to: &Path,
+            options: CopyOptions,
         ) -> object_store::Result<()> {
-            self.in_mem.copy_if_not_exists(from, to).await
+            self.in_mem.copy_opts(from, to, options).await
         }
     }
 
@@ -1193,6 +1318,10 @@ mod tests {
             &self.config
         }
 
+        fn catalog_list(&self) -> Arc<dyn CatalogProviderList> {
+            Arc::new(EmptyCatalogProviderList)
+        }
+
         async fn create_physical_plan(
             &self,
             _logical_plan: &LogicalPlan,
@@ -1212,11 +1341,19 @@ mod tests {
             unimplemented!()
         }
 
+        fn higher_order_functions(&self) -> &HashMap<String, Arc<HigherOrderUDF>> {
+            unimplemented!()
+        }
+
         fn aggregate_functions(&self) -> &HashMap<String, Arc<AggregateUDF>> {
             unimplemented!()
         }
 
         fn window_functions(&self) -> &HashMap<String, Arc<WindowUDF>> {
+            unimplemented!()
+        }
+
+        fn extension_type_registry(&self) -> &ExtensionTypeRegistryRef {
             unimplemented!()
         }
 

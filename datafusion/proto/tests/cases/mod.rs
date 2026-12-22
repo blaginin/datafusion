@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion::logical_expr::ColumnarValue;
@@ -21,19 +8,22 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion_common::plan_err;
 use datafusion_expr::function::AccumulatorArgs;
 use datafusion_expr::{
-    Accumulator, AggregateUDFImpl, LimitEffect, PartitionEvaluator, ScalarFunctionArgs,
-    ScalarUDFImpl, Signature, Volatility, WindowUDFImpl,
+    Accumulator, AggregateUDFImpl, HigherOrderFunctionArgs, HigherOrderReturnFieldArgs,
+    HigherOrderSignature, HigherOrderUDFImpl, LambdaParametersProgress, LimitEffect,
+    PartitionEvaluator, ScalarFunctionArgs, ScalarUDFImpl, Signature, ValueOrLambda,
+    Volatility, WindowUDFImpl,
 };
 use datafusion_functions_window_common::field::WindowUDFFieldArgs;
 use datafusion_functions_window_common::partition::PartitionEvaluatorArgs;
-use std::any::Any;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::Arc;
 
+mod plans;
+mod public_conversions;
 mod roundtrip_logical_plan;
-mod roundtrip_physical_plan;
 mod serialize;
+mod stack_safety;
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct MyRegexUdf {
@@ -56,9 +46,6 @@ impl MyRegexUdf {
 
 /// Implement the ScalarUDFImpl trait for MyRegexUdf
 impl ScalarUDFImpl for MyRegexUdf {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "regex_udf"
     }
@@ -105,9 +92,6 @@ impl MyAggregateUDF {
 }
 
 impl AggregateUDFImpl for MyAggregateUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "aggregate_udf"
     }
@@ -150,10 +134,6 @@ impl CustomUDWF {
 }
 
 impl WindowUDFImpl for CustomUDWF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn name(&self) -> &str {
         "custom_udwf"
     }
@@ -188,6 +168,68 @@ impl PartitionEvaluator for CustomUDWFEvaluator {}
 
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub(in crate::cases) struct CustomUDWFNode {
+    #[prost(string, tag = "1")]
+    pub payload: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(in crate::cases) struct MyHigherOrderUDF {
+    signature: HigherOrderSignature,
+    pub payload: String,
+}
+
+impl MyHigherOrderUDF {
+    pub fn new(payload: String) -> Self {
+        Self {
+            signature: HigherOrderSignature::any(2, Volatility::Immutable),
+            payload,
+        }
+    }
+}
+
+impl HigherOrderUDFImpl for MyHigherOrderUDF {
+    fn name(&self) -> &str {
+        "higher_order_udf"
+    }
+
+    fn signature(&self) -> &HigherOrderSignature {
+        &self.signature
+    }
+
+    fn lambda_parameters(
+        &self,
+        _step: usize,
+        fields: &[ValueOrLambda<FieldRef, Option<FieldRef>>],
+    ) -> datafusion_common::Result<LambdaParametersProgress> {
+        let Some(ValueOrLambda::Value(list)) = fields.first() else {
+            return plan_err!("higher_order_udf expects a list as first argument");
+        };
+        let element = match list.data_type() {
+            DataType::List(field) | DataType::LargeList(field) => Arc::clone(field),
+            other => {
+                return plan_err!("higher_order_udf expected a list, got {other}");
+            }
+        };
+        Ok(LambdaParametersProgress::Complete(vec![vec![element]]))
+    }
+
+    fn return_field_from_args(
+        &self,
+        _args: HigherOrderReturnFieldArgs,
+    ) -> datafusion_common::Result<FieldRef> {
+        Ok(Arc::new(Field::new("", DataType::Int64, true)))
+    }
+
+    fn invoke_with_args(
+        &self,
+        _args: HigherOrderFunctionArgs,
+    ) -> datafusion_common::Result<ColumnarValue> {
+        unimplemented!()
+    }
+}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub(in crate::cases) struct MyHigherOrderUdfNode {
     #[prost(string, tag = "1")]
     pub payload: String,
 }

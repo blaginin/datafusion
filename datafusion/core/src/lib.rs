@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/apache/datafusion/19fe44cf2f30cbdd63d4a4f52c74055163c6cc38/docs/logos/standalone_logo/logo_original.svg",
@@ -290,18 +277,25 @@
 //! possible, significant effort is spent planning and
 //! optimizing, in the following manner:
 //!
-//! 1. The [`LogicalPlan`] is checked and rewritten to enforce
-//!    semantic rules, such as type coercion, by [`AnalyzerRule`]s
+//! 1. The [`LogicalPlan`] is checked and rewritten by the [`Analyzer`], using
+//!    [`AnalyzerRule`]s, to enforce semantic rules such as type coercion.
 //!
-//! 2. The [`LogicalPlan`] is rewritten by [`OptimizerRule`]s, such as
-//!    projection and filter pushdown, to improve its efficiency.
+//! 2. The [`LogicalPlan`] is rewritten by the [`Optimizer`], using
+//!    [`OptimizerRule`]s such as projection and filter pushdown, to improve
+//!    its efficiency.
 //!
 //! 3. The [`LogicalPlan`] is converted to an [`ExecutionPlan`] by a
-//!    [`PhysicalPlanner`]
+//!    [`PhysicalPlanner`].
 //!
-//! 4. The [`ExecutionPlan`] is rewritten by
-//!    [`PhysicalOptimizerRule`]s, such as sort and join selection, to
-//!    improve its efficiency.
+//! 4. The [`ExecutionPlan`] is rewritten by the [`PhysicalOptimizer`], using
+//!    [`PhysicalOptimizerRule`]s such as join algorithm selection, to further
+//!    improve efficiency.
+//!
+//! There is not yet a physical counterpart to the [`Analyzer`]. The rules that
+//! make an [`ExecutionPlan`] executable, by enforcing its distribution and
+//! ordering requirements, currently run at the start of the
+//! [`PhysicalOptimizer`]. Moving them into a separate physical analyzer phase
+//! is tracked in <https://github.com/apache/datafusion/issues/26481>.
 //!
 //! ## Data Sources
 //!
@@ -429,7 +423,8 @@
 //! [`ArrayRef`]: arrow::array::ArrayRef
 //! [`Stream`]: futures::stream::Stream
 //!
-//! See the [implementors of `ExecutionPlan`] for a list of physical operators available.
+//! See [`ExecutionPlan`] for details on plan execution and reuse, and the [implementors
+//! of `ExecutionPlan`] for a list of physical operators available in DataFusion.
 //!
 //! [`RepartitionExec`]: https://docs.rs/datafusion/latest/datafusion/physical_plan/repartition/struct.RepartitionExec.html
 //! [Volcano style]: https://doi.org/10.1145/93605.98720
@@ -752,6 +747,9 @@
 //! [`Expr`]: datafusion_expr::Expr
 //! [`LogicalPlan`]: datafusion_expr::LogicalPlan
 //! [`AnalyzerRule`]: datafusion_optimizer::analyzer::AnalyzerRule
+//! [`Analyzer`]: datafusion_optimizer::Analyzer
+//! [`Optimizer`]: datafusion_optimizer::Optimizer
+//! [`PhysicalOptimizer`]: datafusion_physical_optimizer::optimizer::PhysicalOptimizer
 //! [`OptimizerRule`]: optimizer::optimizer::OptimizerRule
 //! [`ExecutionPlan`]: physical_plan::ExecutionPlan
 //! [`PhysicalPlanner`]: physical_planner::PhysicalPlanner
@@ -762,13 +760,11 @@
 //! [`RecordBatchReader`]: arrow::record_batch::RecordBatchReader
 //! [`Array`]: arrow::array::Array
 
-/// DataFusion crate version
-pub const DATAFUSION_VERSION: &str = env!("CARGO_PKG_VERSION");
-
 extern crate core;
-
 #[cfg(feature = "sql")]
 extern crate sqlparser;
+/// DataFusion crate version
+pub const DATAFUSION_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod dataframe;
 pub mod datasource;
@@ -786,7 +782,7 @@ pub use object_store;
 pub use parquet;
 
 #[cfg(feature = "avro")]
-pub use datafusion_datasource_avro::apache_avro;
+pub use datafusion_datasource_avro::arrow_avro;
 
 // re-export DataFusion sub-crates at the top level. Use `pub use *`
 // so that the contents of the subcrates appears in rustdocs
@@ -853,7 +849,19 @@ pub mod physical_plan {
 }
 
 // Reexport testing macros for compatibility
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
 pub use datafusion_common::assert_batches_eq;
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
 pub use datafusion_common::assert_batches_sorted_eq;
 
 /// re-export of [`datafusion_sql`] crate
@@ -893,10 +901,22 @@ pub mod variable {
     pub use datafusion_expr::var_provider::{VarProvider, VarType};
 }
 
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
 #[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
 pub mod test;
 
 mod schema_equivalence;
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
 pub mod test_util;
 
 #[cfg(doctest)]
@@ -1180,7 +1200,7 @@ doc_comment::doctest!(
 
 #[cfg(doctest)]
 doc_comment::doctest!(
-    "../../../docs/source/library-user-guide/upgrading.md",
+    "../../../docs/source/library-user-guide/upgrading/index.md",
     library_user_guide_upgrading
 );
 

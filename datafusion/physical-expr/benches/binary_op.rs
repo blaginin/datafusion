@@ -1,34 +1,28 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use arrow::array::{ArrayRef, Int32Array, Int64Array};
+use arrow::{array::StringArray, record_batch::RecordBatch};
 use arrow::{
-    array::BooleanArray,
+    array::{BooleanArray, Date32Array, Date64Array},
     datatypes::{DataType, Field, Schema},
 };
-use arrow::{array::StringArray, record_batch::RecordBatch};
 use criterion::{Criterion, criterion_group, criterion_main};
+use datafusion_common::ScalarValue;
 use datafusion_expr::{Operator, and, binary_expr, col, lit, or};
 use datafusion_physical_expr::{
     PhysicalExpr,
-    expressions::{BinaryExpr, Column},
+    expressions::{BinaryExpr, Column, Literal, cast, in_list},
     planner::logical2physical,
 };
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use std::hint::black_box;
 use std::sync::Arc;
+
+const DATE_ARRAY_LEN: usize = 8192;
+const MILLIS_PER_DAY: i64 = 86_400_000;
 
 /// Generates BooleanArrays with different true/false distributions for benchmarking.
 ///
@@ -231,6 +225,186 @@ fn benchmark_binary_op_in_short_circuit(c: &mut Criterion) {
     }
 }
 
+/// How each conjunct in [`benchmark_conjunction`] tests its column.
+#[derive(Clone, Copy, PartialEq)]
+enum ConjunctKind {
+    /// `c < x`
+    Lt,
+    /// `CAST(c AS BIGINT) < x`
+    CastLt,
+    /// `c IN (...)`
+    InList,
+    /// `c + 1 < x`
+    Plus,
+}
+
+/// Benchmarks left- and right-deep `AND` chains across selectivity, expression
+/// types, NULLs, and unused columns (#25035).
+///
+/// Run with `cargo bench --bench binary_op -- conjunction`.
+fn benchmark_conjunction(c: &mut Criterion) {
+    use ConjunctKind::*;
+    const NUM_ROWS: usize = 8192;
+    let mut rng = StdRng::seed_from_u64(25035);
+    let urls = generate_test_strings(NUM_ROWS).0;
+
+    // (per-conjunct pass rates, label, kind, null rate, regex suffix)
+    for (pass_rates, pass_rate_label, kind, null_rate, regex) in [
+        (&[0.5; 4] as &[f64], "0.5", Lt, 0.0, false),
+        (&[0.7; 8], "0.7", Lt, 0.0, false),
+        (&[0.9; 8], "0.9", Lt, 0.0, false),
+        (&[0.7; 16], "0.7", Lt, 0.0, false),
+        (&[0.7; 8], "0.7", Lt, 0.0, true),
+        (&[0.7; 8], "0.7", CastLt, 0.0, false),
+        (&[0.7; 8], "0.7", InList, 0.0, false),
+        // Nulls disable pre-selection (check_short_circuit returns None when the
+        // LHS has nulls), so both shapes should match; baseline for an n-ary fix.
+        (&[0.5; 4], "0.5", Lt, 0.1, true),
+        (&[0.7; 8], "0.7", Plus, 0.0, false),
+        // Selective c0 enables pre-selection in both shapes. Cover cheap and
+        // expensive remaining work to catch regressions where it helps today.
+        (
+            &[0.1, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9],
+            "0.1_then0.9",
+            Lt,
+            0.0,
+            false,
+        ),
+        (
+            &[0.1, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.9],
+            "0.1_then0.9",
+            Lt,
+            0.0,
+            true,
+        ),
+    ] {
+        let num_conjuncts = pass_rates.len();
+        // `InList` draws values from 0..10, the others from 0..1000.
+        let domain = if kind == InList { 10 } else { 1000 };
+        let conjunct_schema = Schema::new(
+            (0..num_conjuncts)
+                .map(|i| Field::new(format!("c{i}"), DataType::Int32, null_rate > 0.0))
+                .collect::<Vec<_>>(),
+        );
+        let mut conjuncts: Vec<Arc<dyn PhysicalExpr>> = pass_rates
+            .iter()
+            .enumerate()
+            .map(|(i, pass_rate)| {
+                let cutoff = (pass_rate * domain as f64) as i32;
+                let column = Arc::new(Column::new(&format!("c{i}"), i)) as _;
+                match kind {
+                    Lt => Arc::new(BinaryExpr::new(
+                        column,
+                        Operator::Lt,
+                        Arc::new(Literal::new(ScalarValue::Int32(Some(cutoff)))),
+                    )) as _,
+                    CastLt => Arc::new(BinaryExpr::new(
+                        cast(column, &conjunct_schema, DataType::Int64).unwrap(),
+                        Operator::Lt,
+                        Arc::new(Literal::new(ScalarValue::Int64(Some(cutoff as i64)))),
+                    )),
+                    Plus => Arc::new(BinaryExpr::new(
+                        Arc::new(BinaryExpr::new(
+                            column,
+                            Operator::Plus,
+                            Arc::new(Literal::new(ScalarValue::Int32(Some(1)))),
+                        )),
+                        Operator::Lt,
+                        Arc::new(Literal::new(ScalarValue::Int32(Some(cutoff + 1)))),
+                    )),
+                    InList => in_list(
+                        column,
+                        (0..cutoff)
+                            .map(|v| {
+                                Arc::new(Literal::new(ScalarValue::Int32(Some(v)))) as _
+                            })
+                            .collect(),
+                        &false,
+                        &conjunct_schema,
+                    )
+                    .unwrap(),
+                }
+            })
+            .collect();
+        if regex {
+            conjuncts.push(Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("url", num_conjuncts)),
+                Operator::RegexMatch,
+                Arc::new(Literal::new(ScalarValue::from(
+                    r#"^https://(\w+\.)?example\.(com|org)/"#,
+                ))),
+            )));
+        }
+        let left_deep = conjuncts
+            .iter()
+            .cloned()
+            .reduce(|l, r| Arc::new(BinaryExpr::new(l, Operator::And, r)))
+            .unwrap();
+        let right_deep = conjuncts
+            .iter()
+            .cloned()
+            .rev()
+            .reduce(|r, l| Arc::new(BinaryExpr::new(l, Operator::And, r)))
+            .unwrap();
+
+        let conjunct_columns: Vec<ArrayRef> = (0..num_conjuncts)
+            .map(|_| {
+                Arc::new(if null_rate > 0.0 {
+                    Int32Array::from_iter((0..NUM_ROWS).map(|_| {
+                        let value = rng.random_range(0..domain);
+                        (!rng.random_bool(null_rate)).then_some(value)
+                    }))
+                } else {
+                    Int32Array::from_iter_values(
+                        (0..NUM_ROWS).map(|_| rng.random_range(0..domain)),
+                    )
+                }) as ArrayRef
+            })
+            .collect();
+
+        for payload_columns in [0, 32] {
+            let mut fields = conjunct_schema.fields().to_vec();
+            let mut columns = conjunct_columns.clone();
+            if regex {
+                fields.push(Arc::new(Field::new("url", DataType::Utf8, false)));
+                columns.push(Arc::new(StringArray::from(urls.clone())));
+            }
+            for i in 0..payload_columns {
+                fields.push(Arc::new(Field::new(
+                    format!("p{i}"),
+                    DataType::Int64,
+                    false,
+                )));
+                columns.push(Arc::new(Int64Array::from_iter_values(
+                    (0..NUM_ROWS).map(|_| rng.random()),
+                )));
+            }
+            let batch =
+                RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+
+            let suffix = [
+                (kind == CastLt, "_cast"),
+                (kind == InList, "_inlist"),
+                (kind == Plus, "_plus"),
+                (null_rate > 0.0, "_nulls"),
+                (regex, "_regex"),
+            ]
+            .into_iter()
+            .filter_map(|(on, tag)| on.then_some(tag))
+            .collect::<String>();
+            for (shape, expr) in [("left_deep", &left_deep), ("right_deep", &right_deep)]
+            {
+                c.bench_function(
+                    &format!(
+                        "conjunction/k{num_conjuncts}_p{pass_rate_label}{suffix}_w{payload_columns}/{shape}"
+                    ),
+                    |b| b.iter(|| expr.evaluate(black_box(&batch)).unwrap()),
+                );
+            }
+        }
+    }
+}
+
 /// Generate test data with computationally expensive patterns
 fn generate_test_strings(num_rows: usize) -> (Vec<String>, Vec<String>) {
     // Extended URL patterns with query parameters and paths
@@ -309,6 +483,117 @@ fn create_record_batch<const TEST_ALL_FALSE: bool>(
     Ok(rbs)
 }
 
-criterion_group!(benches, benchmark_binary_op_in_short_circuit);
+fn make_date32_batch(null_percent: f64) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Date32, true),
+        Field::new("b", DataType::Date32, true),
+    ]));
+
+    let left = Date32Array::from_iter((0..DATE_ARRAY_LEN).map(|i| {
+        (null_percent == 0.0 || i % (1.0 / null_percent) as usize != 0)
+            .then_some(18_000 + i as i32)
+    }));
+    let right = Date32Array::from_iter((0..DATE_ARRAY_LEN).map(|i| {
+        (null_percent == 0.0 || i % (1.0 / null_percent) as usize != 0)
+            .then_some(17_000 + (i % 365) as i32)
+    }));
+
+    RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(left), Arc::new(right)])
+        .unwrap()
+}
+
+fn make_date64_batch(null_percent: f64) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Date64, true),
+        Field::new("b", DataType::Date64, true),
+    ]));
+
+    let left = Date64Array::from_iter((0..DATE_ARRAY_LEN).map(|i| {
+        (null_percent == 0.0 || i % (1.0 / null_percent) as usize != 0)
+            .then_some((18_000 + i as i64) * MILLIS_PER_DAY)
+    }));
+    let right = Date64Array::from_iter((0..DATE_ARRAY_LEN).map(|i| {
+        (null_percent == 0.0 || i % (1.0 / null_percent) as usize != 0)
+            .then_some((17_000 + (i % 365) as i64) * MILLIS_PER_DAY)
+    }));
+
+    RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(left), Arc::new(right)])
+        .unwrap()
+}
+
+/// Benchmark Date32 column subtraction.
+fn benchmark_date32_subtract(c: &mut Criterion) {
+    for (name, null_percent) in [("no_nulls", 0.0), ("20_percent_nulls", 0.2)] {
+        let batch = make_date32_batch(null_percent);
+        let expr = BinaryExpr::new(
+            Arc::new(Column::new("a", 0)),
+            Operator::Minus,
+            Arc::new(Column::new("b", 1)),
+        );
+
+        c.bench_function(&format!("date32_subtract/{name}"), |b| {
+            b.iter(|| black_box(expr.evaluate(black_box(&batch)).unwrap()))
+        });
+    }
+}
+
+/// Benchmark Date64 column subtraction.
+fn benchmark_date64_subtract(c: &mut Criterion) {
+    for (name, null_percent) in [("no_nulls", 0.0), ("20_percent_nulls", 0.2)] {
+        let batch = make_date64_batch(null_percent);
+        let expr = BinaryExpr::new(
+            Arc::new(Column::new("a", 0)),
+            Operator::Minus,
+            Arc::new(Column::new("b", 1)),
+        );
+
+        c.bench_function(&format!("date64_subtract/{name}"), |b| {
+            b.iter(|| black_box(expr.evaluate(black_box(&batch)).unwrap()))
+        });
+    }
+}
+
+/// Benchmarks a left-deep disjunction `c0 = 0 OR c0 = 1 OR ...`.
+fn benchmark_disjunction_chain(c: &mut Criterion) {
+    let schema = Arc::new(Schema::new(vec![Field::new("c0", DataType::Int64, true)]));
+    let inputs: [(&str, ArrayRef); 2] = [
+        ("null", Arc::new(Int64Array::from(vec![None::<i64>]))),
+        (
+            "8192_rows",
+            Arc::new(Int64Array::from_iter_values((0..8192).map(|i| i % 1000))),
+        ),
+    ];
+    for (input, array) in inputs {
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![array]).unwrap();
+        for num_terms in [8, 32, 128] {
+            let expr = (0..num_terms)
+                .map(|i| {
+                    Arc::new(BinaryExpr::new(
+                        Arc::new(Column::new("c0", 0)),
+                        Operator::Eq,
+                        Arc::new(Literal::new(ScalarValue::Int64(Some(i)))),
+                    )) as Arc<dyn PhysicalExpr>
+                })
+                .reduce(|acc, term| {
+                    Arc::new(BinaryExpr::new(acc, Operator::Or, term))
+                        as Arc<dyn PhysicalExpr>
+                })
+                .unwrap();
+            c.bench_function(
+                &format!("disjunction_chain/terms={num_terms}/{input}"),
+                |b| b.iter(|| black_box(expr.evaluate(black_box(&batch)).unwrap())),
+            );
+        }
+    }
+}
+
+criterion_group!(
+    benches,
+    benchmark_binary_op_in_short_circuit,
+    benchmark_conjunction,
+    benchmark_disjunction_chain,
+    benchmark_date32_subtract,
+    benchmark_date64_subtract
+);
 
 criterion_main!(benches);

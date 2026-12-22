@@ -1,19 +1,6 @@
-# Licensed to the Apache Software Foundation (ASF) under one
-# or more contributor license agreements.  See the NOTICE file
-# distributed with this work for additional information
-# regarding copyright ownership.  The ASF licenses this file
-# to you under the Apache License, Version 2.0 (the
-# "License"); you may not use this file except in compliance
-# with the License.  You may obtain a copy of the License at
-
-#   http://www.apache.org/licenses/LICENSE-2.0
-
-# Unless required by applicable law or agreed to in writing,
-# software distributed under the License is distributed on an
-# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-# KIND, either express or implied.  See the License for the
-# specific language governing permissions and limitations
-# under the License.
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 # The main goal of these tests is to verify correctness of transforming
 # input values to state by accumulators, supporting `convert_to_state`.
@@ -130,7 +117,7 @@ GROUP BY 1, 2 ORDER BY 1 LIMIT 5;
 -2117946883 d -2117946883 NULL NULL NULL
 -2098805236 c -2098805236 NULL NULL NULL
 
-query ITIIII
+query ITRRRR
 SELECT c5, c1,
        MEDIAN(c5),
        MEDIAN(CASE WHEN c1 = 'a' THEN c5 ELSE NULL END),
@@ -145,7 +132,7 @@ GROUP BY 1, 2 ORDER BY 1 LIMIT 5;
 -2117946883 d -2117946883 NULL NULL NULL
 -2098805236 c -2098805236 NULL NULL NULL
 
-query ITIIII
+query ITRRRR
 SELECT c5, c1,
        APPROX_MEDIAN(c5),
        APPROX_MEDIAN(CASE WHEN c1 = 'a' THEN c5 ELSE NULL END),
@@ -175,6 +162,36 @@ GROUP BY 1, 2 ORDER BY 1 LIMIT 5;
 -2117946883 d 1 0 0 0
 -2098805236 c 1 0 0 0
 
+query IT????
+SELECT c5, c1,
+       ARRAY_AGG(c3),
+       ARRAY_AGG(CASE WHEN c1 = 'a' THEN c3 ELSE NULL END),
+       ARRAY_AGG(c3) FILTER (WHERE c1 = 'b'),
+       ARRAY_AGG(CASE WHEN c1 = 'a' THEN c3 ELSE NULL END) FILTER (WHERE c1 = 'b')
+FROM aggregate_test_100
+GROUP BY 1, 2 ORDER BY 1 LIMIT 5;
+----
+-2141999138 c [-2] [NULL] NULL NULL
+-2141451704 a [-72] [-72] NULL NULL
+-2138770630 b [63] [NULL] [63] [NULL]
+-2117946883 d [-59] [NULL] NULL NULL
+-2098805236 c [22] [NULL] NULL NULL
+
+query IT????
+SELECT c5, c1,
+       APPROX_TOP_K(c3, 2),
+       APPROX_TOP_K(CASE WHEN c1 = 'a' THEN c3 ELSE NULL END, 2),
+       APPROX_TOP_K(c3, 2) FILTER (WHERE c1 = 'b'),
+       APPROX_TOP_K(CASE WHEN c1 = 'a' THEN c3 ELSE NULL END, 2) FILTER (WHERE c1 = 'b')
+FROM aggregate_test_100
+GROUP BY 1, 2 ORDER BY 1 LIMIT 5;
+----
+-2141999138 c [{value: -2, count: 1}] [] [] []
+-2141451704 a [{value: -72, count: 1}] [{value: -72, count: 1}] [] []
+-2138770630 b [{value: 63, count: 1}] [] [{value: 63, count: 1}] []
+-2117946883 d [{value: -59, count: 1}] [] [] []
+-2098805236 c [{value: 22, count: 1}] [] [] []
+
 # Regression test for https://github.com/apache/datafusion/issues/11846
 query TBBBB rowsort
 select v1, bool_or(v2), bool_and(v2), bool_or(v3), bool_and(v3)
@@ -200,6 +217,21 @@ b NULL false NULL
 c true false NULL
 d NULL false NULL
 e true false NULL
+
+# Config reset
+statement ok
+reset datafusion.execution.batch_size;
+
+# The SLT runner sets `target_partitions` to 4 instead of using the default, so
+# reset it explicitly.
+statement ok
+set datafusion.execution.target_partitions = 4;
+
+statement ok
+reset datafusion.execution.skip_partial_aggregation_probe_ratio_threshold;
+
+statement ok
+reset datafusion.execution.skip_partial_aggregation_probe_rows_threshold;
 
 # Prepare settings to always skip aggregation after couple of batches
 statement ok
@@ -244,6 +276,19 @@ SELECT c2, count(c1), count(c5), count(c11) FROM aggregate_test_100 GROUP BY c2 
 4 23 23 23
 5 14 14 14
 
+# Test array_agg; we sort the output to ensure deterministic results
+query I??
+SELECT c2,
+       array_sort(array_agg(c5)),
+       array_sort(array_agg(c3) FILTER (WHERE c3 > 0))
+FROM aggregate_test_100 GROUP BY c2 ORDER BY c2;
+----
+1 [-1991133944, -1882293856, -1448995523, -1383162419, -1339586153, -1331533190, -1176490478, -1143802338, -928766616, -644225469, -335410409, 383352709, 431378678, 794623392, 994303988, 1171968280, 1188089983, 1213926989, 1325868318, 1413111008, 2106705285, 2143473091] [12, 29, 36, 38, 41, 54, 57, 70, 71, 83, 103, 120, 125]
+2 [-2138770630, -1927628110, -1908480893, -1899175111, -1808210365, -1660426473, -1222533990, -1090239422, -1011669561, -800561771, -587831330, -537142430, -168758331, -108973366, 49866617, 370975815, 439738328, 715235348, 1354539333, 1593800404, 2033001162, 2053379412] [1, 29, 31, 45, 49, 52, 52, 63, 68, 93, 97, 113, 122]
+3 [-2141999138, -2141451704, -2098805236, -1302295658, -903316089, -421042466, -382483011, -346989627, 141218956, 240273900, 397430452, 670497898, 912707948, 1299719633, 1337043149, 1436496767, 1489733240, 1738331255, 2030965207] [13, 13, 14, 17, 17, 22, 71, 73, 77, 97, 104, 112, 123]
+4 [-1885422396, -1813935549, -1009656194, -673237643, -237425046, -4229382, 61035129, 427197269, 434021400, 659422734, 702611616, 762932956, 852509237, 1282464673, 1423957796, 1544188174, 1579876740, 1902023838, 1991172974, 1993193190, 2047637360, 2051224722, 2064155045] [3, 5, 17, 30, 47, 55, 65, 73, 74, 96, 97, 102, 123]
+5 [-2117946883, -842693467, -629486480, -467659022, -134213907, 41423756, 586844478, 623103518, 706441268, 1188285940, 1689098844, 1824882165, 1955646088, 2025611582] [36, 62, 64, 68, 118]
+
 # Test min / max for int / float
 query IIIRR
 SELECT c2, min(c5), max(c5), min(c11), max(c11) FROM aggregate_test_100 GROUP BY c2 ORDER BY c2;
@@ -265,7 +310,7 @@ SELECT c2, sum(c5), sum(c11) FROM aggregate_test_100 GROUP BY c2 ORDER BY c2;
 5 6449337880 7.074412226677
 
 # Test median for int / float
-query IIR
+query IRR
 SELECT c2, median(c5), median(c11) FROM aggregate_test_100 GROUP BY c2 ORDER BY c2;
 ----
 1 23971150 0.5922606
@@ -275,14 +320,14 @@ SELECT c2, median(c5), median(c11) FROM aggregate_test_100 GROUP BY c2 ORDER BY 
 5 604973998 0.49842384
 
 # Test approx_median for int / float
-query IIR
+query IRR
 SELECT c2, approx_median(c5), approx_median(c11) FROM aggregate_test_100 GROUP BY c2 ORDER BY c2;
 ----
-1 191655437 0.59926736
+1 191655437.25 0.59926736
 2 -587831330 0.43230486
 3 240273900 0.40199697
 4 762932956 0.48515016
-5 593204320 0.5156586
+5 593204320.5 0.5156586
 
 # Test approx_distinct for varchar / int
 query III
@@ -293,6 +338,16 @@ SELECT c2, approx_distinct(c1), approx_distinct(c5) FROM aggregate_test_100 GROU
 3 5 19
 4 5 23
 5 5 14
+
+# Test approx_top_k for varchar / int
+query I??
+SELECT c2, approx_top_k(c1, 2), approx_top_k(c3 % 3, 2) FROM aggregate_test_100 GROUP BY c2 ORDER BY c2;
+----
+1 [{value: d, count: 7}, {value: a, count: 5}] [{value: 0, count: 8}, {value: 2, count: 6}]
+2 [{value: c, count: 7}, {value: e, count: 5}] [{value: 0, count: 7}, {value: 1, count: 6}]
+3 [{value: a, count: 6}, {value: c, count: 4}] [{value: 1, count: 6}, {value: 2, count: 6}]
+4 [{value: e, count: 7}, {value: b, count: 5}] [{value: 0, count: 9}, {value: 2, count: 5}]
+5 [{value: b, count: 5}, {value: a, count: 3}] [{value: -2, count: 5}, {value: -1, count: 4}]
 
 # Test approx_distinct for varchar(with Utf8View) / int
 statement ok
@@ -346,24 +401,24 @@ SELECT c2, sum(c3), sum(c11) FROM aggregate_test_100 GROUP BY c2 ORDER BY c2;
 5 -194 7.074412226677
 
 # Test median with nullable fields
-query IIR
+query IRR
 SELECT c2, median(c3), median(c11) FROM aggregate_test_100_null GROUP BY c2 ORDER BY c2;
 ----
 1 12 0.6067944
 2 1 0.46076488
 3 14 0.40154034
-4 -17 0.48515016
-5 -35 0.5536642
+4 -17.5 0.48515016
+5 -35.5 0.5536642
 
 # Test approx_median with nullable fields
-query IIR
+query IRR
 SELECT c2, approx_median(c3), approx_median(c11) FROM aggregate_test_100_null GROUP BY c2 ORDER BY c2;
 ----
 1 12 0.6067944
 2 1 0.46076488
 3 14 0.40154034
-4 -7 0.48515016
-5 -39 0.5536642
+4 -7.75 0.48515016
+5 -39.75 0.5536642
 
 # Test approx_distinct with nullable fields
 query II
@@ -388,19 +443,6 @@ b 3.263157894737 0.496481208425
 c 2.666666666667 0.425241138254
 d 2.444444444444 0.541519476308
 e 3 0.505440263521
-
-# FIXME: add bool_and(v3) column when issue fixed
-# ISSUE https://github.com/apache/datafusion/issues/11846
-query TBBB rowsort
-select v1, bool_or(v2), bool_and(v2), bool_or(v3)
-from aggregate_test_100_bool
-group by v1
-----
-a true false true
-b true false true
-c true false false
-d true false false
-e true false NULL
 
 query TBBB rowsort
 select v1,
@@ -472,7 +514,7 @@ FROM aggregate_test_100 GROUP BY c2 ORDER BY c2;
 5 5 0
 
 # Test median with filter
-query III
+query IRR
 SELECT
   c2,
   median(c3) FILTER (WHERE c3 > 0),
@@ -486,7 +528,7 @@ FROM aggregate_test_100 GROUP BY c2 ORDER BY c2;
 5 64 -59
 
 # Test approx_median with filter
-query III
+query IRR
 SELECT
   c2,
   approx_median(c3) FILTER (WHERE c3 > 0),
@@ -496,7 +538,7 @@ FROM aggregate_test_100 GROUP BY c2 ORDER BY c2;
 1 57 -56
 2 52 -60
 3 71 -76
-4 65 -64
+4 65 -64.75
 5 64 -59
 
 # Test count with nullable fields and filter
@@ -606,8 +648,46 @@ FROM aggregate_test_100_null GROUP BY c2 ORDER BY c2;
 4 3
 5 6
 
+# Test variance and stddev with nullable fields and filters
+query IRRR
+SELECT c2,
+       var_samp(c11) FILTER (WHERE c3 > 0),
+       stddev_samp(c11) FILTER (WHERE c3 > 0),
+       stddev_pop(c11) FILTER (WHERE c3 > 0)
+FROM aggregate_test_100_null GROUP BY c2 ORDER BY c2;
+----
+1 0.085786074994 0.29289259976 0.276141791266
+2 0.070769227104 0.266024861816 0.24884347232
+3 0.087515365779 0.295829960922 0.270054571305
+4 0.038697229167 0.196716113134 0.182123731489
+5 0.081817232141 0.286037116719 0.23354832782
+
+# Test corr with nullable fields and filters
+query IR
+SELECT c2,
+       corr(c3, c11) FILTER (WHERE c5 > 0)
+FROM aggregate_test_100_null GROUP BY c2 ORDER BY c2;
+----
+1 -0.38515658251
+2 0.414489249329
+3 -0.796447131429
+4 -0.938568248748
+5 -0.051058146743
+
+# Test count distinct with nullable fields and filters
+query II
+SELECT c2,
+       count(distinct c3) FILTER (WHERE c11 > 0.5)
+FROM aggregate_test_100_null GROUP BY c2 ORDER BY c2;
+----
+1 10
+2 6
+3 3
+4 3
+5 6
+
 # Test median with nullable fields and filter
-query IIR
+query IRR
 SELECT c2,
        median(c3) FILTER (WHERE c5 > 0),
        median(c11) FILTER (WHERE c5 < 0)
@@ -615,37 +695,37 @@ FROM aggregate_test_100_null GROUP BY c2 ORDER BY c2;
 ----
 1 -5 0.6623719
 2 15 0.52930677
-3 13 0.32792538
+3 13.5 0.32792538
 4 -38 0.49774808
 5 -18 0.49842384
 
 # Test min / max with nullable fields and nullable filter
-query II
+query IR
 SELECT c2,
        median(c3) FILTER (WHERE c11 > 0.5)
 FROM aggregate_test_100_null GROUP BY c2 ORDER BY c2;
 ----
-1 33
+1 33.5
 2 -29
 3 22
 4 -90
-5 -22
+5 -22.5
 
 # Test approx_median with nullable fields and filter
-query IIR
+query IRR
 SELECT c2,
        approx_median(c3) FILTER (WHERE c5 > 0),
        approx_median(c11) FILTER (WHERE c5 < 0)
 FROM aggregate_test_100_null GROUP BY c2 ORDER BY c2;
 ----
 1 -5 0.6623719
-2 12 0.52930677
+2 12.25 0.52930677
 3 13 0.32792538
 4 -38 0.49774808
-5 -21 0.47652745
+5 -21.75 0.47652745
 
 # Test approx_median with nullable fields and nullable filter
-query II
+query IR
 SELECT c2,
        approx_median(c3) FILTER (WHERE c11 > 0.5)
 FROM aggregate_test_100_null GROUP BY c2 ORDER BY c2;
@@ -674,9 +754,24 @@ FROM decimal_table CROSS JOIN t
 GROUP BY i
 ORDER BY i;
 ----
-1 66
-2 66
-3 33
+1 66.000
+2 66.000
+3 33.000
+
+# Config reset
+statement ok
+reset datafusion.execution.batch_size;
+
+# The SLT runner sets `target_partitions` to 4 instead of using the default, so
+# reset it explicitly.
+statement ok
+set datafusion.execution.target_partitions = 4;
+
+statement ok
+reset datafusion.execution.skip_partial_aggregation_probe_ratio_threshold;
+
+statement ok
+reset datafusion.execution.skip_partial_aggregation_probe_rows_threshold;
 
 statement ok
 DROP TABLE decimal_table;
@@ -723,5 +818,112 @@ SELECT bool_and(c1), bool_and(c2), bool_and(c3), bool_and(c4), bool_and(c5), boo
 ----
 true false false false false true false NULL
 
+# Config reset
+statement ok
+reset datafusion.execution.batch_size;
+
+# The SLT runner sets `target_partitions` to 4 instead of using the default, so
+# reset it explicitly.
+statement ok
+set datafusion.execution.target_partitions = 4;
+
+statement ok
+reset datafusion.execution.skip_partial_aggregation_probe_ratio_threshold;
+
+statement ok
+reset datafusion.execution.skip_partial_aggregation_probe_rows_threshold;
+
 statement ok
 DROP TABLE aggregate_test_100_bool
+
+# `convert_to_state` receives every argument, so aggregates that ignore
+# ORDER BY must not pass the ORDER BY columns through to it
+statement ok
+set datafusion.execution.skip_partial_aggregation_probe_rows_threshold = 0;
+
+statement ok
+set datafusion.execution.skip_partial_aggregation_probe_ratio_threshold = 0.0;
+
+statement ok
+set datafusion.execution.target_partitions = 2;
+
+statement ok
+set datafusion.execution.batch_size = 1;
+
+statement ok
+CREATE TABLE agg_order_by_t (g INT, v DOUBLE, i BIGINT) AS VALUES
+(1, 1.0, 1),
+(1, 3.0, 3),
+(2, 5.0, 5),
+(2, 7.0, 7),
+(2, 9.0, 9);
+
+# median without ORDER BY, for comparison
+query IR
+SELECT g, median(v) FROM agg_order_by_t GROUP BY g ORDER BY g;
+----
+1 2
+2 7
+
+query IR
+SELECT g, median(v ORDER BY i) FROM agg_order_by_t GROUP BY g ORDER BY g;
+----
+1 2
+2 7
+
+query II
+SELECT g, approx_distinct(i ORDER BY v) FROM agg_order_by_t GROUP BY g ORDER BY g;
+----
+1 2
+2 3
+
+query IR
+SELECT g, corr(v, i ORDER BY i) FROM agg_order_by_t GROUP BY g ORDER BY g;
+----
+1 1
+2 1
+
+query IR
+SELECT g, var(v ORDER BY i) FROM agg_order_by_t GROUP BY g ORDER BY g;
+----
+1 2
+2 4
+
+# Test percentile_cont without WITHIN GROUP
+query IR
+SELECT g, percentile_cont(v, 0.25) FROM agg_order_by_t GROUP BY g ORDER BY g;
+----
+1 1.5
+2 6
+
+# Test percentile_cont with WITHIN GROUP
+query IR
+SELECT g, percentile_cont(0.5) WITHIN GROUP (ORDER BY v) FROM agg_order_by_t GROUP BY g ORDER BY g;
+----
+1 2
+2 7
+
+# Test percentile_cont with WITHIN GROUP and descending order
+query IR
+SELECT g, percentile_cont(0.25) WITHIN GROUP (ORDER BY v DESC) FROM agg_order_by_t GROUP BY g ORDER BY g;
+----
+1 2.5
+2 8
+
+statement ok
+DROP TABLE agg_order_by_t;
+
+# Config reset
+statement ok
+reset datafusion.execution.batch_size;
+
+# The SLT runner sets `target_partitions` to 4 instead of using the default, so
+# reset it explicitly.
+statement ok
+set datafusion.execution.target_partitions = 4;
+
+statement ok
+reset datafusion.execution.skip_partial_aggregation_probe_ratio_threshold;
+
+statement ok
+reset datafusion.execution.skip_partial_aggregation_probe_rows_threshold;

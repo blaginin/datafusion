@@ -1,28 +1,24 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`MemoryPool`] for memory management during query execution, [`proxy`] for
 //! help with allocation accounting.
 
-use datafusion_common::{Result, internal_datafusion_err};
+use datafusion_common::{Result, assert_or_internal_err, internal_datafusion_err};
+use std::any::Any;
+use std::fmt::Display;
 use std::hash::{Hash, Hasher};
 use std::{cmp::Ordering, sync::Arc, sync::atomic};
 
+mod drift;
+mod merge_memory_pool;
+mod peak_recording;
 mod pool;
+
+#[cfg(feature = "arrow_buffer_pool")]
+pub mod arrow;
+
 pub mod proxy {
     pub use datafusion_common::utils::proxy::{HashTableAllocExt, VecAllocExt};
 }
@@ -30,6 +26,9 @@ pub mod proxy {
 pub use datafusion_common::{
     human_readable_count, human_readable_duration, human_readable_size, units,
 };
+pub use drift::*;
+pub use merge_memory_pool::{MergeMemoryPool, ReleaseHold, WorkspaceLoan};
+pub use peak_recording::*;
 pub use pool::*;
 
 /// Tracks and potentially limits memory use across operators during execution.
@@ -177,7 +176,17 @@ pub use pool::*;
 ///
 /// * [`TrackConsumersPool`]: Wraps another [`MemoryPool`] and tracks consumers,
 ///   providing better error messages on the largest memory users.
-pub trait MemoryPool: Send + Sync + std::fmt::Debug {
+///
+/// * [`MergeMemoryPool`]: Shares retained workspace across child reservations and
+///   temporary loans, charging a single consumer in its parent pool.
+pub trait MemoryPool: Any + Send + Sync + std::fmt::Debug + Display {
+    /// Return the pool name, such as `greedy` or `fair`.
+    ///
+    /// `SHOW datafusion.runtime.memory_pool` reports this name. A pool that
+    /// wraps another pool, such as [`TrackConsumersPool`], returns the name
+    /// of the pool it wraps.
+    fn name(&self) -> &str;
+
     /// Registers a new [`MemoryConsumer`]
     ///
     /// Note: Subsequent calls to [`Self::grow`] must be made to reserve memory
@@ -201,6 +210,26 @@ pub trait MemoryPool: Send + Sync + std::fmt::Debug {
     /// On error the `allocation` will not be increased in size
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> Result<()>;
 
+    /// Infallibly move `bytes` from `from` to `to`, two reservations in this
+    /// pool, so that no other consumer can take them in between.
+    ///
+    /// Called when bytes move between reservations of different consumers, as
+    /// when a [`MergeMemoryPool`] takes over what a producer hands off, once
+    /// `from` no longer counts the bytes and before `to` does.
+    ///
+    /// The default grows `to` before shrinking `from`. That never shows the
+    /// bytes as free, but counts them twice in between: a concurrent
+    /// [`Self::try_grow`] can fail, and a pool that checks [`Self::grow`]
+    /// against its limit sees the limit exceeded. Pools with a limit should
+    /// override it to move the bytes in one step, as [`GreedyMemoryPool`] and
+    /// [`FairSpillPool`] do. An override must also move the bytes between any
+    /// per-consumer counts, as [`TrackConsumersPool`] does, and a pool that
+    /// wraps another should forward it.
+    fn transfer(&self, from: &MemoryReservation, to: &MemoryReservation, bytes: usize) {
+        self.grow(to, bytes);
+        self.shrink(from, bytes);
+    }
+
     /// Return the total amount of memory reserved
     fn reserved(&self) -> usize;
 
@@ -216,6 +245,18 @@ pub trait MemoryPool: Send + Sync + std::fmt::Debug {
     }
 }
 
+impl dyn MemoryPool {
+    /// Returns `true` if this pool is of type `T`.
+    pub fn is<T: MemoryPool>(&self) -> bool {
+        (self as &dyn Any).is::<T>()
+    }
+
+    /// Attempts to downcast this pool to a concrete type `T`.
+    pub fn downcast_ref<T: MemoryPool>(&self) -> Option<&T> {
+        (self as &dyn Any).downcast_ref()
+    }
+}
+
 /// Memory limit of `MemoryPool`
 pub enum MemoryLimit {
     Infinite,
@@ -228,7 +269,7 @@ pub enum MemoryLimit {
 /// [`MemoryReservation`] in a [`MemoryPool`]. All allocations are registered to
 /// a particular `MemoryConsumer`;
 ///
-/// Each `MemoryConsumer` is identifiable by a process-unique id, and is therefor not cloneable,
+/// Each `MemoryConsumer` is identifiable by a process-unique id, and is therefore not cloneable,
 /// If you want a clone of a `MemoryConsumer`, you should look into [`MemoryConsumer::clone_with_new_id`],
 /// but note that this `MemoryConsumer` may be treated as a separate entity based on the used pool,
 /// and is only guaranteed to share the name and inner properties.
@@ -368,9 +409,9 @@ impl MemoryReservation {
     /// Frees all bytes from this reservation back to the underlying
     /// pool, returning the number of bytes freed.
     pub fn free(&self) -> usize {
-        let size = self.size.load(atomic::Ordering::Relaxed);
+        let size = self.size.swap(0, atomic::Ordering::Relaxed);
         if size != 0 {
-            self.shrink(size)
+            self.registration.pool.shrink(self, size);
         }
         size
     }
@@ -381,26 +422,38 @@ impl MemoryReservation {
     ///
     /// Panics if `capacity` exceeds [`Self::size`]
     pub fn shrink(&self, capacity: usize) {
-        self.size.fetch_sub(capacity, atomic::Ordering::Relaxed);
+        self.size
+            .try_update(
+                atomic::Ordering::Relaxed,
+                atomic::Ordering::Relaxed,
+                |prev| prev.checked_sub(capacity),
+            )
+            .unwrap_or_else(|prev| {
+                panic!("Cannot free the capacity {capacity} out of allocated size {prev}")
+            });
         self.registration.pool.shrink(self, capacity);
     }
 
     /// Tries to free `capacity` bytes from this reservation
-    /// if `capacity` does not exceed [`Self::size`]
-    /// Returns new reservation size
-    /// or error if shrinking capacity is more than allocated size
+    /// if `capacity` does not exceed [`Self::size`].
+    /// Returns new reservation size,
+    /// or error if shrinking capacity is more than allocated size.
     pub fn try_shrink(&self, capacity: usize) -> Result<usize> {
-        let updated = self.size.fetch_update(
-            atomic::Ordering::Relaxed,
-            atomic::Ordering::Relaxed,
-            |prev| prev.checked_sub(capacity),
-        );
-        updated.map_err(|_| {
-            let prev = self.size.load(atomic::Ordering::Relaxed);
-            internal_datafusion_err!(
-                "Cannot free the capacity {capacity} out of allocated size {prev}"
+        let prev = self
+            .size
+            .try_update(
+                atomic::Ordering::Relaxed,
+                atomic::Ordering::Relaxed,
+                |prev| prev.checked_sub(capacity),
             )
-        })
+            .map_err(|prev| {
+                internal_datafusion_err!(
+                    "Cannot free the capacity {capacity} out of allocated size {prev}"
+                )
+            })?;
+
+        self.registration.pool.shrink(self, capacity);
+        Ok(prev - capacity)
     }
 
     /// Sets the size of this reservation to `capacity`
@@ -418,9 +471,11 @@ impl MemoryReservation {
         let size = self.size.load(atomic::Ordering::Relaxed);
         match capacity.cmp(&size) {
             Ordering::Greater => self.try_grow(capacity - size)?,
-            Ordering::Less => self.shrink(size - capacity),
+            Ordering::Less => {
+                self.try_shrink(size - capacity)?;
+            }
             _ => {}
-        };
+        }
         Ok(())
     }
 
@@ -451,7 +506,7 @@ impl MemoryReservation {
     /// Panics if `capacity` exceeds [`Self::size`]
     pub fn split(&self, capacity: usize) -> MemoryReservation {
         self.size
-            .fetch_update(
+            .try_update(
                 atomic::Ordering::Relaxed,
                 atomic::Ordering::Relaxed,
                 |prev| prev.checked_sub(capacity),
@@ -461,6 +516,42 @@ impl MemoryReservation {
             size: atomic::AtomicUsize::new(capacity),
             registration: Arc::clone(&self.registration),
         }
+    }
+
+    /// Moves `capacity` bytes from this reservation to `other`, a reservation of
+    /// another consumer in the same pool, with [`MemoryPool::transfer`].
+    ///
+    /// Returns an error if the pools differ or `capacity` exceeds
+    /// [`Self::size`], and then moves nothing.
+    pub(crate) fn transfer_to(
+        &self,
+        other: &MemoryReservation,
+        capacity: usize,
+    ) -> Result<()> {
+        assert_or_internal_err!(
+            Arc::ptr_eq(&self.registration.pool, &other.registration.pool),
+            "Cannot transfer memory from {} to {}, which is in another pool",
+            self.consumer().name(),
+            other.consumer().name()
+        );
+        debug_assert!(!Arc::ptr_eq(&self.registration, &other.registration));
+        if capacity == 0 {
+            return Ok(());
+        }
+        self.size
+            .try_update(
+                atomic::Ordering::Relaxed,
+                atomic::Ordering::Relaxed,
+                |prev| prev.checked_sub(capacity),
+            )
+            .map_err(|prev| {
+                internal_datafusion_err!(
+                    "Cannot transfer the capacity {capacity} out of allocated size {prev}"
+                )
+            })?;
+        self.registration.pool.transfer(self, other, capacity);
+        other.size.fetch_add(capacity, atomic::Ordering::Relaxed);
+        Ok(())
     }
 
     /// Returns a new empty [`MemoryReservation`] with the same [`MemoryConsumer`]
@@ -548,6 +639,28 @@ mod tests {
     }
 
     #[test]
+    fn test_transfer_to() {
+        let pool = Arc::new(GreedyMemoryPool::new(50)) as _;
+        let r1 = MemoryConsumer::new("r1").register(&pool);
+        r1.try_grow(30).unwrap();
+        // Another consumer holds the rest, so nothing is free in the pool
+        let r2 = MemoryConsumer::new("r2").register(&pool);
+        r2.try_grow(20).unwrap();
+
+        r1.transfer_to(&r2, 12).unwrap();
+        assert_eq!((r1.size(), r2.size(), pool.reserved()), (18, 32, 50));
+        // The pool still has nothing free: the bytes never left it
+        assert!(r1.try_grow(1).is_err());
+
+        // More than r1 holds, or into another pool, moves nothing
+        assert!(r1.transfer_to(&r2, 19).is_err());
+        let other_pool = Arc::new(GreedyMemoryPool::new(50)) as _;
+        let elsewhere = MemoryConsumer::new("elsewhere").register(&other_pool);
+        assert!(r1.transfer_to(&elsewhere, 1).is_err());
+        assert_eq!((r1.size(), r2.size(), elsewhere.size()), (18, 32, 0));
+    }
+
+    #[test]
     fn test_new_empty() {
         let pool = Arc::new(GreedyMemoryPool::new(50)) as _;
         let r1 = MemoryConsumer::new("r1").register(&pool);
@@ -579,5 +692,50 @@ mod tests {
         assert_eq!(r1.size(), 3);
         assert_eq!(r2.size(), 25);
         assert_eq!(pool.reserved(), 28);
+    }
+
+    #[test]
+    fn test_downcast() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(50));
+
+        assert!(pool.is::<GreedyMemoryPool>());
+        assert!(!pool.is::<UnboundedMemoryPool>());
+
+        let greedy: &GreedyMemoryPool = pool.downcast_ref().unwrap();
+        assert_eq!(greedy.reserved(), 0);
+        assert!(pool.downcast_ref::<UnboundedMemoryPool>().is_none());
+    }
+
+    #[test]
+    fn test_try_shrink() {
+        let pool = Arc::new(GreedyMemoryPool::new(100)) as _;
+        let r1 = MemoryConsumer::new("r1").register(&pool);
+
+        r1.try_grow(50).unwrap();
+        assert_eq!(r1.size(), 50);
+        assert_eq!(pool.reserved(), 50);
+
+        // Successful shrink returns new size and frees pool memory
+        let new_size = r1.try_shrink(30).unwrap();
+        assert_eq!(new_size, 20);
+        assert_eq!(r1.size(), 20);
+        assert_eq!(pool.reserved(), 20);
+
+        // Freed pool memory is now available to other consumers
+        let r2 = MemoryConsumer::new("r2").register(&pool);
+        r2.try_grow(80).unwrap();
+        assert_eq!(pool.reserved(), 100);
+
+        // Shrinking more than allocated fails without changing state
+        let err = r1.try_shrink(25);
+        assert!(err.is_err());
+        assert_eq!(r1.size(), 20);
+        assert_eq!(pool.reserved(), 100);
+
+        // Shrink to exactly zero
+        let new_size = r1.try_shrink(20).unwrap();
+        assert_eq!(new_size, 0);
+        assert_eq!(r1.size(), 0);
+        assert_eq!(pool.reserved(), 80);
     }
 }

@@ -1,26 +1,11 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use abi_stable::StableAbi;
-use abi_stable::std_types::{ROption, RResult, RString, RVec};
 use arrow::compute::SortOptions;
 use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow_schema::{Field, FieldRef};
@@ -36,27 +21,30 @@ use partition_evaluator_args::{
     FFI_PartitionEvaluatorArgs, ForeignPartitionEvaluatorArgs,
 };
 
+use stabby::string::String as SString;
+use stabby::vec::Vec as SVec;
+
 mod partition_evaluator;
 mod partition_evaluator_args;
 mod range;
 
 use crate::arrow_wrappers::WrappedSchema;
 use crate::util::{
-    FFIResult, rvec_wrapped_to_vec_datatype, rvec_wrapped_to_vec_fieldref,
+    FFI_Option, FFI_Result, rvec_wrapped_to_vec_datatype, rvec_wrapped_to_vec_fieldref,
     vec_datatype_to_rvec_wrapped, vec_fieldref_to_rvec_wrapped,
 };
 use crate::volatility::FFI_Volatility;
-use crate::{df_result, rresult, rresult_return};
+use crate::{df_result, sresult, sresult_return};
 
 /// A stable struct for sharing a [`WindowUDF`] across FFI boundaries.
 #[repr(C)]
-#[derive(Debug, StableAbi)]
+#[derive(Debug)]
 pub struct FFI_WindowUDF {
     /// FFI equivalent to the `name` of a [`WindowUDF`]
-    pub name: RString,
+    pub name: SString,
 
     /// FFI equivalent to the `aliases` of a [`WindowUDF`]
-    pub aliases: RVec<RString>,
+    pub aliases: SVec<SString>,
 
     /// FFI equivalent to the `volatility` of a [`WindowUDF`]
     pub volatility: FFI_Volatility,
@@ -65,13 +53,13 @@ pub struct FFI_WindowUDF {
         udwf: &Self,
         args: FFI_PartitionEvaluatorArgs,
     )
-        -> FFIResult<FFI_PartitionEvaluator>,
+        -> FFI_Result<FFI_PartitionEvaluator>,
 
     pub field: unsafe extern "C" fn(
         udwf: &Self,
-        input_types: RVec<WrappedSchema>,
-        display_name: RString,
-    ) -> FFIResult<WrappedSchema>,
+        input_types: SVec<WrappedSchema>,
+        display_name: SString,
+    ) -> FFI_Result<WrappedSchema>,
 
     /// Performs type coercion. To simply this interface, all UDFs are treated as having
     /// user defined signatures, which will in turn call coerce_types to be called. This
@@ -79,10 +67,10 @@ pub struct FFI_WindowUDF {
     /// appropriate calls on the underlying [`WindowUDF`]
     pub coerce_types: unsafe extern "C" fn(
         udf: &Self,
-        arg_types: RVec<WrappedSchema>,
-    ) -> FFIResult<RVec<WrappedSchema>>,
+        arg_types: SVec<WrappedSchema>,
+    ) -> FFI_Result<SVec<WrappedSchema>>,
 
-    pub sort_options: ROption<FFI_SortOptions>,
+    pub sort_options: FFI_Option<FFI_SortOptions>,
 
     /// Used to create a clone on the provider of the udf. This should
     /// only need to be called by the receiver of the udf.
@@ -120,67 +108,68 @@ impl FFI_WindowUDF {
 unsafe extern "C" fn partition_evaluator_fn_wrapper(
     udwf: &FFI_WindowUDF,
     args: FFI_PartitionEvaluatorArgs,
-) -> FFIResult<FFI_PartitionEvaluator> {
+) -> FFI_Result<FFI_PartitionEvaluator> {
     unsafe {
         let inner = udwf.inner();
 
-        let args = rresult_return!(ForeignPartitionEvaluatorArgs::try_from(args));
+        let args = sresult_return!(ForeignPartitionEvaluatorArgs::try_from(args));
 
         let evaluator =
-            rresult_return!(inner.partition_evaluator_factory((&args).into()));
+            sresult_return!(inner.partition_evaluator_factory((&args).into()));
 
-        RResult::ROk(evaluator.into())
+        FFI_Result::Ok(evaluator.into())
     }
 }
 
 unsafe extern "C" fn field_fn_wrapper(
     udwf: &FFI_WindowUDF,
-    input_fields: RVec<WrappedSchema>,
-    display_name: RString,
-) -> FFIResult<WrappedSchema> {
+    input_fields: SVec<WrappedSchema>,
+    display_name: SString,
+) -> FFI_Result<WrappedSchema> {
     unsafe {
         let inner = udwf.inner();
 
-        let input_fields = rresult_return!(rvec_wrapped_to_vec_fieldref(&input_fields));
+        let input_fields = sresult_return!(rvec_wrapped_to_vec_fieldref(&input_fields));
 
-        let field = rresult_return!(inner.field(WindowUDFFieldArgs::new(
+        let field = sresult_return!(inner.field(WindowUDFFieldArgs::new(
             &input_fields,
             display_name.as_str()
         )));
 
         let schema = Arc::new(Schema::new(vec![field]));
 
-        RResult::ROk(WrappedSchema::from(schema))
+        FFI_Result::Ok(WrappedSchema::from(schema))
     }
 }
 
 unsafe extern "C" fn coerce_types_fn_wrapper(
     udwf: &FFI_WindowUDF,
-    arg_types: RVec<WrappedSchema>,
-) -> FFIResult<RVec<WrappedSchema>> {
+    arg_types: SVec<WrappedSchema>,
+) -> FFI_Result<SVec<WrappedSchema>> {
     unsafe {
         let inner = udwf.inner();
 
-        let arg_fields = rresult_return!(rvec_wrapped_to_vec_datatype(&arg_types))
+        let arg_fields = sresult_return!(rvec_wrapped_to_vec_datatype(&arg_types))
             .into_iter()
             .map(|dt| Field::new("f", dt, false))
             .map(Arc::new)
             .collect::<Vec<_>>();
 
-        let return_fields = rresult_return!(fields_with_udf(&arg_fields, inner.as_ref()));
+        let return_fields = sresult_return!(fields_with_udf(&arg_fields, inner.as_ref()));
         let return_types = return_fields
             .into_iter()
             .map(|f| f.data_type().to_owned())
             .collect::<Vec<_>>();
 
-        rresult!(vec_datatype_to_rvec_wrapped(&return_types))
+        sresult!(vec_datatype_to_rvec_wrapped(&return_types))
     }
 }
 
 unsafe extern "C" fn release_fn_wrapper(udwf: &mut FFI_WindowUDF) {
     unsafe {
         debug_assert!(!udwf.private_data.is_null());
-        let private_data = Box::from_raw(udwf.private_data as *mut WindowUDFPrivateData);
+        let private_data =
+            Box::from_raw(udwf.private_data.cast::<WindowUDFPrivateData>());
         drop(private_data);
         udwf.private_data = std::ptr::null_mut();
     }
@@ -208,7 +197,7 @@ unsafe extern "C" fn clone_fn_wrapper(udwf: &FFI_WindowUDF) -> FFI_WindowUDF {
             field: field_fn_wrapper,
             clone: clone_fn_wrapper,
             release: release_fn_wrapper,
-            private_data: Box::into_raw(private_data) as *mut c_void,
+            private_data: Box::into_raw(private_data).cast::<c_void>(),
             library_marker_id: crate::get_library_marker_id,
         }
     }
@@ -222,6 +211,10 @@ impl Clone for FFI_WindowUDF {
 
 impl From<Arc<WindowUDF>> for FFI_WindowUDF {
     fn from(udf: Arc<WindowUDF>) -> Self {
+        if let Some(udwf) = udf.inner().downcast_ref::<ForeignWindowUDF>() {
+            return udwf.udf.clone();
+        }
+
         let name = udf.name().into();
         let aliases = udf.aliases().iter().map(|a| a.to_owned().into()).collect();
         let volatility = udf.signature().volatility.into();
@@ -239,7 +232,7 @@ impl From<Arc<WindowUDF>> for FFI_WindowUDF {
             field: field_fn_wrapper,
             clone: clone_fn_wrapper,
             release: release_fn_wrapper,
-            private_data: Box::into_raw(private_data) as *mut c_void,
+            private_data: Box::into_raw(private_data).cast::<c_void>(),
             library_marker_id: crate::get_library_marker_id,
         }
     }
@@ -302,10 +295,6 @@ impl From<&FFI_WindowUDF> for Arc<dyn WindowUDFImpl> {
 }
 
 impl WindowUDFImpl for ForeignWindowUDF {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
     fn name(&self) -> &str {
         &self.name
     }
@@ -358,7 +347,7 @@ impl WindowUDFImpl for ForeignWindowUDF {
     }
 
     fn sort_options(&self) -> Option<SortOptions> {
-        let options: Option<&FFI_SortOptions> = self.udf.sort_options.as_ref().into();
+        let options: Option<&FFI_SortOptions> = self.udf.sort_options.as_ref();
         options.map(|s| s.into())
     }
 
@@ -368,7 +357,7 @@ impl WindowUDFImpl for ForeignWindowUDF {
 }
 
 #[repr(C)]
-#[derive(Debug, StableAbi, Clone)]
+#[derive(Debug, Clone)]
 pub struct FFI_SortOptions {
     pub descending: bool,
     pub nulls_first: bool,
@@ -472,22 +461,12 @@ mod tests {
 
         // Verify local libraries can be downcast to their original
         let foreign_udwf: Arc<dyn WindowUDFImpl> = (&ffi_udwf).into();
-        assert!(
-            foreign_udwf
-                .as_any()
-                .downcast_ref::<WindowShift>()
-                .is_some()
-        );
+        assert!(foreign_udwf.is::<WindowShift>());
 
         // Verify different library markers generate foreign providers
         ffi_udwf.library_marker_id = crate::mock_foreign_marker_id;
         let foreign_udwf: Arc<dyn WindowUDFImpl> = (&ffi_udwf).into();
-        assert!(
-            foreign_udwf
-                .as_any()
-                .downcast_ref::<ForeignWindowUDF>()
-                .is_some()
-        );
+        assert!(foreign_udwf.is::<ForeignWindowUDF>());
 
         Ok(())
     }

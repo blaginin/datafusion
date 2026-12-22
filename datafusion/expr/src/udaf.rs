@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`AggregateUDF`]: User Defined Aggregate Functions
 
@@ -26,8 +13,12 @@ use std::vec;
 
 use arrow::datatypes::{DataType, Field, FieldRef};
 
-use datafusion_common::{Result, ScalarValue, Statistics, exec_err, not_impl_err};
+use datafusion_common::{
+    Result, ScalarValue, Statistics, exec_err, internal_err, metadata::FieldMetadata,
+    not_impl_err,
+};
 use datafusion_expr_common::dyn_eq::{DynEq, DynHash};
+use datafusion_expr_common::operator::Operator;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 
 use crate::expr::{
@@ -40,8 +31,7 @@ use crate::function::{
 };
 use crate::groups_accumulator::GroupsAccumulator;
 use crate::udf_eq::UdfEq;
-use crate::utils::AggregateOrderSensitivity;
-use crate::utils::format_state_name;
+use crate::utils::{AggregateOrderSensitivity, format_state_name, ordering_state_fields};
 use crate::{Accumulator, Expr, expr_vec_fmt};
 use crate::{Documentation, Signature};
 
@@ -83,7 +73,7 @@ pub struct AggregateUDF {
 
 impl PartialEq for AggregateUDF {
     fn eq(&self, other: &Self) -> bool {
-        self.inner.dyn_eq(other.inner.as_any())
+        self.inner.dyn_eq(other.inner.as_ref() as &dyn Any)
     }
 }
 
@@ -208,7 +198,9 @@ impl AggregateUDF {
         self.inner.window_function_display_name(params)
     }
 
+    #[deprecated(since = "56.0.0", note = "Use `AggregateUDF::return_field` instead.")]
     pub fn is_nullable(&self) -> bool {
+        #[expect(deprecated)]
         self.inner.is_nullable()
     }
 
@@ -250,6 +242,16 @@ impl AggregateUDF {
     /// See [`AggregateUDFImpl::groups_accumulator_supported`] for more details.
     pub fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
         self.inner.groups_accumulator_supported(args)
+    }
+
+    /// See [`AggregateUDFImpl::groups_accumulator_supported_for_types`] for more details.
+    pub fn groups_accumulator_supported_for_types(
+        &self,
+        arg_types: &[DataType],
+        is_distinct: bool,
+    ) -> Option<bool> {
+        self.inner
+            .groups_accumulator_supported_for_types(arg_types, is_distinct)
     }
 
     /// See [`AggregateUDFImpl::create_groups_accumulator`] for more details.
@@ -294,11 +296,26 @@ impl AggregateUDF {
         self.inner.reverse_expr()
     }
 
-    /// Do the function rewrite
+    /// Returns this aggregate function's simplification hook, if any.
     ///
     /// See [`AggregateUDFImpl::simplify`] for more details.
     pub fn simplify(&self) -> Option<AggregateFunctionSimplification> {
         self.inner.simplify()
+    }
+
+    /// Rewrite aggregate to have simpler arguments
+    ///
+    /// See  [`AggregateUDFImpl::simplify_expr_op_literal`] for more details
+    pub fn simplify_expr_op_literal(
+        &self,
+        agg_function: &AggregateFunction,
+        arg: &Expr,
+        op: Operator,
+        lit: &Expr,
+        arg_is_left: bool,
+    ) -> Result<Option<Expr>> {
+        self.inner
+            .simplify_expr_op_literal(agg_function, arg, op, lit, arg_is_left)
     }
 
     /// Returns true if the function is max, false if the function is min
@@ -332,6 +349,11 @@ impl AggregateUDF {
     /// See [`AggregateUDFImpl::supports_within_group_clause`] for more details.
     pub fn supports_within_group_clause(&self) -> bool {
         self.inner.supports_within_group_clause()
+    }
+
+    /// See [`AggregateUDFImpl::distinct_handling`] for more details.
+    pub fn distinct_handling(&self) -> DistinctHandling {
+        self.inner.distinct_handling()
     }
 
     /// Returns the documentation for this Aggregate UDF.
@@ -399,7 +421,6 @@ where
 ///
 /// /// Implement the AggregateUDFImpl trait for GeoMeanUdf
 /// impl AggregateUDFImpl for GeoMeanUdf {
-///    fn as_any(&self) -> &dyn Any { self }
 ///    fn name(&self) -> &str { "geo_mean" }
 ///    fn signature(&self) -> &Signature { &self.signature }
 ///    fn return_type(&self, args: &[DataType]) -> Result<DataType> {
@@ -427,10 +448,7 @@ where
 /// // Call the function `geo_mean(col)`
 /// let expr = geometric_mean.call(vec![col("a")]);
 /// ```
-pub trait AggregateUDFImpl: Debug + DynEq + DynHash + Send + Sync {
-    /// Returns this object as an [`Any`] trait object
-    fn as_any(&self) -> &dyn Any;
-
+pub trait AggregateUDFImpl: Debug + DynEq + DynHash + Send + Sync + Any {
     /// Returns this function's name
     fn name(&self) -> &str;
 
@@ -447,15 +465,21 @@ pub trait AggregateUDFImpl: Debug + DynEq + DynHash + Send + Sync {
     /// See [`Expr::schema_name`] for details
     ///
     /// Example of schema_name: count(DISTINCT column1) FILTER (WHERE column2 > 10) ORDER BY [..]
+    ///
+    /// The default implementation is provided by [`UdafSchemaNameBuilder`]
     fn schema_name(&self, params: &AggregateFunctionParams) -> Result<String> {
-        udaf_default_schema_name(self, params)
+        UdafSchemaNameBuilder::new(self.name(), params)
+            .with_supports_within_group_clause(self.supports_within_group_clause())
+            .build()
     }
 
     /// Returns a human readable expression.
     ///
     /// See [`Expr::human_display`] for details.
+    ///
+    /// The default implementation is provided by [`UdafHumanDisplayBuilder`]
     fn human_display(&self, params: &AggregateFunctionParams) -> Result<String> {
-        udaf_default_human_display(self, params)
+        UdafHumanDisplayBuilder::new(self.name(), params).build()
     }
 
     /// Returns the name of the column this expression would create
@@ -465,11 +489,13 @@ pub trait AggregateUDFImpl: Debug + DynEq + DynHash + Send + Sync {
     /// Different from `schema_name` in that it is used for window aggregate function
     ///
     /// Example of schema_name: count(DISTINCT column1) FILTER (WHERE column2 > 10) [PARTITION BY [..]] [ORDER BY [..]]
+    ///
+    /// The default implementation is provided by [`UdafWindowFunctionSchemaNameBuilder`]
     fn window_function_schema_name(
         &self,
         params: &WindowFunctionParams,
     ) -> Result<String> {
-        udaf_default_window_function_schema_name(self, params)
+        UdafWindowFunctionSchemaNameBuilder::new(self.name(), params).build()
     }
 
     /// Returns the user-defined display name of function, given the arguments
@@ -478,8 +504,10 @@ pub trait AggregateUDFImpl: Debug + DynEq + DynHash + Send + Sync {
     /// function.
     ///
     /// Defaults to `function_name([DISTINCT] column1, column2, ..) [null_treatment] [filter] [order_by [..]]`
+    ///
+    /// The default implementation is provided by [`UdafDisplayNameBuilder`]
     fn display_name(&self, params: &AggregateFunctionParams) -> Result<String> {
-        udaf_default_display_name(self, params)
+        UdafDisplayNameBuilder::new(self.name(), params).build()
     }
 
     /// Returns the user-defined display name of function, given the arguments
@@ -490,11 +518,13 @@ pub trait AggregateUDFImpl: Debug + DynEq + DynHash + Send + Sync {
     /// Different from `display_name` in that it is used for window aggregate function
     ///
     /// Defaults to `function_name([DISTINCT] column1, column2, ..) [null_treatment] [partition by [..]] [order_by [..]]`
+    ///
+    /// The default implementation is provided by [`UdafWindowFunctionDisplayNameBuilder`]
     fn window_function_display_name(
         &self,
         params: &WindowFunctionParams,
     ) -> Result<String> {
-        udaf_default_window_function_display_name(self, params)
+        UdafWindowFunctionDisplayNameBuilder::new(self.name(), params).build()
     }
 
     /// Returns the function's [`Signature`] for information about what input
@@ -532,6 +562,7 @@ pub trait AggregateUDFImpl: Debug + DynEq + DynHash + Send + Sync {
     /// For example, aggregate functions like `COUNT` always return a non null value
     /// but others like `MIN` will return `NULL` if there is nullable input.
     /// Note that if the function is declared as *not* nullable, make sure the [`AggregateUDFImpl::default_value`] is `non-null`
+    #[deprecated(since = "56.0.0", note = "Use `return_field` instead.")]
     fn is_nullable(&self) -> bool {
         true
     }
@@ -575,7 +606,7 @@ pub trait AggregateUDFImpl: Debug + DynEq + DynHash + Send + Sync {
         Ok(fields
             .into_iter()
             .map(Arc::new)
-            .chain(args.ordering_fields.to_vec())
+            .chain(ordering_state_fields(args.name, args.ordering_fields))
             .collect())
     }
 
@@ -591,6 +622,32 @@ pub trait AggregateUDFImpl: Debug + DynEq + DynHash + Send + Sync {
     /// query.
     fn groups_accumulator_supported(&self, _args: AccumulatorArgs) -> bool {
         false
+    }
+
+    /// The same question as [`Self::groups_accumulator_supported`], asked with
+    /// only the information a logical plan carries.
+    ///
+    /// Physical planning has an [`AccumulatorArgs`] to ask with; an optimizer
+    /// rule does not. This is how a logical caller learns whether a call would
+    /// get a specialized [`GroupsAccumulator`] or fall back to one boxed
+    /// [`Accumulator`] per group in `GroupsAccumulatorAdapter`, whose per-group
+    /// state can be orders of magnitude larger.
+    ///
+    /// An implementation whose answer is decided by the argument types and
+    /// `DISTINCT` alone should override this and have
+    /// [`Self::groups_accumulator_supported`] call it, so the two cannot
+    /// disagree. One whose answer needs more than that should leave the `None`
+    /// default.
+    ///
+    /// `None` means unanswered, not "no": a caller must not read it as either
+    /// `Some(true)` or `Some(false)`, since both readings are wrong for some
+    /// implementation that returns it.
+    fn groups_accumulator_supported_for_types(
+        &self,
+        _arg_types: &[DataType],
+        _is_distinct: bool,
+    ) -> Option<bool> {
+        None
     }
 
     /// Return a specialized [`GroupsAccumulator`] that manages state
@@ -651,26 +708,34 @@ pub trait AggregateUDFImpl: Debug + DynEq + DynHash + Send + Sync {
         AggregateOrderSensitivity::HardRequirement
     }
 
-    /// Optionally apply per-UDaF simplification / rewrite rules.
+    /// Returns an optional hook for simplifying this user-defined aggregate.
     ///
-    /// This can be used to apply function specific simplification rules during
-    /// optimization (e.g. `arrow_cast` --> `Expr::Cast`). The default
-    /// implementation does nothing.
+    /// Use this hook to apply function-specific rewrites during optimization.
+    /// The default implementation returns `None`.
     ///
-    /// Note that DataFusion handles simplifying arguments and  "constant
-    /// folding" (replacing a function call with constant arguments such as
-    /// `my_add(1,2) --> 3` ). Thus, there is no need to implement such
-    /// optimizations manually for specific UDFs.
+    /// For example, `percentile_cont(x, 0.0)` and `percentile_cont(x, 1.0)` can
+    /// be rewritten to `MIN(x)` or `MAX(x)` depending on the `ORDER BY`
+    /// direction.
+    ///
+    /// DataFusion already simplifies arguments and performs constant folding
+    /// (for example, `my_add(1, 2) -> 3`). For nested expressions, the optimizer
+    /// runs simplification in multiple passes, so arguments are typically
+    /// simplified before this hook is invoked. As a result, UDF implementations
+    /// usually do not need to handle argument simplification themselves.
+    ///
+    /// See configuration `datafusion.optimizer.max_passes` for details on how many
+    /// optimization passes may be applied.
     ///
     /// # Returns
     ///
-    /// [None] if simplify is not defined or,
+    /// `None` if simplify is not defined.
     ///
-    /// Or, a closure with two arguments:
-    /// * 'aggregate_function': [AggregateFunction] for which simplified has been invoked
-    /// * 'info': [crate::simplify::SimplifyContext]
+    /// Or, a closure ([`AggregateFunctionSimplification`]) invoked with:
+    /// * `aggregate_function`: [AggregateFunction] with already simplified
+    ///   arguments
+    /// * `info`: [crate::simplify::SimplifyContext]
     ///
-    /// closure returns simplified [Expr] or an error.
+    /// The closure returns a simplified [Expr] or an error.
     ///
     /// # Notes
     ///
@@ -681,6 +746,74 @@ pub trait AggregateUDFImpl: Debug + DynEq + DynHash + Send + Sync {
     /// later in query planning.
     fn simplify(&self) -> Option<AggregateFunctionSimplification> {
         None
+    }
+
+    /// Rewrite the aggregate to have simpler arguments
+    ///
+    /// This query pattern is not common in most real workloads, and most
+    /// aggregate implementations can safely ignore it. This API is included in
+    /// DataFusion because it is important for ClickBench Q29. See backstory
+    /// on <https://github.com/apache/datafusion/issues/15524>
+    ///
+    /// # Rewrite Overview
+    ///
+    /// The idea is to rewrite multiple aggregates with "complex arguments" into
+    /// ones with simpler arguments that can be optimized by common subexpression
+    /// elimination (CSE). At a high level the rewrite looks like
+    ///
+    /// * `Aggregate(SUM(x + 1), SUM(x + 2), ...)`
+    ///
+    /// Into
+    ///
+    /// * `Aggregate(SUM(x) + 1 * COUNT(x), SUM(x) + 2 * COUNT(x), ...)`
+    ///
+    /// While this rewrite may seem worse (slower) than the original as it
+    /// computes *more* aggregate expressions, the common subexpression
+    /// elimination (CSE) can then reduce the number of distinct aggregates the
+    /// query actually needs to compute with a rewrite like
+    ///
+    /// * `Projection(_A + 1*_B, _A + 2*_B)`
+    /// * `  Aggregate(_A = SUM(x), _B = COUNT(x))`
+    ///
+    /// This optimization is extremely important for ClickBench Q29, which has 90
+    /// such expressions for some reason, and so this optimization results in
+    /// only two aggregates being needed. The DataFusion optimizer will invoke
+    /// this method when it detects multiple aggregates in a query that share
+    /// arguments of the form `<arg> <op> <literal>`.
+    ///
+    /// # API
+    ///
+    /// If `agg_function` supports the rewrite, it should return a semantically
+    /// equivalent expression (likely with more aggregate expressions, but
+    /// simpler arguments)
+    ///
+    /// This is only called when:
+    /// 1. There are no "special" aggregate params (filters, null handling, etc)
+    /// 2. Aggregate functions with exactly one [`Expr`] argument
+    /// 3. There are no volatile expressions
+    ///
+    /// Arguments
+    /// * `agg_function`: the original aggregate function detected with complex
+    ///   arguments.
+    /// * `arg`: The common argument shared across multiple aggregates (e.g. `x`
+    ///   in the example above)
+    /// * `op`: the operator between the common argument and the literal (e.g.
+    ///   `+` in `x + 1` or `1 + x`)
+    /// * `lit`: the literal argument (e.g. `1` or `2` in the example above)
+    /// * `arg_is_left`: whether the common argument is on the left or right of
+    ///   the operator (e.g. `true` for `x + 1` and false for `1 + x`)
+    ///
+    /// The default implementation returns `None`, which is what most aggregates
+    /// should do.
+    fn simplify_expr_op_literal(
+        &self,
+        _agg_function: &AggregateFunction,
+        _arg: &Expr,
+        _op: Operator,
+        _lit: &Expr,
+        _arg_is_left: bool,
+    ) -> Result<Option<Expr>> {
+        Ok(None)
     }
 
     /// Returns the reverse expression of the aggregate function.
@@ -804,6 +937,21 @@ pub trait AggregateUDFImpl: Debug + DynEq + DynHash + Send + Sync {
         false
     }
 
+    /// How this function treats the `DISTINCT` modifier.
+    ///
+    /// Return [`DistinctHandling::Insensitive`] for duplicate-insensitive
+    /// functions so that `f(DISTINCT x)` is planned as `f(x)`.
+    ///
+    /// Return [`DistinctHandling::Unsupported`] if the accumulator does not
+    /// implement `DISTINCT`, that is, it does not read `is_distinct`, or it
+    /// rejects `DISTINCT` with an error. The planner then has to deduplicate
+    /// the input or reject the query. Today `SingleDistinctToGroupBy`
+    /// deduplicates the input when it can rewrite the query; rejecting the
+    /// rest at planning time is a follow-up change.
+    fn distinct_handling(&self) -> DistinctHandling {
+        DistinctHandling::Sensitive
+    }
+
     /// Returns the documentation for this Aggregate UDF.
     ///
     /// Documentation can be accessed programmatically as well as
@@ -819,9 +967,28 @@ pub trait AggregateUDFImpl: Debug + DynEq + DynHash + Send + Sync {
     }
 }
 
+impl dyn AggregateUDFImpl {
+    /// Returns `true` if the implementation is of type `T`.
+    ///
+    /// Works correctly when called on `Arc<dyn AggregateUDFImpl>` via auto-deref.
+    pub fn is<T: AggregateUDFImpl>(&self) -> bool {
+        (self as &dyn Any).is::<T>()
+    }
+
+    /// Attempts to downcast to a concrete type `T`, returning `None` if the
+    /// implementation is not of that type.
+    ///
+    /// Works correctly when called on `Arc<dyn AggregateUDFImpl>` via auto-deref,
+    /// unlike `(&arc as &dyn Any).downcast_ref::<T>()` which would attempt to
+    /// downcast the `Arc` itself.
+    pub fn downcast_ref<T: AggregateUDFImpl>(&self) -> Option<&T> {
+        (self as &dyn Any).downcast_ref()
+    }
+}
+
 impl PartialEq for dyn AggregateUDFImpl {
     fn eq(&self, other: &Self) -> bool {
-        self.dyn_eq(other.as_any())
+        self.dyn_eq(other)
     }
 }
 
@@ -836,258 +1003,498 @@ impl PartialOrd for dyn AggregateUDFImpl {
     }
 }
 
+/// Builds the default implementation of [`AggregateUDFImpl::schema_name`].
+///
+/// # Example
+/// ```
+/// # use datafusion_expr::col;
+/// # use datafusion_expr::expr::{AggregateFunctionParams, Sort};
+/// # use datafusion_expr::UdafSchemaNameBuilder;
+/// # let params = AggregateFunctionParams {
+/// #     args: vec![col("x")],
+/// #     distinct: true,
+/// #     filter: None,
+/// #     order_by: vec![Sort::new(col("y"), true, false)],
+/// #     null_treatment: None,
+/// # };
+/// let schema_name = UdafSchemaNameBuilder::new("my_udaf", &params)
+///     .with_supports_within_group_clause(false)
+///     .build()
+///     .unwrap();
+/// assert_eq!(schema_name, "my_udaf(DISTINCT x) ORDER BY [y ASC NULLS LAST]");
+/// ```
+#[derive(Debug)]
+pub struct UdafSchemaNameBuilder<'a> {
+    name: &'a str,
+    params: &'a AggregateFunctionParams,
+    supports_within_group_clause: bool,
+}
+
+impl<'a> UdafSchemaNameBuilder<'a> {
+    /// Create a new builder for the function named `name`
+    /// (the result of [`AggregateUDFImpl::name`])
+    pub fn new(name: &'a str, params: &'a AggregateFunctionParams) -> Self {
+        Self {
+            name,
+            params,
+            supports_within_group_clause: false,
+        }
+    }
+
+    /// Set whether the function supports the `WITHIN GROUP` clause
+    /// (the result of [`AggregateUDFImpl::supports_within_group_clause`]).
+    /// Defaults to `false`.
+    pub fn with_supports_within_group_clause(
+        mut self,
+        supports_within_group_clause: bool,
+    ) -> Self {
+        self.supports_within_group_clause = supports_within_group_clause;
+        self
+    }
+
+    /// Build the schema name
+    pub fn build(self) -> Result<String> {
+        let Self {
+            name,
+            params,
+            supports_within_group_clause,
+        } = self;
+
+        let AggregateFunctionParams {
+            args,
+            distinct,
+            filter,
+            order_by,
+            null_treatment,
+        } = params;
+
+        // exclude the first function argument(= column) in ordered set aggregate function,
+        // because it is duplicated with the WITHIN GROUP clause in schema name.
+        let args = if supports_within_group_clause && !order_by.is_empty() {
+            &args[1..]
+        } else {
+            &args[..]
+        };
+
+        let mut schema_name = String::new();
+
+        schema_name.write_fmt(format_args!(
+            "{}({}{})",
+            name,
+            if *distinct { "DISTINCT " } else { "" },
+            schema_name_from_exprs_comma_separated_without_space(args)?
+        ))?;
+
+        if let Some(null_treatment) = null_treatment {
+            schema_name.write_fmt(format_args!(" {null_treatment}"))?;
+        }
+
+        if let Some(filter) = filter {
+            schema_name.write_fmt(format_args!(" FILTER (WHERE {filter})"))?;
+        }
+
+        if !order_by.is_empty() {
+            let clause = match supports_within_group_clause {
+                true => "WITHIN GROUP",
+                false => "ORDER BY",
+            };
+
+            schema_name.write_fmt(format_args!(
+                " {} [{}]",
+                clause,
+                schema_name_from_sorts(order_by)?
+            ))?;
+        }
+
+        Ok(schema_name)
+    }
+}
+
 /// Encapsulates default implementation of [`AggregateUDFImpl::schema_name`].
+#[deprecated(since = "56.0.0", note = "use `UdafSchemaNameBuilder` instead")]
 pub fn udaf_default_schema_name<F: AggregateUDFImpl + ?Sized>(
     func: &F,
     params: &AggregateFunctionParams,
 ) -> Result<String> {
-    let AggregateFunctionParams {
-        args,
-        distinct,
-        filter,
-        order_by,
-        null_treatment,
-    } = params;
+    UdafSchemaNameBuilder::new(func.name(), params)
+        .with_supports_within_group_clause(func.supports_within_group_clause())
+        .build()
+}
 
-    // exclude the first function argument(= column) in ordered set aggregate function,
-    // because it is duplicated with the WITHIN GROUP clause in schema name.
-    let args = if func.supports_within_group_clause() && !order_by.is_empty() {
-        &args[1..]
-    } else {
-        &args[..]
-    };
+/// Builds the default implementation of [`AggregateUDFImpl::human_display`].
+///
+/// # Example
+/// ```
+/// # use datafusion_expr::col;
+/// # use datafusion_expr::expr::AggregateFunctionParams;
+/// # use datafusion_expr::UdafHumanDisplayBuilder;
+/// # let params = AggregateFunctionParams {
+/// #     args: vec![col("x")],
+/// #     distinct: false,
+/// #     filter: Some(Box::new(col("y").gt(col("z")))),
+/// #     order_by: vec![],
+/// #     null_treatment: None,
+/// # };
+/// let human_display = UdafHumanDisplayBuilder::new("my_udaf", &params)
+///     .build()
+///     .unwrap();
+/// assert_eq!(human_display, "my_udaf(x) FILTER (WHERE y > z)");
+/// ```
+#[derive(Debug)]
+pub struct UdafHumanDisplayBuilder<'a> {
+    name: &'a str,
+    params: &'a AggregateFunctionParams,
+}
 
-    let mut schema_name = String::new();
-
-    schema_name.write_fmt(format_args!(
-        "{}({}{})",
-        func.name(),
-        if *distinct { "DISTINCT " } else { "" },
-        schema_name_from_exprs_comma_separated_without_space(args)?
-    ))?;
-
-    if let Some(null_treatment) = null_treatment {
-        schema_name.write_fmt(format_args!(" {null_treatment}"))?;
+impl<'a> UdafHumanDisplayBuilder<'a> {
+    /// Create a new builder for the function named `name`
+    /// (the result of [`AggregateUDFImpl::name`])
+    pub fn new(name: &'a str, params: &'a AggregateFunctionParams) -> Self {
+        Self { name, params }
     }
 
-    if let Some(filter) = filter {
-        schema_name.write_fmt(format_args!(" FILTER (WHERE {filter})"))?;
-    };
+    /// Build the human readable display
+    pub fn build(self) -> Result<String> {
+        let Self { name, params } = self;
 
-    if !order_by.is_empty() {
-        let clause = match func.supports_within_group_clause() {
-            true => "WITHIN GROUP",
-            false => "ORDER BY",
-        };
+        let AggregateFunctionParams {
+            args,
+            distinct,
+            filter,
+            order_by,
+            null_treatment,
+        } = params;
+
+        let mut schema_name = String::new();
 
         schema_name.write_fmt(format_args!(
-            " {} [{}]",
-            clause,
-            schema_name_from_sorts(order_by)?
+            "{}({}{})",
+            name,
+            if *distinct { "DISTINCT " } else { "" },
+            ExprListDisplay::comma_separated(args.as_slice())
         ))?;
-    };
 
-    Ok(schema_name)
+        if let Some(null_treatment) = null_treatment {
+            schema_name.write_fmt(format_args!(" {null_treatment}"))?;
+        }
+
+        if let Some(filter) = filter {
+            schema_name.write_fmt(format_args!(" FILTER (WHERE {filter})"))?;
+        }
+
+        if !order_by.is_empty() {
+            schema_name.write_fmt(format_args!(
+                " ORDER BY [{}]",
+                schema_name_from_sorts(order_by)?
+            ))?;
+        }
+
+        Ok(schema_name)
+    }
 }
 
 /// Encapsulates default implementation of [`AggregateUDFImpl::human_display`].
+#[deprecated(since = "56.0.0", note = "use `UdafHumanDisplayBuilder` instead")]
 pub fn udaf_default_human_display<F: AggregateUDFImpl + ?Sized>(
     func: &F,
     params: &AggregateFunctionParams,
 ) -> Result<String> {
-    let AggregateFunctionParams {
-        args,
-        distinct,
-        filter,
-        order_by,
-        null_treatment,
-    } = params;
+    UdafHumanDisplayBuilder::new(func.name(), params).build()
+}
 
-    let mut schema_name = String::new();
+/// Builds the default implementation of [`AggregateUDFImpl::window_function_schema_name`].
+///
+/// # Example
+/// ```
+/// # use datafusion_expr::{col, WindowFrame};
+/// # use datafusion_expr::expr::WindowFunctionParams;
+/// # use datafusion_expr::UdafWindowFunctionSchemaNameBuilder;
+/// # let params = WindowFunctionParams {
+/// #     args: vec![col("x")],
+/// #     partition_by: vec![col("y")],
+/// #     order_by: vec![],
+/// #     window_frame: WindowFrame::new(None),
+/// #     filter: None,
+/// #     null_treatment: None,
+/// #     distinct: false,
+/// # };
+/// let schema_name = UdafWindowFunctionSchemaNameBuilder::new("my_udaf", &params)
+///     .build()
+///     .unwrap();
+/// assert_eq!(
+///     schema_name,
+///     "my_udaf(x) PARTITION BY [y] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING"
+/// );
+/// ```
+#[derive(Debug)]
+pub struct UdafWindowFunctionSchemaNameBuilder<'a> {
+    name: &'a str,
+    params: &'a WindowFunctionParams,
+}
 
-    schema_name.write_fmt(format_args!(
-        "{}({}{})",
-        func.name(),
-        if *distinct { "DISTINCT " } else { "" },
-        ExprListDisplay::comma_separated(args.as_slice())
-    ))?;
-
-    if let Some(null_treatment) = null_treatment {
-        schema_name.write_fmt(format_args!(" {null_treatment}"))?;
+impl<'a> UdafWindowFunctionSchemaNameBuilder<'a> {
+    /// Create a new builder for the function named `name`
+    /// (the result of [`AggregateUDFImpl::name`])
+    pub fn new(name: &'a str, params: &'a WindowFunctionParams) -> Self {
+        Self { name, params }
     }
 
-    if let Some(filter) = filter {
-        schema_name.write_fmt(format_args!(" FILTER (WHERE {filter})"))?;
-    };
+    /// Build the schema name
+    pub fn build(self) -> Result<String> {
+        let Self { name, params } = self;
 
-    if !order_by.is_empty() {
-        schema_name.write_fmt(format_args!(
-            " ORDER BY [{}]",
-            schema_name_from_sorts(order_by)?
-        ))?;
-    };
+        let WindowFunctionParams {
+            args,
+            partition_by,
+            order_by,
+            window_frame,
+            filter,
+            null_treatment,
+            distinct,
+        } = params;
 
-    Ok(schema_name)
+        let mut schema_name = String::new();
+
+        // Inject DISTINCT into the schema name when requested
+        if *distinct {
+            schema_name.write_fmt(format_args!(
+                "{}(DISTINCT {})",
+                name,
+                schema_name_from_exprs(args)?
+            ))?;
+        } else {
+            schema_name.write_fmt(format_args!(
+                "{}({})",
+                name,
+                schema_name_from_exprs(args)?
+            ))?;
+        }
+
+        if let Some(null_treatment) = null_treatment {
+            schema_name.write_fmt(format_args!(" {null_treatment}"))?;
+        }
+
+        if let Some(filter) = filter {
+            schema_name.write_fmt(format_args!(" FILTER (WHERE {filter})"))?;
+        }
+
+        if !partition_by.is_empty() {
+            schema_name.write_fmt(format_args!(
+                " PARTITION BY [{}]",
+                schema_name_from_exprs(partition_by)?
+            ))?;
+        }
+
+        if !order_by.is_empty() {
+            schema_name.write_fmt(format_args!(
+                " ORDER BY [{}]",
+                schema_name_from_sorts(order_by)?
+            ))?;
+        }
+
+        schema_name.write_fmt(format_args!(" {window_frame}"))?;
+
+        Ok(schema_name)
+    }
 }
 
 /// Encapsulates default implementation of [`AggregateUDFImpl::window_function_schema_name`].
+#[deprecated(
+    since = "56.0.0",
+    note = "use `UdafWindowFunctionSchemaNameBuilder` instead"
+)]
 pub fn udaf_default_window_function_schema_name<F: AggregateUDFImpl + ?Sized>(
     func: &F,
     params: &WindowFunctionParams,
 ) -> Result<String> {
-    let WindowFunctionParams {
-        args,
-        partition_by,
-        order_by,
-        window_frame,
-        filter,
-        null_treatment,
-        distinct,
-    } = params;
+    UdafWindowFunctionSchemaNameBuilder::new(func.name(), params).build()
+}
 
-    let mut schema_name = String::new();
+/// Builds the default implementation of [`AggregateUDFImpl::display_name`].
+///
+/// # Example
+/// ```
+/// # use datafusion_expr::col;
+/// # use datafusion_expr::expr::AggregateFunctionParams;
+/// # use datafusion_expr::UdafDisplayNameBuilder;
+/// # let params = AggregateFunctionParams {
+/// #     args: vec![col("x")],
+/// #     distinct: false,
+/// #     filter: None,
+/// #     order_by: vec![],
+/// #     null_treatment: None,
+/// # };
+/// let display_name = UdafDisplayNameBuilder::new("my_udaf", &params)
+///     .build()
+///     .unwrap();
+/// assert_eq!(display_name, "my_udaf(x)");
+/// ```
+#[derive(Debug)]
+pub struct UdafDisplayNameBuilder<'a> {
+    name: &'a str,
+    params: &'a AggregateFunctionParams,
+}
 
-    // Inject DISTINCT into the schema name when requested
-    if *distinct {
-        schema_name.write_fmt(format_args!(
-            "{}(DISTINCT {})",
-            func.name(),
-            schema_name_from_exprs(args)?
+impl<'a> UdafDisplayNameBuilder<'a> {
+    /// Create a new builder for the function named `name`
+    /// (the result of [`AggregateUDFImpl::name`])
+    pub fn new(name: &'a str, params: &'a AggregateFunctionParams) -> Self {
+        Self { name, params }
+    }
+
+    /// Build the display name
+    pub fn build(self) -> Result<String> {
+        let Self { name, params } = self;
+
+        let AggregateFunctionParams {
+            args,
+            distinct,
+            filter,
+            order_by,
+            null_treatment,
+        } = params;
+
+        let mut display_name = String::new();
+
+        display_name.write_fmt(format_args!(
+            "{}({}{})",
+            name,
+            if *distinct { "DISTINCT " } else { "" },
+            expr_vec_fmt!(args)
         ))?;
-    } else {
-        schema_name.write_fmt(format_args!(
-            "{}({})",
-            func.name(),
-            schema_name_from_exprs(args)?
-        ))?;
+
+        if let Some(nt) = null_treatment {
+            display_name.write_fmt(format_args!(" {nt}"))?;
+        }
+        if let Some(fe) = filter {
+            display_name.write_fmt(format_args!(" FILTER (WHERE {fe})"))?;
+        }
+        if !order_by.is_empty() {
+            display_name.write_fmt(format_args!(
+                " ORDER BY [{}]",
+                order_by
+                    .iter()
+                    .map(|o| format!("{o}"))
+                    .collect::<Vec<String>>()
+                    .join(", ")
+            ))?;
+        }
+
+        Ok(display_name)
     }
-
-    if let Some(null_treatment) = null_treatment {
-        schema_name.write_fmt(format_args!(" {null_treatment}"))?;
-    }
-
-    if let Some(filter) = filter {
-        schema_name.write_fmt(format_args!(" FILTER (WHERE {filter})"))?;
-    }
-
-    if !partition_by.is_empty() {
-        schema_name.write_fmt(format_args!(
-            " PARTITION BY [{}]",
-            schema_name_from_exprs(partition_by)?
-        ))?;
-    }
-
-    if !order_by.is_empty() {
-        schema_name.write_fmt(format_args!(
-            " ORDER BY [{}]",
-            schema_name_from_sorts(order_by)?
-        ))?;
-    }
-
-    schema_name.write_fmt(format_args!(" {window_frame}"))?;
-
-    Ok(schema_name)
 }
 
 /// Encapsulates default implementation of [`AggregateUDFImpl::display_name`].
+#[deprecated(since = "56.0.0", note = "use `UdafDisplayNameBuilder` instead")]
 pub fn udaf_default_display_name<F: AggregateUDFImpl + ?Sized>(
     func: &F,
     params: &AggregateFunctionParams,
 ) -> Result<String> {
-    let AggregateFunctionParams {
-        args,
-        distinct,
-        filter,
-        order_by,
-        null_treatment,
-    } = params;
+    UdafDisplayNameBuilder::new(func.name(), params).build()
+}
 
-    let mut display_name = String::new();
+/// Builds the default implementation of [`AggregateUDFImpl::window_function_display_name`].
+///
+/// # Example
+/// ```
+/// # use datafusion_expr::{col, WindowFrame};
+/// # use datafusion_expr::expr::WindowFunctionParams;
+/// # use datafusion_expr::UdafWindowFunctionDisplayNameBuilder;
+/// # let params = WindowFunctionParams {
+/// #     args: vec![col("x")],
+/// #     partition_by: vec![col("y")],
+/// #     order_by: vec![],
+/// #     window_frame: WindowFrame::new(None),
+/// #     filter: None,
+/// #     null_treatment: None,
+/// #     distinct: false,
+/// # };
+/// let display_name = UdafWindowFunctionDisplayNameBuilder::new("my_udaf", &params)
+///     .build()
+///     .unwrap();
+/// assert_eq!(
+///     display_name,
+///     "my_udaf(x) PARTITION BY [y] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING"
+/// );
+/// ```
+#[derive(Debug)]
+pub struct UdafWindowFunctionDisplayNameBuilder<'a> {
+    name: &'a str,
+    params: &'a WindowFunctionParams,
+}
 
-    display_name.write_fmt(format_args!(
-        "{}({}{})",
-        func.name(),
-        if *distinct { "DISTINCT " } else { "" },
-        expr_vec_fmt!(args)
-    ))?;
-
-    if let Some(nt) = null_treatment {
-        display_name.write_fmt(format_args!(" {nt}"))?;
+impl<'a> UdafWindowFunctionDisplayNameBuilder<'a> {
+    /// Create a new builder for the function named `name`
+    /// (the result of [`AggregateUDFImpl::name`])
+    pub fn new(name: &'a str, params: &'a WindowFunctionParams) -> Self {
+        Self { name, params }
     }
-    if let Some(fe) = filter {
-        display_name.write_fmt(format_args!(" FILTER (WHERE {fe})"))?;
-    }
-    if !order_by.is_empty() {
+
+    /// Build the display name
+    pub fn build(self) -> Result<String> {
+        let Self { name, params } = self;
+
+        let WindowFunctionParams {
+            args,
+            partition_by,
+            order_by,
+            window_frame,
+            filter,
+            null_treatment,
+            distinct,
+        } = params;
+
+        let mut display_name = String::new();
+
+        if *distinct {
+            display_name.write_fmt(format_args!(
+                "{}(DISTINCT {})",
+                name,
+                expr_vec_fmt!(args)
+            ))?;
+        } else {
+            display_name.write_fmt(format_args!("{}({})", name, expr_vec_fmt!(args)))?;
+        }
+
+        if let Some(null_treatment) = null_treatment {
+            display_name.write_fmt(format_args!(" {null_treatment}"))?;
+        }
+
+        if let Some(fe) = filter {
+            display_name.write_fmt(format_args!(" FILTER (WHERE {fe})"))?;
+        }
+
+        if !partition_by.is_empty() {
+            display_name.write_fmt(format_args!(
+                " PARTITION BY [{}]",
+                expr_vec_fmt!(partition_by)
+            ))?;
+        }
+
+        if !order_by.is_empty() {
+            display_name
+                .write_fmt(format_args!(" ORDER BY [{}]", expr_vec_fmt!(order_by)))?;
+        }
+
         display_name.write_fmt(format_args!(
-            " ORDER BY [{}]",
-            order_by
-                .iter()
-                .map(|o| format!("{o}"))
-                .collect::<Vec<String>>()
-                .join(", ")
+            " {} BETWEEN {} AND {}",
+            window_frame.units, window_frame.start_bound, window_frame.end_bound
         ))?;
-    }
 
-    Ok(display_name)
+        Ok(display_name)
+    }
 }
 
 /// Encapsulates default implementation of [`AggregateUDFImpl::window_function_display_name`].
+#[deprecated(
+    since = "56.0.0",
+    note = "use `UdafWindowFunctionDisplayNameBuilder` instead"
+)]
 pub fn udaf_default_window_function_display_name<F: AggregateUDFImpl + ?Sized>(
     func: &F,
     params: &WindowFunctionParams,
 ) -> Result<String> {
-    let WindowFunctionParams {
-        args,
-        partition_by,
-        order_by,
-        window_frame,
-        filter,
-        null_treatment,
-        distinct,
-    } = params;
-
-    let mut display_name = String::new();
-
-    if *distinct {
-        display_name.write_fmt(format_args!(
-            "{}(DISTINCT {})",
-            func.name(),
-            expr_vec_fmt!(args)
-        ))?;
-    } else {
-        display_name.write_fmt(format_args!(
-            "{}({})",
-            func.name(),
-            expr_vec_fmt!(args)
-        ))?;
-    }
-
-    if let Some(null_treatment) = null_treatment {
-        display_name.write_fmt(format_args!(" {null_treatment}"))?;
-    }
-
-    if let Some(fe) = filter {
-        display_name.write_fmt(format_args!(" FILTER (WHERE {fe})"))?;
-    }
-
-    if !partition_by.is_empty() {
-        display_name.write_fmt(format_args!(
-            " PARTITION BY [{}]",
-            expr_vec_fmt!(partition_by)
-        ))?;
-    }
-
-    if !order_by.is_empty() {
-        display_name
-            .write_fmt(format_args!(" ORDER BY [{}]", expr_vec_fmt!(order_by)))?;
-    };
-
-    display_name.write_fmt(format_args!(
-        " {} BETWEEN {} AND {}",
-        window_frame.units, window_frame.start_bound, window_frame.end_bound
-    ))?;
-
-    Ok(display_name)
+    UdafWindowFunctionDisplayNameBuilder::new(func.name(), params).build()
 }
 
 /// Encapsulates default implementation of [`AggregateUDFImpl::return_field`].
@@ -1101,8 +1508,26 @@ pub fn udaf_default_return_field<F: AggregateUDFImpl + ?Sized>(
     Ok(Arc::new(Field::new(
         func.name(),
         data_type,
+        #[expect(deprecated)]
         func.is_nullable(),
     )))
+}
+
+/// Returns the default field for `func` with metadata from its first argument.
+///
+/// This is useful for aggregate functions that return a value from their first
+/// argument, such as `min`, `max`, and `first_value`.
+pub fn udaf_return_field_preserving_arg_metadata<F: AggregateUDFImpl + ?Sized>(
+    func: &F,
+    arg_fields: &[FieldRef],
+) -> Result<FieldRef> {
+    let Some(arg_field) = arg_fields.first() else {
+        return internal_err!(
+            "udaf_return_field_preserving_arg_metadata requires at least one argument"
+        );
+    };
+    let field = udaf_default_return_field(func, arg_fields)?;
+    Ok(FieldMetadata::from(arg_field.as_ref()).add_to_field_ref(field))
 }
 
 pub enum ReversedUDAF {
@@ -1139,10 +1564,6 @@ impl AliasedAggregateUDFImpl {
 
 #[warn(clippy::missing_trait_methods)] // Delegates, so it should implement every single trait method
 impl AggregateUDFImpl for AliasedAggregateUDFImpl {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn name(&self) -> &str {
         self.inner.name()
     }
@@ -1197,6 +1618,15 @@ impl AggregateUDFImpl for AliasedAggregateUDFImpl {
         self.inner.groups_accumulator_supported(args)
     }
 
+    fn groups_accumulator_supported_for_types(
+        &self,
+        arg_types: &[DataType],
+        is_distinct: bool,
+    ) -> Option<bool> {
+        self.inner
+            .groups_accumulator_supported_for_types(arg_types, is_distinct)
+    }
+
     fn create_groups_accumulator(
         &self,
         args: AccumulatorArgs,
@@ -1208,7 +1638,7 @@ impl AggregateUDFImpl for AliasedAggregateUDFImpl {
         &self,
         args: AccumulatorArgs,
     ) -> Result<Box<dyn Accumulator>> {
-        self.inner.accumulator(args)
+        self.inner.create_sliding_accumulator(args)
     }
 
     fn with_beneficial_ordering(
@@ -1235,6 +1665,18 @@ impl AggregateUDFImpl for AliasedAggregateUDFImpl {
         self.inner.simplify()
     }
 
+    fn simplify_expr_op_literal(
+        &self,
+        agg_function: &AggregateFunction,
+        arg: &Expr,
+        op: Operator,
+        lit: &Expr,
+        arg_is_left: bool,
+    ) -> Result<Option<Expr>> {
+        self.inner
+            .simplify_expr_op_literal(agg_function, arg, op, lit, arg_is_left)
+    }
+
     fn reverse_expr(&self) -> ReversedUDAF {
         self.inner.reverse_expr()
     }
@@ -1248,6 +1690,7 @@ impl AggregateUDFImpl for AliasedAggregateUDFImpl {
     }
 
     fn is_nullable(&self) -> bool {
+        #[expect(deprecated)]
         self.inner.is_nullable()
     }
 
@@ -1275,6 +1718,10 @@ impl AggregateUDFImpl for AliasedAggregateUDFImpl {
         self.inner.set_monotonicity(data_type)
     }
 
+    fn distinct_handling(&self) -> DistinctHandling {
+        self.inner.distinct_handling()
+    }
+
     fn documentation(&self) -> Option<&Documentation> {
         self.inner.documentation()
     }
@@ -1290,6 +1737,11 @@ impl AggregateUDFImpl for AliasedAggregateUDFImpl {
 /// values always increase (or stay the same) as new values are seen. On
 /// the other hand, `MIN` is monotonically decreasing as its value always
 /// decreases or stays the same as new values are seen.
+///
+/// A set-monotonic aggregate may return NULL for an empty input or an input
+/// containing only NULLs. Once a non-NULL input is present, its result must be
+/// non-NULL. Adding inputs must never change a non-NULL result back to NULL,
+/// so growing window frames can only have a prefix of NULL results.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SetMonotonicity {
     /// Aggregate value increases or stays the same as the input set grows.
@@ -1301,19 +1753,43 @@ pub enum SetMonotonicity {
     NotMonotonic,
 }
 
+/// How an aggregate function treats the `DISTINCT` modifier.
+///
+/// Mathematically, `Insensitive` means the function's merge operation is
+/// idempotent (its state forms a semilattice): f(S ⊎ S) = f(S), so
+/// removing duplicates from the input cannot change the result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DistinctHandling {
+    /// The result is the same with or without `DISTINCT`, so the planner
+    /// is free to drop it. `min`, `max`, `bool_and`, `bit_or`, ...
+    Insensitive,
+    /// The accumulator reads `AccumulatorArgs::is_distinct` and deduplicates
+    /// its input, so the planner must leave the flag alone. `count`, `sum`,
+    /// `avg`, `var_samp`, `array_agg`, ... This is the default.
+    Sensitive,
+    /// The accumulator does not implement `DISTINCT`: it does not read
+    /// `is_distinct`, or it rejects `DISTINCT` with an error. The planner has
+    /// to deduplicate the input first (today `SingleDistinctToGroupBy` does
+    /// that for single-argument functions) or reject the query. `stddev`,
+    /// `approx_median`, `corr`, `regr_*`, `nth_value`, ...
+    Unsupported,
+}
+
 #[cfg(test)]
 mod test {
     use crate::{AggregateUDF, AggregateUDFImpl};
-    use arrow::datatypes::{DataType, FieldRef};
-    use datafusion_common::Result;
+    use arrow::array::ArrayRef;
+    use arrow::datatypes::{DataType, Field, FieldRef, Schema};
+    use datafusion_common::{Result, ScalarValue, not_impl_err};
     use datafusion_expr_common::accumulator::Accumulator;
     use datafusion_expr_common::signature::{Signature, Volatility};
     use datafusion_functions_aggregate_common::accumulator::{
         AccumulatorArgs, StateFieldsArgs,
     };
-    use std::any::Any;
     use std::cmp::Ordering;
     use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::sync::Arc;
 
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     struct AMeanUdf {
@@ -1333,9 +1809,6 @@ mod test {
     }
 
     impl AggregateUDFImpl for AMeanUdf {
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
         fn name(&self) -> &str {
             "a"
         }
@@ -1373,9 +1846,6 @@ mod test {
     }
 
     impl AggregateUDFImpl for BMeanUdf {
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
         fn name(&self) -> &str {
             "b"
         }
@@ -1394,6 +1864,141 @@ mod test {
         fn state_fields(&self, _args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
             unimplemented!()
         }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    struct DefaultStateFieldsUdf {
+        signature: Signature,
+    }
+
+    impl DefaultStateFieldsUdf {
+        fn new() -> Self {
+            Self {
+                signature: Signature::uniform(
+                    1,
+                    vec![DataType::Float64],
+                    Volatility::Immutable,
+                ),
+            }
+        }
+    }
+
+    impl AggregateUDFImpl for DefaultStateFieldsUdf {
+        fn name(&self) -> &str {
+            "default_state_fields"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+
+        fn return_type(&self, _args: &[DataType]) -> Result<DataType> {
+            unimplemented!()
+        }
+
+        fn accumulator(
+            &self,
+            _acc_args: AccumulatorArgs,
+        ) -> Result<Box<dyn Accumulator>> {
+            unimplemented!()
+        }
+    }
+
+    /// Panics if driven: the test only checks which inner method is forwarded to.
+    #[derive(Debug)]
+    struct PanicAccumulator;
+
+    impl Accumulator for PanicAccumulator {
+        fn update_batch(&mut self, _values: &[ArrayRef]) -> Result<()> {
+            unimplemented!()
+        }
+        fn evaluate(&mut self) -> Result<ScalarValue> {
+            unimplemented!()
+        }
+        fn size(&self) -> usize {
+            size_of::<Self>()
+        }
+        fn state(&mut self) -> Result<Vec<ScalarValue>> {
+            unimplemented!()
+        }
+        fn merge_batch(&mut self, _states: &[ArrayRef]) -> Result<()> {
+            unimplemented!()
+        }
+    }
+
+    /// Distinguishable accumulators: the plain one fails, the sliding one succeeds.
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    struct SlidingOnlyUdf {
+        signature: Signature,
+    }
+
+    impl SlidingOnlyUdf {
+        fn new() -> Self {
+            Self {
+                signature: Signature::uniform(
+                    1,
+                    vec![DataType::Float64],
+                    Volatility::Immutable,
+                ),
+            }
+        }
+    }
+
+    impl AggregateUDFImpl for SlidingOnlyUdf {
+        fn name(&self) -> &str {
+            "sliding_only"
+        }
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+        fn return_type(&self, _args: &[DataType]) -> Result<DataType> {
+            Ok(DataType::Int64)
+        }
+        fn accumulator(
+            &self,
+            _acc_args: AccumulatorArgs,
+        ) -> Result<Box<dyn Accumulator>> {
+            not_impl_err!("no plain accumulator")
+        }
+        fn create_sliding_accumulator(
+            &self,
+            _args: AccumulatorArgs,
+        ) -> Result<Box<dyn Accumulator>> {
+            Ok(Box::new(PanicAccumulator))
+        }
+        fn state_fields(&self, _args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
+            unimplemented!()
+        }
+    }
+
+    #[test]
+    fn test_aliased_udaf_forwards_create_sliding_accumulator() {
+        let udaf = AggregateUDF::from(SlidingOnlyUdf::new()).with_aliases(["some_alias"]);
+
+        let schema = Schema::empty();
+        let args = || AccumulatorArgs {
+            return_field: Arc::new(Field::new("f", DataType::Int64, true)),
+            schema: &schema,
+            expr_fields: &[],
+            ignore_nulls: false,
+            order_bys: &[],
+            is_reversed: false,
+            name: "sliding_only",
+            is_distinct: false,
+            exprs: &[],
+        };
+
+        // Asserting both directions proves the wrapper distinguishes the two
+        // methods rather than routing both to the same one.
+        let sliding = udaf.create_sliding_accumulator(args());
+        assert!(
+            sliding.is_ok(),
+            "aliased UDAF must forward create_sliding_accumulator to the inner UDAF, got: {:?}",
+            sliding.err()
+        );
+        assert!(udaf.accumulator(args()).is_err());
+
+        assert!(udaf.aliases().iter().any(|a| a == "some_alias"));
     }
 
     #[test]
@@ -1423,5 +2028,38 @@ mod test {
         let hasher = &mut DefaultHasher::new();
         value.hash(hasher);
         hasher.finish()
+    }
+
+    #[test]
+    fn test_default_state_fields_namespaces_ordering_fields() -> Result<()> {
+        let udf = DefaultStateFieldsUdf::new();
+
+        let input_fields = vec![Arc::new(Field::new("value", DataType::Float64, true))];
+
+        let ordering_fields = vec![
+            Arc::new(Field::new("timestamp@0", DataType::Int64, true)),
+            Arc::new(Field::new("timestamp@0", DataType::Int64, true)),
+        ];
+
+        let fields = udf.state_fields(StateFieldsArgs {
+            name: "my_agg(value)",
+            input_fields: &input_fields,
+            return_field: Arc::new(Field::new("result", DataType::Float64, true)),
+            ordering_fields: &ordering_fields,
+            is_distinct: false,
+        })?;
+
+        let names: Vec<_> = fields.iter().map(|f| f.name().as_str()).collect();
+
+        assert_eq!(
+            names,
+            vec![
+                "my_agg(value)[value]",
+                "my_agg(value)[ordering_0]",
+                "my_agg(value)[ordering_1]",
+            ]
+        );
+
+        Ok(())
     }
 }

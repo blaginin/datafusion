@@ -1,30 +1,16 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::ffi::c_void;
 use std::sync::{Arc, Weak};
 
-use abi_stable::StableAbi;
 use datafusion_common::{DataFusionError, ffi_datafusion_err};
 use datafusion_execution::{TaskContext, TaskContextProvider};
 
 use crate::execution::task_ctx::FFI_TaskContext;
-use crate::util::FFIResult;
-use crate::{df_result, rresult};
+use crate::util::FFI_Result;
+use crate::{df_result, sresult};
 
 /// Struct for accessing the [`TaskContext`]. This method contains a weak
 /// reference, so there are no guarantees that the [`TaskContext`] remains
@@ -32,13 +18,13 @@ use crate::{df_result, rresult};
 /// data passed across the FFI boundary. See the crate README for
 /// additional information.
 #[repr(C)]
-#[derive(Debug, StableAbi)]
+#[derive(Debug)]
 pub struct FFI_TaskContextProvider {
     /// Retrieve the current [`TaskContext`] provided the provider has not
     /// gone out of scope. This function will return an error if the weakly
     /// held reference to the underlying [`TaskContextProvider`] is no longer
     /// available.
-    pub task_ctx: unsafe extern "C" fn(&Self) -> FFIResult<FFI_TaskContext>,
+    pub task_ctx: unsafe extern "C" fn(&Self) -> FFI_Result<FFI_TaskContext>,
 
     /// Used to create a clone on the task context accessor. This should
     /// only need to be called by the receiver of the plan.
@@ -75,9 +61,9 @@ impl FFI_TaskContextProvider {
 
 unsafe extern "C" fn task_ctx_fn_wrapper(
     ctx_provider: &FFI_TaskContextProvider,
-) -> FFIResult<FFI_TaskContext> {
+) -> FFI_Result<FFI_TaskContext> {
     unsafe {
-        rresult!(
+        sresult!(
             ctx_provider
                 .inner()
                 .map(FFI_TaskContext::from)
@@ -103,7 +89,7 @@ unsafe extern "C" fn clone_fn_wrapper(
             task_ctx: task_ctx_fn_wrapper,
             release: release_fn_wrapper,
             clone: clone_fn_wrapper,
-            private_data: Box::into_raw(private_data) as *mut c_void,
+            private_data: Box::into_raw(private_data).cast::<c_void>(),
             library_marker_id: crate::get_library_marker_id,
         }
     }
@@ -111,7 +97,7 @@ unsafe extern "C" fn clone_fn_wrapper(
 unsafe extern "C" fn release_fn_wrapper(ctx: &mut FFI_TaskContextProvider) {
     unsafe {
         let private_data =
-            Box::from_raw(ctx.private_data as *mut TaskContextProviderPrivateData);
+            Box::from_raw(ctx.private_data.cast::<TaskContextProviderPrivateData>());
         drop(private_data);
     }
 }
@@ -136,7 +122,7 @@ impl From<&Arc<dyn TaskContextProvider>> for FFI_TaskContextProvider {
             task_ctx: task_ctx_fn_wrapper,
             clone: clone_fn_wrapper,
             release: release_fn_wrapper,
-            private_data: Box::into_raw(private_data) as *mut c_void,
+            private_data: Box::into_raw(private_data).cast::<c_void>(),
             library_marker_id: crate::get_library_marker_id,
         }
     }

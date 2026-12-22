@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::sync::Arc;
 
@@ -21,15 +8,18 @@ use crate::expressions::{self, Column};
 use crate::{LexOrdering, PhysicalSortExpr, create_physical_expr};
 
 use arrow::compute::SortOptions;
-use arrow::datatypes::{Schema, SchemaRef};
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion_common::{DFSchema, HashMap};
+use datafusion_common::{DFSchema, HashMap, ScalarValue, SplitPoint};
 use datafusion_common::{Result, plan_err};
 use datafusion_expr::execution_props::ExecutionProps;
-use datafusion_expr::{Expr, SortExpr};
+use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
+use datafusion_expr::{Expr, Partitioning as LogicalPartitioning, SortExpr};
+use datafusion_expr_common::casts::try_cast_literal_to_type;
 
 use itertools::izip;
 // Exports:
+use crate::{Partitioning, RangePartitioning};
 pub(crate) use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
 
 /// Adds the `offset` value to `Column` indices inside `expr`. This function is
@@ -38,7 +28,7 @@ pub fn add_offset_to_expr(
     expr: Arc<dyn PhysicalExpr>,
     offset: isize,
 ) -> Result<Arc<dyn PhysicalExpr>> {
-    expr.transform_down(|e| match e.as_any().downcast_ref::<Column>() {
+    expr.transform_down(|e| match e.downcast_ref::<Column>() {
         Some(col) => {
             let Some(idx) = col.index().checked_add_signed(offset) else {
                 return plan_err!("Column index overflow");
@@ -58,7 +48,7 @@ pub fn physical_exprs_contains(
 ) -> bool {
     physical_exprs
         .iter()
-        .any(|physical_expr| physical_expr.eq(expr))
+        .any(|physical_expr| physical_expr.as_ref().eq(expr.as_ref()))
 }
 
 /// Checks whether the given physical expression slices are equal.
@@ -66,7 +56,8 @@ pub fn physical_exprs_equal(
     lhs: &[Arc<dyn PhysicalExpr>],
     rhs: &[Arc<dyn PhysicalExpr>],
 ) -> bool {
-    lhs.len() == rhs.len() && izip!(lhs, rhs).all(|(lhs, rhs)| lhs.eq(rhs))
+    lhs.len() == rhs.len()
+        && izip!(lhs, rhs).all(|(lhs, rhs)| lhs.as_ref().eq(rhs.as_ref()))
 }
 
 /// Checks whether the given physical expression slices are equal in the sense
@@ -75,8 +66,8 @@ pub fn physical_exprs_bag_equal(
     lhs: &[Arc<dyn PhysicalExpr>],
     rhs: &[Arc<dyn PhysicalExpr>],
 ) -> bool {
-    let mut multi_set_lhs: HashMap<_, usize> = HashMap::new();
-    let mut multi_set_rhs: HashMap<_, usize> = HashMap::new();
+    let mut multi_set_lhs: HashMap<_, usize> = HashMap::with_capacity(lhs.len());
+    let mut multi_set_rhs: HashMap<_, usize> = HashMap::with_capacity(rhs.len());
     for expr in lhs {
         *multi_set_lhs.entry(expr).or_insert(0) += 1;
     }
@@ -135,11 +126,11 @@ pub fn create_ordering(
     schema: &Schema,
     sort_order: &[Vec<SortExpr>],
 ) -> Result<Vec<LexOrdering>> {
-    let mut all_sort_orders = vec![];
+    let mut all_sort_orders = Vec::with_capacity(sort_order.len());
 
     for (group_idx, exprs) in sort_order.iter().enumerate() {
         // Construct PhysicalSortExpr objects from Expr objects:
-        let mut sort_exprs = vec![];
+        let mut sort_exprs = Vec::with_capacity(exprs.len());
         for (expr_idx, sort) in exprs.iter().enumerate() {
             match &sort.expr {
                 Expr::Column(col) => match expressions::col(&col.name, schema) {
@@ -180,40 +171,155 @@ pub fn create_lex_ordering(
 
     let df_schema = DFSchema::try_from(Arc::clone(schema))?;
 
-    let mut all_sort_orders = vec![];
+    let mut all_sort_orders = Vec::with_capacity(sort_order.len());
 
     for exprs in sort_order.iter() {
         all_sort_orders.extend(LexOrdering::new(create_physical_sort_exprs(
             exprs,
             &df_schema,
             execution_props,
+            &PhysicalPlanningContext::default(),
         )?));
     }
     Ok(all_sort_orders)
 }
 
 /// Create a physical sort expression from a logical expression
+///
+/// See [`create_physical_expr`] for details on the `planning_ctx` argument.
 pub fn create_physical_sort_expr(
     e: &SortExpr,
     input_dfschema: &DFSchema,
     execution_props: &ExecutionProps,
+    planning_ctx: &PhysicalPlanningContext,
 ) -> Result<PhysicalSortExpr> {
-    create_physical_expr(&e.expr, input_dfschema, execution_props).map(|expr| {
-        let options = SortOptions::new(!e.asc, e.nulls_first);
-        PhysicalSortExpr::new(expr, options)
-    })
+    create_physical_expr(&e.expr, input_dfschema, execution_props, planning_ctx).map(
+        |expr| {
+            let options = SortOptions::new(!e.asc, e.nulls_first);
+            PhysicalSortExpr::new(expr, options)
+        },
+    )
 }
 
 /// Create vector of physical sort expression from a vector of logical expression
+///
+/// See [`create_physical_expr`] for details on the `planning_ctx` argument.
 pub fn create_physical_sort_exprs(
     exprs: &[SortExpr],
     input_dfschema: &DFSchema,
     execution_props: &ExecutionProps,
+    planning_ctx: &PhysicalPlanningContext,
 ) -> Result<Vec<PhysicalSortExpr>> {
     exprs
         .iter()
-        .map(|e| create_physical_sort_expr(e, input_dfschema, execution_props))
+        .map(|e| {
+            create_physical_sort_expr(e, input_dfschema, execution_props, planning_ctx)
+        })
         .collect()
+}
+
+/// Create physical partitioning from logical partitioning.
+///
+/// See [`create_physical_expr`] for details on the `planning_ctx` argument.
+pub fn create_physical_partitioning(
+    partitioning: &LogicalPartitioning,
+    input_dfschema: &DFSchema,
+    execution_props: &ExecutionProps,
+    planning_ctx: &PhysicalPlanningContext,
+) -> Result<Partitioning> {
+    match partitioning {
+        LogicalPartitioning::RoundRobinBatch(n) => Ok(Partitioning::RoundRobinBatch(*n)),
+        LogicalPartitioning::Hash(exprs, partition_count) => {
+            let exprs = exprs
+                .iter()
+                .map(|expr| {
+                    create_physical_expr(
+                        expr,
+                        input_dfschema,
+                        execution_props,
+                        planning_ctx,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Partitioning::Hash(exprs, *partition_count))
+        }
+        LogicalPartitioning::Range(range) => {
+            let ordering = create_physical_sort_exprs(
+                range.ordering(),
+                input_dfschema,
+                execution_props,
+                planning_ctx,
+            )?;
+            let Some(ordering) = LexOrdering::new(ordering) else {
+                return plan_err!("Range partitioning requires non-empty ordering");
+            };
+            let split_points = normalize_range_split_points(
+                &ordering,
+                range.split_points(),
+                input_dfschema.as_arrow(),
+            )?;
+            let range = RangePartitioning::try_new(ordering, split_points)?;
+            Ok(Partitioning::Range(range))
+        }
+        LogicalPartitioning::DistributeBy(_) => {
+            datafusion_common::not_impl_err!(
+                "Physical plan does not support DistributeBy partitioning"
+            )
+        }
+    }
+}
+
+fn normalize_range_split_points(
+    ordering: &LexOrdering,
+    split_points: &[SplitPoint],
+    schema: &Schema,
+) -> Result<Vec<SplitPoint>> {
+    split_points
+        .iter()
+        .enumerate()
+        .map(|(split_idx, split_point)| {
+            let values = split_point
+                .values()
+                .iter()
+                .zip(ordering.iter())
+                .enumerate()
+                .map(|(value_idx, (value, sort_expr))| {
+                    let target_type = sort_expr.expr.data_type(schema)?;
+                    normalize_range_split_point_value(
+                        value,
+                        &target_type,
+                        split_idx,
+                        value_idx,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(SplitPoint::new(values))
+        })
+        .collect()
+}
+
+fn normalize_range_split_point_value(
+    value: &ScalarValue,
+    target_type: &DataType,
+    split_idx: usize,
+    value_idx: usize,
+) -> Result<ScalarValue> {
+    let value_type = value.data_type();
+    if &value_type == target_type {
+        return Ok(value.clone());
+    }
+
+    if let Some(casted) = try_cast_literal_to_type(value, target_type) {
+        // Split points define physical partition boundaries, so normalization
+        // must reject casts that would change the advertised boundary.
+        if try_cast_literal_to_type(&casted, &value_type).as_ref() == Some(value) {
+            return Ok(casted);
+        }
+    }
+
+    plan_err!(
+        "Range output partitioning split point {split_idx} value {value_idx} with type {value_type} cannot be represented exactly as ordering expression type {target_type}"
+    )
 }
 
 pub fn add_offset_to_physical_sort_exprs(
@@ -233,18 +339,17 @@ pub fn add_offset_to_physical_sort_exprs(
 mod tests {
     use super::*;
 
-    use crate::expressions::{BinaryExpr, Column, Literal};
+    use crate::expressions::{BinaryExpr, Literal, UnKnownColumn};
     use crate::physical_expr::{
         physical_exprs_bag_equal, physical_exprs_contains, physical_exprs_equal,
     };
     use datafusion_physical_expr_common::physical_expr::is_volatile;
 
-    use arrow::datatypes::{DataType, Schema};
+    use arrow::datatypes::DataType;
     use arrow::record_batch::RecordBatch;
-    use datafusion_common::{Result, ScalarValue};
+    use datafusion_common::ScalarValue;
     use datafusion_expr::ColumnarValue;
     use datafusion_expr::Operator;
-    use std::any::Any;
     use std::fmt;
 
     #[test]
@@ -280,6 +385,12 @@ mod tests {
         // below expressions are not inside physical_exprs
         assert!(!physical_exprs_contains(&physical_exprs, &col_c_expr));
         assert!(!physical_exprs_contains(&physical_exprs, &lit1));
+
+        let unknown = Arc::new(UnKnownColumn::new("unknown")) as Arc<dyn PhysicalExpr>;
+        assert!(!physical_exprs_contains(
+            std::slice::from_ref(&unknown),
+            &unknown
+        ));
     }
 
     #[test]
@@ -310,6 +421,12 @@ mod tests {
         assert!(!physical_exprs_equal(&vec1, &vec3));
         assert!(!physical_exprs_bag_equal(&vec1, &vec2));
         assert!(!physical_exprs_bag_equal(&vec1, &vec3));
+
+        let unknown = Arc::new(UnKnownColumn::new("unknown")) as Arc<dyn PhysicalExpr>;
+        assert!(!physical_exprs_equal(
+            std::slice::from_ref(&unknown),
+            std::slice::from_ref(&unknown)
+        ));
     }
 
     #[test]
@@ -394,10 +511,6 @@ mod tests {
     }
 
     impl PhysicalExpr for MockVolatileExpr {
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-
         fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
             Ok(DataType::Boolean)
         }

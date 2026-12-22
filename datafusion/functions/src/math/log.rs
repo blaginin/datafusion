@@ -1,25 +1,8 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Math function: `log()`.
-
-use std::any::Any;
-
-use super::power::PowerFunc;
 
 use crate::utils::calculate_binary_math;
 use arrow::array::{Array, ArrayRef};
@@ -29,16 +12,16 @@ use arrow::datatypes::{
 };
 use arrow::error::ArrowError;
 use arrow_buffer::i256;
-use datafusion_common::types::NativeType;
-use datafusion_common::{
-    Result, ScalarValue, exec_err, internal_err, plan_datafusion_err, plan_err,
+use datafusion_common::types::{
+    NativeType, logical_float16, logical_float32, logical_float64,
 };
-use datafusion_expr::expr::ScalarFunction;
+use datafusion_common::{Result, ScalarValue, exec_err, plan_datafusion_err, plan_err};
+use datafusion_expr::interval_arithmetic::Interval;
 use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
 use datafusion_expr::{
-    Coercion, ColumnarValue, Documentation, Expr, ScalarFunctionArgs, ScalarUDF,
-    TypeSignature, TypeSignatureClass, lit,
+    Coercion, ColumnarValue, Documentation, Expr, ScalarFunctionArgs, TypeSignature,
+    TypeSignatureClass, lit,
 };
 use datafusion_expr::{ScalarUDFImpl, Signature, Volatility};
 use datafusion_macros::user_doc;
@@ -79,6 +62,20 @@ impl LogFunc {
             vec![TypeSignatureClass::Numeric],
             NativeType::Float64,
         );
+
+        // For log(base, value) with float arguments, both are widened to the
+        // widest float so a wider base is not narrowed to the value's type
+        // (issue #22581)
+        let float16 = Coercion::new_exact(TypeSignatureClass::Native(logical_float16()));
+        let float32 = Coercion::new_implicit_native(
+            logical_float32(),
+            vec![TypeSignatureClass::Native(logical_float16())],
+        );
+        let float64 = Coercion::new_implicit_native(
+            logical_float64(),
+            vec![TypeSignatureClass::Numeric],
+        );
+
         Self {
             signature: Signature::one_of(
                 // Ensure decimals have precedence over floats since we have
@@ -91,10 +88,15 @@ impl LogFunc {
                     TypeSignature::Coercible(vec![as_float.clone()]),
                     // log(base, value)
                     TypeSignature::Coercible(vec![
-                        as_float.clone(),
+                        as_float,
                         Coercion::new_exact(TypeSignatureClass::Decimal),
                     ]),
-                    TypeSignature::Coercible(vec![as_float.clone(), as_float.clone()]),
+                    // Only (Float16, Float16)
+                    TypeSignature::Coercible(vec![float16.clone(), float16]),
+                    // Any mix of Float16 and Float32, promoted to Float32
+                    TypeSignature::Coercible(vec![float32.clone(), float32]),
+                    // All other numeric inputs, promoted to Float64
+                    TypeSignature::Coercible(vec![float64.clone(), float64]),
                 ],
                 Volatility::Immutable,
             ),
@@ -108,79 +110,66 @@ fn is_valid_integer_base(base: f64) -> bool {
     base.trunc() == base && base >= 2.0 && base <= u32::MAX as f64
 }
 
+/// Returns true if every value in `range` is provably greater than one.
+fn is_gt_one(range: &Interval) -> bool {
+    ScalarValue::new_one(&range.data_type())
+        .and_then(|one| Interval::try_new(one.clone(), one))
+        .and_then(|one| range.gt(one))
+        .is_ok_and(|gt| gt == Interval::TRUE)
+}
+
 /// Calculate logarithm for Decimal32 values.
-/// For integer bases >= 2 with non-negative scale, uses the efficient u32 ilog algorithm.
-/// Otherwise falls back to f64 computation.
+/// For integer bases >= 2 with zero scale, return an exact integer log when the
+/// value is a perfect power of the base. Otherwise falls back to f64 computation.
 fn log_decimal32(value: i32, scale: i8, base: f64) -> Result<f64, ArrowError> {
-    if is_valid_integer_base(base)
-        && scale >= 0
-        && let Some(unscaled) = unscale_to_u32(value, scale)
+    if scale == 0
+        && is_valid_integer_base(base)
+        && let Ok(unscaled) = u32::try_from(value)
+        && unscaled > 0
     {
-        return if unscaled > 0 {
-            Ok(unscaled.ilog(base as u32) as f64)
-        } else {
-            Ok(f64::NAN)
-        };
+        let base_u32 = base as u32;
+        let int_log = unscaled.ilog(base_u32);
+        if base_u32.checked_pow(int_log) == Some(unscaled) {
+            return Ok(int_log as f64);
+        }
     }
     decimal_to_f64(value, scale).map(|v| v.log(base))
 }
 
 /// Calculate logarithm for Decimal64 values.
-/// For integer bases >= 2 with non-negative scale, uses the efficient u64 ilog algorithm.
-/// Otherwise falls back to f64 computation.
+/// For integer bases >= 2 with zero scale, return an exact integer log when the
+/// value is a perfect power of the base. Otherwise falls back to f64 computation.
 fn log_decimal64(value: i64, scale: i8, base: f64) -> Result<f64, ArrowError> {
-    if is_valid_integer_base(base)
-        && scale >= 0
-        && let Some(unscaled) = unscale_to_u64(value, scale)
+    if scale == 0
+        && is_valid_integer_base(base)
+        && let Ok(unscaled) = u64::try_from(value)
+        && unscaled > 0
     {
-        return if unscaled > 0 {
-            Ok(unscaled.ilog(base as u64) as f64)
-        } else {
-            Ok(f64::NAN)
-        };
+        let base_u64 = base as u64;
+        let int_log = unscaled.ilog(base_u64);
+        if base_u64.checked_pow(int_log) == Some(unscaled) {
+            return Ok(int_log as f64);
+        }
     }
     decimal_to_f64(value, scale).map(|v| v.log(base))
 }
 
 /// Calculate logarithm for Decimal128 values.
-/// For integer bases >= 2 with non-negative scale, uses the efficient u128 ilog algorithm.
-/// Otherwise falls back to f64 computation.
+/// For integer bases >= 2 with zero scale, return an exact integer log when the
+/// value is a perfect power of the base. Otherwise falls back to f64 computation.
 fn log_decimal128(value: i128, scale: i8, base: f64) -> Result<f64, ArrowError> {
-    if is_valid_integer_base(base)
-        && scale >= 0
-        && let Some(unscaled) = unscale_to_u128(value, scale)
+    if scale == 0
+        && is_valid_integer_base(base)
+        && let Ok(unscaled) = u128::try_from(value)
+        && unscaled > 0
     {
-        return if unscaled > 0 {
-            Ok(unscaled.ilog(base as u128) as f64)
-        } else {
-            Ok(f64::NAN)
-        };
+        let base_u128 = base as u128;
+        let int_log = unscaled.ilog(base_u128);
+        if base_u128.checked_pow(int_log) == Some(unscaled) {
+            return Ok(int_log as f64);
+        }
     }
     decimal_to_f64(value, scale).map(|v| v.log(base))
-}
-
-/// Unscale a Decimal32 value to u32.
-#[inline]
-fn unscale_to_u32(value: i32, scale: i8) -> Option<u32> {
-    let value_u32 = u32::try_from(value).ok()?;
-    let divisor = 10u32.checked_pow(scale as u32)?;
-    Some(value_u32 / divisor)
-}
-
-/// Unscale a Decimal64 value to u64.
-#[inline]
-fn unscale_to_u64(value: i64, scale: i8) -> Option<u64> {
-    let value_u64 = u64::try_from(value).ok()?;
-    let divisor = 10u64.checked_pow(scale as u32)?;
-    Some(value_u64 / divisor)
-}
-
-/// Unscale a Decimal128 value to u128.
-#[inline]
-fn unscale_to_u128(value: i128, scale: i8) -> Option<u128> {
-    let value_u128 = u128::try_from(value).ok()?;
-    let divisor = 10u128.checked_pow(scale as u32)?;
-    Some(value_u128 / divisor)
 }
 
 /// Convert a scaled decimal value to f64.
@@ -209,9 +198,6 @@ fn log_decimal256(value: i256, scale: i8, base: f64) -> Result<f64, ArrowError> 
 }
 
 impl ScalarUDFImpl for LogFunc {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
     fn name(&self) -> &str {
         "log"
     }
@@ -229,6 +215,10 @@ impl ScalarUDFImpl for LogFunc {
         }
     }
 
+    fn is_strict(&self) -> bool {
+        true
+    }
+
     fn output_ordering(&self, input: &[ExprProperties]) -> Result<SortProperties> {
         let (base_sort_properties, num_sort_properties) = if input.len() == 1 {
             // log(x) defaults to log(10, x)
@@ -236,10 +226,20 @@ impl ScalarUDFImpl for LogFunc {
         } else {
             (input[0].sort_properties, input[1].sort_properties)
         };
+        // log_b(x) = ln(x) / ln(b) is increasing in x only when b > 1; for
+        // 0 < b < 1 it is decreasing. If the base cannot be proven to be > 1
+        // (e.g. `log(0.5, x)`, or a column with unknown bounds), make no claim.
+        // `log(x)` always uses base 10.
+        if input.len() == 2 && !is_gt_one(&input[0].range) {
+            return Ok(SortProperties::Unordered);
+        }
+
         match (num_sort_properties, base_sort_properties) {
+            // With b > 1, log_b(x) is decreasing in b only when x > 1
             (first @ SortProperties::Ordered(num), SortProperties::Ordered(base))
                 if num.descending != base.descending
-                    && num.nulls_first == base.nulls_first =>
+                    && num.nulls_first == base.nulls_first
+                    && is_gt_one(&input[1].range) =>
             {
                 Ok(first)
             }
@@ -247,7 +247,9 @@ impl ScalarUDFImpl for LogFunc {
                 first @ (SortProperties::Ordered(_) | SortProperties::Singleton),
                 SortProperties::Singleton,
             ) => Ok(first),
-            (SortProperties::Singleton, second @ SortProperties::Ordered(_)) => {
+            (SortProperties::Singleton, second @ SortProperties::Ordered(_))
+                if is_gt_one(&input[1].range) =>
+            {
                 Ok(-second)
             }
             _ => Ok(SortProperties::Unordered),
@@ -334,23 +336,24 @@ impl ScalarUDFImpl for LogFunc {
         self.doc()
     }
 
-    /// Simplify the `log` function by the relevant rules:
-    /// 1. Log(a, 1) ===> 0
-    /// 2. Log(a, Power(a, b)) ===> b
-    /// 3. Log(a, a) ===> 1
     fn simplify(
         &self,
-        mut args: Vec<Expr>,
+        args: Vec<Expr>,
         info: &SimplifyContext,
     ) -> Result<ExprSimplifyResult> {
-        let mut arg_types = args
+        let arg_types = args
             .iter()
             .map(|arg| info.get_data_type(arg))
             .collect::<Result<Vec<_>>>()?;
         let return_type = self.return_type(&arg_types)?;
 
-        // Null propagation
-        if arg_types.iter().any(|dt| dt.is_null()) {
+        // Null propagation. Coercion may have already turned a NULL argument
+        // into a typed NULL literal, e.g. `log(NULL, float64_col)`
+        if arg_types.iter().any(|dt| dt.is_null())
+            || args
+                .iter()
+                .any(|arg| matches!(arg, Expr::Literal(value, _) if value.is_null()))
+        {
             return Ok(ExprSimplifyResult::Simplified(lit(
                 ScalarValue::Null.cast_to(&return_type)?
             )));
@@ -374,56 +377,10 @@ impl ScalarUDFImpl for LogFunc {
                 return Ok(ExprSimplifyResult::Original(args));
             }
             _ => (),
-        };
-
-        let number = args.pop().unwrap();
-        let number_datatype = arg_types.pop().unwrap();
-        // default to base 10
-        let base = if let Some(base) = args.pop() {
-            base
-        } else {
-            lit(ScalarValue::new_ten(&number_datatype)?)
-        };
-
-        match number {
-            Expr::Literal(value, _)
-                if value == ScalarValue::new_one(&number_datatype)? =>
-            {
-                Ok(ExprSimplifyResult::Simplified(lit(ScalarValue::new_zero(
-                    &info.get_data_type(&base)?,
-                )?)))
-            }
-            Expr::ScalarFunction(ScalarFunction { func, mut args })
-                if is_pow(&func) && args.len() == 2 && base == args[0] =>
-            {
-                let b = args.pop().unwrap(); // length checked above
-                Ok(ExprSimplifyResult::Simplified(b))
-            }
-            number => {
-                if number == base {
-                    Ok(ExprSimplifyResult::Simplified(lit(ScalarValue::new_one(
-                        &number_datatype,
-                    )?)))
-                } else {
-                    let args = match num_args {
-                        1 => vec![number],
-                        2 => vec![base, number],
-                        _ => {
-                            return internal_err!(
-                                "Unexpected number of arguments in log::simplify"
-                            );
-                        }
-                    };
-                    Ok(ExprSimplifyResult::Original(args))
-                }
-            }
         }
-    }
-}
 
-/// Returns true if the function is `PowerFunc`
-fn is_pow(func: &ScalarUDF) -> bool {
-    func.inner().as_any().downcast_ref::<PowerFunc>().is_some()
+        Ok(ExprSimplifyResult::Original(args))
+    }
 }
 
 #[cfg(test)]
@@ -439,18 +396,15 @@ mod tests {
     use arrow::datatypes::{DECIMAL256_MAX_PRECISION, Field};
     use datafusion_common::cast::{as_float32_array, as_float64_array};
     use datafusion_common::config::ConfigOptions;
-    use datafusion_expr::simplify::SimplifyContext;
+    use datafusion_expr::ScalarUDF;
+    use datafusion_expr::type_coercion::functions::fields_with_udf;
 
     #[test]
     fn test_log_decimal_native() {
         let value = 10_i128.pow(35);
-        assert_eq!((value as f64).log2(), 116.26748332105768);
-        assert_eq!(
-            log_decimal128(value, 0, 2.0).unwrap(),
-            // TODO: see we're losing our decimal points compared to above
-            //       https://github.com/apache/datafusion/issues/18524
-            116.0
-        );
+        let expected = (value as f64).log2();
+        let actual = log_decimal128(value, 0, 2.0).unwrap();
+        assert!((actual - expected).abs() < 1e-10);
     }
 
     #[test]
@@ -475,7 +429,7 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(
             result.unwrap_err().to_string().lines().next().unwrap(),
-            "Arrow error: Cast error: Casting from Date32 to Float64 not supported"
+            "Arrow error: Invalid argument error: Casting from Date32 to Float64 not supported"
         );
     }
 
@@ -789,46 +743,72 @@ mod tests {
     }
 
     #[test]
-    // Test that non-simplifiable log() expressions are unchanged after simplification
     fn test_log_simplify_original() {
         let context = SimplifyContext::default();
-        // One argument with no simplifications
-        let result = LogFunc::new().simplify(vec![lit(2)], &context).unwrap();
-        let ExprSimplifyResult::Original(args) = result else {
-            panic!("Expected ExprSimplifyResult::Original")
-        };
-        assert_eq!(args.len(), 1);
-        assert_eq!(args[0], lit(2));
-        // Two arguments with no simplifications
-        let result = LogFunc::new()
-            .simplify(vec![lit(2), lit(3)], &context)
-            .unwrap();
-        let ExprSimplifyResult::Original(args) = result else {
-            panic!("Expected ExprSimplifyResult::Original")
-        };
-        assert_eq!(args.len(), 2);
-        assert_eq!(args[0], lit(2));
-        assert_eq!(args[1], lit(3));
+        for args in [
+            vec![lit(2)],
+            vec![lit(2), lit(3)],
+            vec![lit(2.0), lit(1.0)],
+            vec![lit(2.0), lit(2.0)],
+        ] {
+            let result = LogFunc::new().simplify(args.clone(), &context).unwrap();
+            let ExprSimplifyResult::Original(actual) = result else {
+                panic!("Expected ExprSimplifyResult::Original")
+            };
+            assert_eq!(actual, args);
+        }
+    }
+
+    #[test]
+    fn test_log_simplify_typed_null() {
+        // Coercion can turn a NULL argument into a typed NULL literal
+        let context = SimplifyContext::default();
+        for (args, expected) in [
+            (
+                vec![lit(ScalarValue::Float64(None)), lit(2.0)],
+                ScalarValue::Float64(None),
+            ),
+            (
+                vec![lit(2.0), lit(ScalarValue::Float64(None))],
+                ScalarValue::Float64(None),
+            ),
+            (
+                vec![lit(ScalarValue::Float32(None)), lit(2.0f32)],
+                ScalarValue::Float32(None),
+            ),
+        ] {
+            let result = LogFunc::new().simplify(args, &context).unwrap();
+            let ExprSimplifyResult::Simplified(expr) = result else {
+                panic!("Expected ExprSimplifyResult::Simplified")
+            };
+            assert_eq!(expr, lit(expected));
+        }
     }
 
     #[test]
     fn test_log_output_ordering() {
+        // Range proving base > 1.0 and num > 1.0 (e.g. [2.0, 10.0])
+        let gt_one_range =
+            Interval::try_new(ScalarValue::from(2.0), ScalarValue::from(10.0)).unwrap();
+
         // [Unordered, Ascending, Descending, Literal]
         let orders = [
-            ExprProperties::new_unknown(),
-            ExprProperties::new_unknown().with_order(SortProperties::Ordered(
-                SortOptions {
+            ExprProperties::new_unknown().with_range(gt_one_range.clone()),
+            ExprProperties::new_unknown()
+                .with_range(gt_one_range.clone())
+                .with_order(SortProperties::Ordered(SortOptions {
                     descending: false,
                     nulls_first: true,
-                },
-            )),
-            ExprProperties::new_unknown().with_order(SortProperties::Ordered(
-                SortOptions {
+                })),
+            ExprProperties::new_unknown()
+                .with_range(gt_one_range.clone())
+                .with_order(SortProperties::Ordered(SortOptions {
                     descending: true,
                     nulls_first: true,
-                },
-            )),
-            ExprProperties::new_unknown().with_order(SortProperties::Singleton),
+                })),
+            ExprProperties::new_unknown()
+                .with_range(gt_one_range.clone())
+                .with_order(SortProperties::Singleton),
         ];
 
         let log = LogFunc::new();
@@ -901,20 +881,48 @@ mod tests {
         assert_eq!(results, expected);
 
         // Test with different `nulls_first`
-        let base_order = ExprProperties::new_unknown().with_order(
-            SortProperties::Ordered(SortOptions {
+        let base_order = ExprProperties::new_unknown()
+            .with_range(gt_one_range.clone())
+            .with_order(SortProperties::Ordered(SortOptions {
                 descending: true,
                 nulls_first: true,
-            }),
-        );
-        let num_order = ExprProperties::new_unknown().with_order(
-            SortProperties::Ordered(SortOptions {
+            }));
+        let num_order = ExprProperties::new_unknown()
+            .with_range(gt_one_range.clone())
+            .with_order(SortProperties::Ordered(SortOptions {
                 descending: false,
                 nulls_first: false,
-            }),
-        );
+            }));
         assert_eq!(
             log.output_ordering(&[base_order, num_order]).unwrap(),
+            SortProperties::Unordered
+        );
+
+        // Test base in (0, 1), e.g. base = 0.5:
+        // When base < 1.0, ln(base) < 0 which inverts monotonicity.
+        // It must NOT claim ascending order (must return Unordered to prevent invalid sort omission).
+        let sub_one_range =
+            Interval::try_new(ScalarValue::from(0.2), ScalarValue::from(0.8)).unwrap();
+        let sub_one_base = ExprProperties::new_unknown()
+            .with_range(sub_one_range)
+            .with_order(SortProperties::Singleton);
+        let asc_num = ExprProperties::new_unknown()
+            .with_range(gt_one_range.clone())
+            .with_order(SortProperties::Ordered(SortOptions {
+                descending: false,
+                nulls_first: true,
+            }));
+        assert_eq!(
+            log.output_ordering(&[sub_one_base, asc_num.clone()])
+                .unwrap(),
+            SortProperties::Unordered
+        );
+
+        // Test unknown / unbounded base: must return Unordered
+        let unknown_base =
+            ExprProperties::new_unknown().with_order(SortProperties::Singleton);
+        assert_eq!(
+            log.output_ordering(&[unknown_base, asc_num]).unwrap(),
             SortProperties::Unordered
         );
     }
@@ -1012,7 +1020,8 @@ mod tests {
                 assert!((floats.value(1) - 2.0).abs() < 1e-10);
                 assert!((floats.value(2) - 3.0).abs() < 1e-10);
                 assert!((floats.value(3) - 4.0).abs() < 1e-10);
-                assert!((floats.value(4) - 4.0).abs() < 1e-10); // Integer rounding
+                let expected = 12600_f64.log(10.0);
+                assert!((floats.value(4) - expected).abs() < 1e-10);
                 assert!(floats.value(5).is_nan());
             }
             ColumnarValue::Scalar(_) => {
@@ -1142,13 +1151,14 @@ mod tests {
                     .expect("failed to convert result to a Float64Array");
 
                 assert_eq!(floats.len(), 7);
-                eprintln!("floats {:?}", &floats);
                 assert!((floats.value(0) - 1.0).abs() < 1e-10);
                 assert!((floats.value(1) - 2.0).abs() < 1e-10);
                 assert!((floats.value(2) - 3.0).abs() < 1e-10);
                 assert!((floats.value(3) - 4.0).abs() < 1e-10);
-                assert!((floats.value(4) - 4.0).abs() < 1e-10); // Integer rounding for float log
-                assert!((floats.value(5) - 38.0).abs() < 1e-10);
+                let expected = 12600_f64.log(10.0);
+                assert!((floats.value(4) - expected).abs() < 1e-10);
+                let expected = ((i128::MAX - 1000) as f64).log(10.0);
+                assert!((floats.value(5) - expected).abs() < 1e-10);
                 assert!(floats.value(6).is_nan());
             }
             ColumnarValue::Scalar(_) => {
@@ -1194,7 +1204,12 @@ mod tests {
     #[test]
     fn test_log_decimal256_large() {
         // Large Decimal256 values that don't fit in i128 now use f64 fallback
-        let arg_field = Field::new("a", DataType::Decimal256(38, 0), false).into();
+        let arg_field = Field::new(
+            "a",
+            DataType::Decimal256(DECIMAL256_MAX_PRECISION, 0),
+            false,
+        )
+        .into();
         let args = ScalarFunctionArgs {
             args: vec![
                 ColumnarValue::Array(Arc::new(Decimal256Array::from(vec![
@@ -1228,5 +1243,52 @@ mod tests {
                 panic!("Expected an array value")
             }
         }
+    }
+
+    #[test]
+    fn test_log_coerces_floats_to_widest() {
+        use DataType::*;
+        let udf = ScalarUDF::from(LogFunc::new());
+        let coerce = |types: &[DataType]| -> Vec<DataType> {
+            let fields = types
+                .iter()
+                .map(|t| Arc::new(Field::new("a", t.clone(), true)))
+                .collect::<Vec<_>>();
+            fields_with_udf(&fields, &udf)
+                .unwrap()
+                .iter()
+                .map(|f| f.data_type().clone())
+                .collect()
+        };
+
+        // A wider base must not be narrowed to the value's type (#22581)
+        assert_eq!(coerce(&[Float64, Float32]), [Float64, Float64]);
+        assert_eq!(coerce(&[Float32, Float64]), [Float64, Float64]);
+        assert_eq!(coerce(&[Float16, Float32]), [Float32, Float32]);
+        assert_eq!(coerce(&[Float32, Float16]), [Float32, Float32]);
+        assert_eq!(coerce(&[Float16, Float64]), [Float64, Float64]);
+        assert_eq!(coerce(&[Int64, Float32]), [Float64, Float64]);
+        assert_eq!(coerce(&[Float32, Int64]), [Float64, Float64]);
+        assert_eq!(coerce(&[Decimal128(10, 2), Float32]), [Float64, Float64]);
+        assert_eq!(
+            coerce(&[Float64, Dictionary(Box::new(Int32), Box::new(Float32))]),
+            [Float64, Float64]
+        );
+        // Homogeneous inputs keep their type
+        assert_eq!(coerce(&[Float16, Float16]), [Float16, Float16]);
+        assert_eq!(coerce(&[Float32, Float32]), [Float32, Float32]);
+        assert_eq!(coerce(&[Float64, Float64]), [Float64, Float64]);
+        assert_eq!(coerce(&[Float32]), [Float32]);
+        // Decimal values keep the native decimal implementation
+        assert_eq!(
+            coerce(&[Float32, Decimal128(10, 2)]),
+            [Float32, Decimal128(10, 2)]
+        );
+        assert_eq!(coerce(&[Decimal128(10, 2)]), [Decimal128(10, 2)]);
+        // A NULL base is typed by the value; a NULL value matches the decimal
+        // value signature and stays untyped
+        assert_eq!(coerce(&[Null, Float32]), [Float32, Float32]);
+        assert_eq!(coerce(&[Float32, Null]), [Float32, Null]);
+        assert_eq!(coerce(&[Null, Null]), [Null, Null]);
     }
 }

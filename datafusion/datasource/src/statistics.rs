@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Use statistics to optimize physical planning.
 //!
@@ -26,18 +13,16 @@ use crate::PartitionedFile;
 use crate::file_groups::FileGroup;
 
 use arrow::array::RecordBatch;
-use arrow::compute::SortColumn;
-use arrow::datatypes::SchemaRef;
+use arrow::compute::{SortColumn, SortOptions};
+use arrow::datatypes::{Field, SchemaRef};
 use arrow::row::{Row, Rows};
-use datafusion_common::stats::Precision;
+use datafusion_common::stats::{NdvFallback, Precision};
 use datafusion_common::{
     DataFusionError, Result, ScalarValue, plan_datafusion_err, plan_err,
 };
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
-use datafusion_physical_plan::{ColumnStatistics, Statistics};
-
-use futures::{Stream, StreamExt};
+use datafusion_physical_plan::Statistics;
 
 /// A normalized representation of file min/max statistics that allows for efficient sorting & comparison.
 /// The min/max values are ordered by [`Self::sort_order`].
@@ -85,20 +70,56 @@ impl MinMaxStatistics {
         };
 
         // Helper function to get min/max statistics for a given column of projected_schema
-        let get_min_max = |i: usize| -> Result<(Vec<ScalarValue>, Vec<ScalarValue>)> {
+        let get_min_max = |i: usize,
+                           field: &Field,
+                           options: SortOptions|
+         -> Result<(Vec<ScalarValue>, Vec<ScalarValue>)> {
+            let null = ScalarValue::try_new_null(field.data_type())?;
             Ok(statistics_and_partition_values
                 .iter()
                 .map(|(s, pv)| {
                     if i < s.column_statistics.len() {
-                        s.column_statistics[i]
-                            .min_value
-                            .get_value()
-                            .cloned()
-                            .zip(s.column_statistics[i].max_value.get_value().cloned())
+                        let column_statistics = &s.column_statistics[i];
+                        let all_null = matches!(
+                            (s.num_rows, column_statistics.null_count),
+                            (Precision::Exact(rows), Precision::Exact(nulls))
+                                if rows > 0 && rows == nulls
+                        );
+                        let may_have_nulls = match column_statistics.null_count {
+                            Precision::Exact(nulls) => nulls > 0,
+                            _ => field.is_nullable(),
+                        };
+                        // Self::new swaps the bounds for descending sort keys.
+                        let nulls_on_min = options.nulls_first != options.descending;
+                        let min = if all_null || (may_have_nulls && nulls_on_min) {
+                            Some(null.clone())
+                        } else {
+                            column_statistics
+                                .min_value
+                                .get_value()
+                                .filter(|value| !value.is_null())
+                                .cloned()
+                        };
+                        let max = if all_null || (may_have_nulls && !nulls_on_min) {
+                            Some(null.clone())
+                        } else {
+                            column_statistics
+                                .max_value
+                                .get_value()
+                                .filter(|value| !value.is_null())
+                                .cloned()
+                        };
+                        min.zip(max)
                             .ok_or_else(|| plan_datafusion_err!("statistics not found"))
-                    } else {
-                        let partition_value = &pv[i - s.column_statistics.len()];
+                    } else if let Some(partition_value) =
+                        pv.get(i - s.column_statistics.len())
+                    {
                         Ok((partition_value.clone(), partition_value.clone()))
+                    } else {
+                        Err(plan_datafusion_err!(
+                            "statistics not found for partition, expected at most {}",
+                            s.column_statistics.len()
+                        ))
                     }
                 })
                 .collect::<Result<Vec<_>>>()?
@@ -131,7 +152,8 @@ impl MinMaxStatistics {
 
         let (min_values, max_values): (Vec<_>, Vec<_>) = sort_columns
             .iter()
-            .map(|c| {
+            .zip(projected_sort_order.iter())
+            .map(|(c, sort_expr)| {
                 // Reverse the projection to get the index of the column in the full statistics
                 // The file statistics contains _every_ column , but the sort column's index()
                 // refers to the index in projected_schema
@@ -139,9 +161,11 @@ impl MinMaxStatistics {
                     .map(|p| p[c.index()])
                     .unwrap_or_else(|| c.index());
 
-                let (min, max) = get_min_max(i).map_err(|e| {
-                    e.context(format!("get min/max for column: '{}'", c.name()))
-                })?;
+                let (min, max) =
+                    get_min_max(i, projected_schema.field(c.index()), sort_expr.options)
+                        .map_err(|e| {
+                            e.context(format!("get min/max for column: '{}'", c.name()))
+                        })?;
                 Ok((
                     ScalarValue::iter_to_array(min)?,
                     ScalarValue::iter_to_array(max)?,
@@ -261,16 +285,17 @@ impl MinMaxStatistics {
     /// Return a sorted list of the min statistics together with the original indices
     pub fn min_values_sorted(&self) -> Vec<(usize, Row<'_>)> {
         let mut sort: Vec<_> = self.min_by_sort_order.iter().enumerate().collect();
-        sort.sort_unstable_by(|(_, a), (_, b)| a.cmp(b));
+        sort.sort_unstable_by_key(|(_, row)| *row);
         sort
     }
 
     /// Check if the min/max statistics are in order and non-overlapping
+    /// (or touching at boundaries)
     pub fn is_sorted(&self) -> bool {
         self.max_by_sort_order
             .iter()
             .zip(self.min_by_sort_order.iter().skip(1))
-            .all(|(max, next_min)| max < next_min)
+            .all(|(max, next_min)| max <= next_min)
     }
 }
 
@@ -279,130 +304,8 @@ fn sort_columns_from_physical_sort_exprs(
 ) -> Option<Vec<&Column>> {
     sort_order
         .iter()
-        .map(|expr| expr.expr.as_any().downcast_ref::<Column>())
+        .map(|expr| expr.expr.downcast_ref::<Column>())
         .collect()
-}
-
-/// Get all files as well as the file level summary statistics (no statistic for partition columns).
-/// If the optional `limit` is provided, includes only sufficient files. Needed to read up to
-/// `limit` number of rows. `collect_stats` is passed down from the configuration parameter on
-/// `ListingTable`. If it is false we only construct bare statistics and skip a potentially expensive
-///  call to `multiunzip` for constructing file level summary statistics.
-#[deprecated(
-    since = "47.0.0",
-    note = "Please use `get_files_with_limit` and  `compute_all_files_statistics` instead"
-)]
-#[expect(unused)]
-pub async fn get_statistics_with_limit(
-    all_files: impl Stream<Item = Result<(PartitionedFile, Arc<Statistics>)>>,
-    file_schema: SchemaRef,
-    limit: Option<usize>,
-    collect_stats: bool,
-) -> Result<(FileGroup, Statistics)> {
-    let mut result_files = FileGroup::default();
-    // These statistics can be calculated as long as at least one file provides
-    // useful information. If none of the files provides any information, then
-    // they will end up having `Precision::Absent` values. Throughout calculations,
-    // missing values will be imputed as:
-    // - zero for summations, and
-    // - neutral element for extreme points.
-    let size = file_schema.fields().len();
-    let mut col_stats_set = vec![ColumnStatistics::default(); size];
-    let mut num_rows = Precision::<usize>::Absent;
-    let mut total_byte_size = Precision::<usize>::Absent;
-
-    // Fusing the stream allows us to call next safely even once it is finished.
-    let mut all_files = Box::pin(all_files.fuse());
-
-    if let Some(first_file) = all_files.next().await {
-        let (mut file, file_stats) = first_file?;
-        file.statistics = Some(Arc::clone(&file_stats));
-        result_files.push(file);
-
-        // First file, we set them directly from the file statistics.
-        num_rows = file_stats.num_rows;
-        total_byte_size = file_stats.total_byte_size;
-        for (index, file_column) in
-            file_stats.column_statistics.clone().into_iter().enumerate()
-        {
-            col_stats_set[index].null_count = file_column.null_count;
-            col_stats_set[index].max_value = file_column.max_value;
-            col_stats_set[index].min_value = file_column.min_value;
-            col_stats_set[index].sum_value = file_column.sum_value;
-        }
-
-        // If the number of rows exceeds the limit, we can stop processing
-        // files. This only applies when we know the number of rows. It also
-        // currently ignores tables that have no statistics regarding the
-        // number of rows.
-        let conservative_num_rows = match num_rows {
-            Precision::Exact(nr) => nr,
-            _ => usize::MIN,
-        };
-        if conservative_num_rows <= limit.unwrap_or(usize::MAX) {
-            while let Some(current) = all_files.next().await {
-                let (mut file, file_stats) = current?;
-                file.statistics = Some(Arc::clone(&file_stats));
-                result_files.push(file);
-                if !collect_stats {
-                    continue;
-                }
-
-                // We accumulate the number of rows, total byte size and null
-                // counts across all the files in question. If any file does not
-                // provide any information or provides an inexact value, we demote
-                // the statistic precision to inexact.
-                num_rows = num_rows.add(&file_stats.num_rows);
-
-                total_byte_size = total_byte_size.add(&file_stats.total_byte_size);
-
-                for (file_col_stats, col_stats) in file_stats
-                    .column_statistics
-                    .iter()
-                    .zip(col_stats_set.iter_mut())
-                {
-                    let ColumnStatistics {
-                        null_count: file_nc,
-                        max_value: file_max,
-                        min_value: file_min,
-                        sum_value: file_sum,
-                        distinct_count: _,
-                        byte_size: file_sbs,
-                    } = file_col_stats;
-
-                    col_stats.null_count = col_stats.null_count.add(file_nc);
-                    col_stats.max_value = col_stats.max_value.max(file_max);
-                    col_stats.min_value = col_stats.min_value.min(file_min);
-                    col_stats.sum_value = col_stats.sum_value.add(file_sum);
-                    col_stats.byte_size = col_stats.byte_size.add(file_sbs);
-                }
-
-                // If the number of rows exceeds the limit, we can stop processing
-                // files. This only applies when we know the number of rows. It also
-                // currently ignores tables that have no statistics regarding the
-                // number of rows.
-                if num_rows.get_value().unwrap_or(&usize::MIN)
-                    > &limit.unwrap_or(usize::MAX)
-                {
-                    break;
-                }
-            }
-        }
-    };
-
-    let mut statistics = Statistics {
-        num_rows,
-        total_byte_size,
-        column_statistics: col_stats_set,
-    };
-    if all_files.next().await.is_some() {
-        // If we still have files in the stream, it means that the limit kicked
-        // in, and the statistic could have been different had we processed the
-        // files in a different order.
-        statistics = statistics.to_inexact()
-    }
-
-    Ok((result_files, statistics))
 }
 
 /// Computes the summary statistics for a group of files(`FileGroup` level's statistics).
@@ -434,7 +337,11 @@ pub fn compute_file_group_statistics(
         let stats = file.statistics.as_ref()?;
         Some(stats.as_ref())
     });
-    let statistics = Statistics::try_merge_iter(file_group_stats, &file_schema)?;
+    let statistics = Statistics::try_merge_iter_with_ndv_fallback(
+        file_group_stats,
+        &file_schema,
+        NdvFallback::Max,
+    )?;
 
     Ok(file_group.with_statistics(Arc::new(statistics)))
 }
@@ -479,8 +386,11 @@ pub fn compute_all_files_statistics(
         .iter()
         .filter_map(|file_group| file_group.file_statistics(None));
 
-    let mut statistics =
-        Statistics::try_merge_iter(file_groups_statistics, &table_schema)?;
+    let mut statistics = Statistics::try_merge_iter_with_ndv_fallback(
+        file_groups_statistics,
+        &table_schema,
+        NdvFallback::Max,
+    )?;
 
     if inexact_stats {
         statistics = statistics.to_inexact()
@@ -489,10 +399,178 @@ pub fn compute_all_files_statistics(
     Ok((file_groups_with_stats, statistics))
 }
 
-#[deprecated(since = "47.0.0", note = "Use Statistics::add")]
-pub fn add_row_stats(
-    file_num_rows: Precision<usize>,
-    num_rows: Precision<usize>,
-) -> Precision<usize> {
-    file_num_rows.add(&num_rows)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PartitionedFile;
+    use crate::file_groups::FileGroup;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion_physical_plan::ColumnStatistics;
+
+    fn test_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]))
+    }
+
+    fn utf8_file_stats(ndv: usize, min: &str, max: &str) -> Statistics {
+        Statistics {
+            num_rows: Precision::Exact(1),
+            total_byte_size: Precision::Exact(16),
+            column_statistics: vec![ColumnStatistics {
+                null_count: Precision::Exact(0),
+                max_value: Precision::Exact(ScalarValue::Utf8(Some(max.to_string()))),
+                min_value: Precision::Exact(ScalarValue::Utf8(Some(min.to_string()))),
+                sum_value: Precision::Absent,
+                distinct_count: Precision::Exact(ndv),
+                byte_size: Precision::Exact(16),
+            }],
+        }
+    }
+
+    fn file_with_stats(path: &str, stats: Statistics) -> PartitionedFile {
+        PartitionedFile::new(path, 1).with_statistics(Arc::new(stats))
+    }
+
+    #[test]
+    fn test_compute_file_group_statistics_uses_max_ndv_fallback() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("c1", DataType::Utf8, true)]));
+        let file_group = FileGroup::new(vec![
+            file_with_stats("f1.parquet", utf8_file_stats(5, "a", "x")),
+            file_with_stats("f2.parquet", utf8_file_stats(8, "b", "z")),
+        ]);
+
+        let file_group =
+            compute_file_group_statistics(file_group, Arc::clone(&schema), true)?;
+        let stats = file_group.file_statistics(None).unwrap();
+
+        assert_eq!(
+            stats.column_statistics[0].distinct_count,
+            Precision::Inexact(8)
+        );
+        assert_eq!(
+            stats.column_statistics[0].min_value,
+            Precision::Exact(ScalarValue::Utf8(Some("a".to_string())))
+        );
+        assert_eq!(
+            stats.column_statistics[0].max_value,
+            Precision::Exact(ScalarValue::Utf8(Some("z".to_string())))
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_compute_all_files_statistics_uses_max_ndv_fallback() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new("c1", DataType::Utf8, true)]));
+        let file_groups = vec![
+            FileGroup::new(vec![
+                file_with_stats("f1.parquet", utf8_file_stats(5, "a", "x")),
+                file_with_stats("f2.parquet", utf8_file_stats(8, "b", "z")),
+            ]),
+            FileGroup::new(vec![
+                file_with_stats("f3.parquet", utf8_file_stats(3, "c", "w")),
+                file_with_stats("f4.parquet", utf8_file_stats(6, "d", "y")),
+            ]),
+        ];
+
+        let (file_groups, stats) =
+            compute_all_files_statistics(file_groups, schema, true, false)?;
+
+        assert_eq!(
+            file_groups[0]
+                .file_statistics(None)
+                .unwrap()
+                .column_statistics[0]
+                .distinct_count,
+            Precision::Inexact(8)
+        );
+        assert_eq!(
+            file_groups[1]
+                .file_statistics(None)
+                .unwrap()
+                .column_statistics[0]
+                .distinct_count,
+            Precision::Inexact(6)
+        );
+        assert_eq!(
+            stats.column_statistics[0].distinct_count,
+            Precision::Inexact(8)
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn min_max_statistics_missing_column_stats_returns_error() {
+        let schema = test_schema();
+        let sort_order =
+            [PhysicalSortExpr::new_default(Arc::new(Column::new("a", 0)))].into();
+        let files = [
+            file_with_stats("f1.parquet", Statistics::default()),
+            file_with_stats("f2.parquet", Statistics::default()),
+        ];
+
+        let Err(err) =
+            MinMaxStatistics::new_from_files(&sort_order, &schema, None, files.iter())
+        else {
+            panic!("expected missing statistics error")
+        };
+
+        assert!(
+            err.to_string()
+                .contains("statistics not found for partition"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn min_max_statistics_null_partition_value() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("d", DataType::Date32, true),
+        ]));
+        let sort_order =
+            [PhysicalSortExpr::new_default(Arc::new(Column::new("d", 1)))].into();
+        let file = |path: &str, d: Option<i32>| {
+            let mut pf = PartitionedFile::new(path, 1);
+            pf.partition_values = vec![ScalarValue::Date32(d)];
+            pf.with_statistics(Arc::new(
+                Statistics::new_unknown(&test_schema())
+                    .with_num_rows(Precision::Exact(1)),
+            ))
+        };
+        let files = [file("d=1/f.parquet", Some(1)), file("null/f.parquet", None)];
+
+        let stats =
+            MinMaxStatistics::new_from_files(&sort_order, &schema, None, files.iter())?;
+
+        let sorted = stats.min_values_sorted();
+        assert_eq!(sorted.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [1, 0]);
+        assert!(!stats.is_sorted());
+
+        Ok(())
+    }
+
+    #[test]
+    fn min_max_statistics_null_partition_value_unknown_num_rows() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new("d", DataType::Date32, true),
+        ]));
+        let sort_order =
+            [PhysicalSortExpr::new_default(Arc::new(Column::new("d", 1)))].into();
+        let mut pf = PartitionedFile::new("null/f.parquet", 1);
+        pf.partition_values = vec![ScalarValue::Date32(None)];
+        let files =
+            [pf.with_statistics(Arc::new(Statistics::new_unknown(&test_schema())))];
+
+        let Err(err) =
+            MinMaxStatistics::new_from_files(&sort_order, &schema, None, files.iter())
+        else {
+            panic!("expected missing statistics error")
+        };
+        assert!(
+            err.to_string().contains("statistics not found"),
+            "unexpected error: {err:?}"
+        );
+    }
 }

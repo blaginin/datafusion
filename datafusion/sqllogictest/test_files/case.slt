@@ -1,19 +1,6 @@
-# Licensed to the Apache Software Foundation (ASF) under one
-# or more contributor license agreements.  See the NOTICE file
-# distributed with this work for additional information
-# regarding copyright ownership.  The ASF licenses this file
-# to you under the Apache License, Version 2.0 (the
-# "License"); you may not use this file except in compliance
-# with the License.  You may obtain a copy of the License at
-
-#   http://www.apache.org/licenses/LICENSE-2.0
-
-# Unless required by applicable law or agreed to in writing,
-# software distributed under the License is distributed on an
-# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-# KIND, either express or implied.  See the License for the
-# specific language governing permissions and limitations
-# under the License.
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 # create test data
 statement ok
@@ -40,6 +27,19 @@ SELECT CASE WHEN a > 2 THEN a ELSE b END FROM foo
 NULL
 6
 7
+
+# CASE nullability remains consistent through type coercion
+query I
+SELECT count(endpoint)
+FROM (
+  SELECT CASE
+    WHEN a IS NOT NULL THEN CAST(a AS BIGINT)
+    ELSE CAST(0 AS BIGINT)
+  END AS endpoint
+  FROM foo
+)
+----
+6
 
 # column or explicit null
 query I
@@ -833,6 +833,66 @@ drop table letters;
 statement ok
 drop table letters_binary;
 
+# Regression test for https://github.com/apache/datafusion/issues/26012
+# CASE with two or more FixedSizeBinary WHEN literals
+query I
+SELECT CASE x
+         WHEN arrow_cast(X'01', 'FixedSizeBinary(1)') THEN 1
+         WHEN arrow_cast(X'02', 'FixedSizeBinary(1)') THEN 2
+         ELSE 3
+       END AS r
+FROM (SELECT arrow_cast(X'03', 'FixedSizeBinary(1)') AS x);
+----
+3
+
+query I
+SELECT CASE x
+         WHEN arrow_cast(X'01', 'FixedSizeBinary(1)') THEN 1
+         WHEN arrow_cast(X'02', 'FixedSizeBinary(1)') THEN 2
+         ELSE 3
+       END AS r
+FROM (SELECT arrow_cast(X'02', 'FixedSizeBinary(1)') AS x);
+----
+2
+
+query I
+SELECT CASE x
+         WHEN arrow_cast(X'01', 'FixedSizeBinary(1)') THEN 1
+         WHEN arrow_cast(X'02', 'FixedSizeBinary(1)') THEN 2
+         ELSE 3
+       END AS r
+FROM (SELECT arrow_cast(X'01', 'FixedSizeBinary(1)') AS x);
+----
+1
+
+query I
+SELECT CASE x
+         WHEN arrow_cast(X'01', 'FixedSizeBinary(1)') THEN 1
+         WHEN arrow_cast(X'02', 'FixedSizeBinary(1)') THEN 2
+         ELSE 3
+       END AS r
+FROM (SELECT arrow_cast(NULL, 'FixedSizeBinary(1)') AS x);
+----
+3
+
+query I
+SELECT CASE x
+         WHEN arrow_cast(X'01', 'FixedSizeBinary(1)') THEN 10
+         WHEN arrow_cast(X'02', 'FixedSizeBinary(1)') THEN 20
+         ELSE 99
+       END AS r
+FROM (VALUES
+    (arrow_cast(X'01', 'FixedSizeBinary(1)')),
+    (arrow_cast(X'02', 'FixedSizeBinary(1)')),
+    (arrow_cast(X'03', 'FixedSizeBinary(1)')),
+    (arrow_cast(NULL, 'FixedSizeBinary(1)'))
+) t(x);
+----
+10
+20
+99
+99
+
 # Tests for CASE with boolean expressions
 statement ok
 create table booleans (b boolean) as values (true), (false), (null), (true), (null), (false);
@@ -893,3 +953,194 @@ drop table floats;
 #####
 # End of lookup table CASE tests
 #####
+
+statement ok
+CREATE VIEW guarded_cast AS SELECT * FROM (VALUES ('1'), ('abc'), ('2'), (NULL)) t(s);
+
+# A Boolean CASE must not become an AND that exposes the cast to 'abc'.
+# Regression for https://github.com/apache/datafusion/issues/25136.
+query T rowsort
+SELECT s FROM guarded_cast
+WHERE CASE WHEN s ~ '^[0-9]+$' THEN CAST(s AS INT) > 0 ELSE false END;
+----
+1
+2
+
+# Preserve branch evaluation in projections, including both forms of ELSE NULL.
+query TBBB rowsort
+SELECT s,
+  CASE WHEN s ~ '^[0-9]+$' THEN CAST(s AS INT) > 0 ELSE true END,
+  CASE WHEN s ~ '^[0-9]+$' THEN CAST(s AS INT) > 0 ELSE NULL END,
+  CASE WHEN s ~ '^[0-9]+$' THEN CAST(s AS INT) > 0 END
+FROM guarded_cast;
+----
+1 true true true
+2 true true true
+NULL true NULL NULL
+abc true NULL NULL
+
+# The ELSE expression also runs only on rows that reach it.
+query T rowsort
+SELECT s FROM guarded_cast
+WHERE CASE WHEN s ~ '^[a-z]+$' THEN false ELSE CAST(s AS INT) > 0 END;
+----
+1
+2
+
+# Literal outputs alone are insufficient: later WHEN expressions are conditional.
+query T rowsort
+SELECT s FROM guarded_cast
+WHERE CASE WHEN s ~ '^[a-z]+$' THEN false
+           WHEN CAST(s AS INT) > 0 THEN true ELSE false END;
+----
+1
+2
+
+# Division is another fallible branch expression, independent of cast handling.
+query I rowsort
+SELECT n FROM (VALUES (0), (1), (2), (NULL)) t(n)
+WHERE CASE WHEN n <> 0 THEN 10 / n > 1 ELSE false END;
+----
+1
+2
+
+# A selected invalid branch must still raise its original error.
+query error Cannot cast string 'abc' to value of Int32 type
+SELECT CASE WHEN s ~ '^[a-z]+$' THEN CAST(s AS INT) > 0 ELSE false END
+FROM guarded_cast;
+
+# The first WHEN must be evaluated even when both branch outputs are identical.
+query error Cannot cast string 'abc' to value of Int32 type
+SELECT CASE WHEN CAST(s AS INT) > 0 THEN false ELSE false END
+FROM (VALUES ('abc')) t(s);
+
+statement ok
+DROP VIEW guarded_cast;
+
+# Struct field accesses in CASE branches are evaluated ahead of the branches,
+# while fallible branch expressions over them are still guarded.
+statement ok
+CREATE TABLE struct_case AS VALUES
+    (1, named_struct('a', 0, 'b', 'zero', 'l', [named_struct('x', 1)])),
+    (2, named_struct('a', 2, 'b', 'two', 'l', [named_struct('x', 2)])),
+    (3, named_struct('a', NULL, 'b', 'null', 'l', NULL)),
+    (4, named_struct('a', 5, 'b', 'five', 'l', [])),
+    (5, NULL);
+
+query IT?I
+SELECT column1,
+       CASE WHEN column2['a'] = 0 THEN column2['b']
+            WHEN column2['a'] > 1 THEN upper(column2['b'])
+            ELSE 'other' END,
+       CASE column2['a'] WHEN 2 THEN column2['l'] WHEN 5 THEN [named_struct('x', 5)] END,
+       CASE WHEN column2['a'] <> 0 THEN 10 / column2['a'] ELSE column1 END
+FROM struct_case
+ORDER BY column1;
+----
+1 zero NULL 1
+2 TWO [{x: 2}] 5
+3 other NULL 3
+4 FIVE [{x: 5}] 2
+5 other NULL 5
+
+# A struct used as a whole alongside its fields
+query I?
+SELECT column1,
+       CASE WHEN column2['a'] = 2 THEN column2 WHEN column2['a'] = 5 THEN NULL END
+FROM struct_case
+ORDER BY column1;
+----
+1 NULL
+2 {a: 2, b: two, l: [{x: 2}]}
+3 NULL
+4 NULL
+5 NULL
+
+statement ok
+DROP TABLE struct_case;
+
+# Map lookups are not evaluated ahead of the branches: they may fail for rows
+# that no branch selects
+statement ok
+create table mt as values (1, map(['a', 'b'], [10, 20])), (2, map(['c'], [30]));
+
+query I
+SELECT CASE WHEN column1 < 0 THEN column2[7] WHEN column1 > 100 THEN column2[8] ELSE 0 END FROM mt
+----
+0
+0
+
+query I
+SELECT CASE WHEN column1 = 1 THEN column2['a'] WHEN column1 = 2 THEN column2['c'] ELSE 0 END FROM mt
+----
+10
+30
+
+statement ok
+drop table mt;
+
+statement ok
+CREATE TABLE case_eq (s string) AS VALUES ('a'), ('b'), (NULL), ('c');
+
+# Immutable `CASE WHEN` arms get pulled up even where CSE can't reach.
+query T
+SELECT CASE WHEN s IS NULL THEN 'none'
+  ELSE CASE WHEN lower(s) = 'a' THEN 'x' WHEN lower(s) = 'b' THEN 'y' WHEN lower(s) = 'c' THEN 'z' END
+END FROM case_eq;
+----
+x
+y
+none
+z
+
+query TT
+EXPLAIN SELECT CASE WHEN s IS NULL THEN 'none'
+  ELSE CASE WHEN lower(s) = 'a' THEN 'x' WHEN lower(s) = 'b' THEN 'y' WHEN lower(s) = 'c' THEN 'z' END
+END FROM case_eq;
+----
+logical_plan
+01)Projection: CASE WHEN case_eq.s IS NULL THEN Utf8("none") ELSE CASE lower(case_eq.s) WHEN Utf8View("a") THEN Utf8("x") WHEN Utf8View("b") THEN Utf8("y") WHEN Utf8View("c") THEN Utf8("z") END END AS CASE WHEN case_eq.s IS NULL THEN Utf8("none") ELSE CASE WHEN lower(case_eq.s) = Utf8("a") THEN Utf8("x") WHEN lower(case_eq.s) = Utf8("b") THEN Utf8("y") WHEN lower(case_eq.s) = Utf8("c") THEN Utf8("z") END END
+02)--TableScan: case_eq projection=[s]
+physical_plan
+01)ProjectionExec: expr=[CASE WHEN s@0 IS NULL THEN none ELSE CASE lower(s@0) WHEN a THEN x WHEN b THEN y WHEN c THEN z END END as CASE WHEN case_eq.s IS NULL THEN Utf8("none") ELSE CASE WHEN lower(case_eq.s) = Utf8("a") THEN Utf8("x") WHEN lower(case_eq.s) = Utf8("b") THEN Utf8("y") WHEN lower(case_eq.s) = Utf8("c") THEN Utf8("z") END END]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+query TT rowsort
+SELECT s, CASE WHEN 'a' = lower(s) THEN 'first'
+               WHEN lower(s) = 'b' THEN 'second'
+               ELSE 'other' END
+FROM (VALUES ('A'), ('B'), ('C')) AS t(s);
+----
+A first
+B second
+C other
+
+
+## When function is volitale, it can't be pulled up
+query TT
+EXPLAIN SELECT CASE WHEN s IS NULL THEN 'none'
+  ELSE CASE WHEN random()::STRING = 'a' THEN 'x' WHEN random()::STRING = 'b' THEN 'y' WHEN random()::STRING = 'c' THEN 'z' END
+END FROM case_eq;
+----
+logical_plan
+01)Projection: CASE WHEN case_eq.s IS NULL THEN Utf8("none") ELSE CASE WHEN CAST(random() AS Utf8View) = Utf8View("a") THEN Utf8("x") WHEN CAST(random() AS Utf8View) = Utf8View("b") THEN Utf8("y") WHEN CAST(random() AS Utf8View) = Utf8View("c") THEN Utf8("z") END END AS CASE WHEN case_eq.s IS NULL THEN Utf8("none") ELSE CASE WHEN random() = Utf8("a") THEN Utf8("x") WHEN random() = Utf8("b") THEN Utf8("y") WHEN random() = Utf8("c") THEN Utf8("z") END END
+02)--TableScan: case_eq projection=[s]
+physical_plan
+01)ProjectionExec: expr=[CASE WHEN s@0 IS NULL THEN none ELSE CASE WHEN CAST(random() AS Utf8View) = a THEN x WHEN CAST(random() AS Utf8View) = b THEN y WHEN CAST(random() AS Utf8View) = c THEN z END END as CASE WHEN case_eq.s IS NULL THEN Utf8("none") ELSE CASE WHEN random() = Utf8("a") THEN Utf8("x") WHEN random() = Utf8("b") THEN Utf8("y") WHEN random() = Utf8("c") THEN Utf8("z") END END]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+## When the branches are different are different, they can't be optimized
+query TT
+EXPLAIN SELECT CASE WHEN s IS NULL THEN 'none'
+  ELSE CASE WHEN lower(s) = 'a' THEN 'x' WHEN upper(s) = 'B' THEN 'y' WHEN lower(s) = 'c' THEN 'z' END
+END FROM case_eq;
+----
+logical_plan
+01)Projection: CASE WHEN case_eq.s IS NULL THEN Utf8("none") ELSE CASE WHEN lower(case_eq.s) = Utf8View("a") THEN Utf8("x") WHEN upper(case_eq.s) = Utf8View("B") THEN Utf8("y") WHEN lower(case_eq.s) = Utf8View("c") THEN Utf8("z") END END AS CASE WHEN case_eq.s IS NULL THEN Utf8("none") ELSE CASE WHEN lower(case_eq.s) = Utf8("a") THEN Utf8("x") WHEN upper(case_eq.s) = Utf8("B") THEN Utf8("y") WHEN lower(case_eq.s) = Utf8("c") THEN Utf8("z") END END
+02)--TableScan: case_eq projection=[s]
+physical_plan
+01)ProjectionExec: expr=[CASE WHEN s@0 IS NULL THEN none ELSE CASE WHEN lower(s@0) = a THEN x WHEN upper(s@0) = B THEN y WHEN lower(s@0) = c THEN z END END as CASE WHEN case_eq.s IS NULL THEN Utf8("none") ELSE CASE WHEN lower(case_eq.s) = Utf8("a") THEN Utf8("x") WHEN upper(case_eq.s) = Utf8("B") THEN Utf8("y") WHEN lower(case_eq.s) = Utf8("c") THEN Utf8("z") END END]
+02)--DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+DROP TABLE case_eq;

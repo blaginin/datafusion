@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Re-exports the [`datafusion_datasource_parquet::file_format`] module, and contains tests for it.
 
@@ -68,7 +55,7 @@ pub(crate) mod test_util {
         // Each batch writes to their own file
         let files: Vec<_> = batches
             .into_iter()
-            .zip(tmp_files.into_iter())
+            .zip(tmp_files)
             .map(|(batch, mut output)| {
                 let mut builder = parquet::file::properties::WriterProperties::builder();
                 if multi_page {
@@ -91,7 +78,7 @@ pub(crate) mod test_util {
                     write_in_chunks(&mut writer, &batch, ROWS_PER_PAGE);
                 } else {
                     writer.write(&batch).expect("Writing batch");
-                };
+                }
                 writer.close().unwrap();
                 output
             })
@@ -125,7 +112,9 @@ mod tests {
         as_binary_array, as_binary_view_array, as_boolean_array, as_float32_array,
         as_float64_array, as_int32_array, as_timestamp_nanosecond_array,
     };
-    use datafusion_common::config::{ParquetOptions, TableParquetOptions};
+    use datafusion_common::config::{
+        ConfigNonZeroUsize, ParquetOptions, TableParquetOptions,
+    };
     use datafusion_common::stats::Precision;
     use datafusion_common::test_util::batches_to_string;
     use datafusion_common::{Result, ScalarValue};
@@ -141,6 +130,7 @@ mod tests {
     use datafusion_execution::object_store::ObjectStoreUrl;
     use datafusion_execution::runtime_env::RuntimeEnv;
     use datafusion_expr::dml::InsertOp;
+    use datafusion_physical_plan::statistics::{StatisticsArgs, StatisticsContext};
     use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
     use datafusion_physical_plan::{ExecutionPlan, collect};
 
@@ -152,21 +142,21 @@ mod tests {
     use arrow::datatypes::{DataType, Field};
     use async_trait::async_trait;
     use datafusion_datasource::file_groups::FileGroup;
+    use datafusion_datasource::sink::DataSinkExec;
     use datafusion_datasource_parquet::metadata::DFParquetMetadata;
     use futures::StreamExt;
     use futures::stream::BoxStream;
     use insta::assert_snapshot;
-    use object_store::ObjectMeta;
     use object_store::local::LocalFileSystem;
+    use object_store::{CopyOptions, ObjectMeta};
     use object_store::{
         GetOptions, GetResult, ListResult, MultipartUpload, ObjectStore,
         PutMultipartOptions, PutOptions, PutPayload, PutResult, path::Path,
     };
     use parquet::arrow::ParquetRecordBatchStreamBuilder;
     use parquet::arrow::arrow_reader::ArrowReaderOptions;
-    use parquet::file::metadata::{
-        KeyValue, ParquetColumnIndex, ParquetMetaData, ParquetOffsetIndex,
-    };
+    use parquet::file::metadata::page_index::PageIndexProvider;
+    use parquet::file::metadata::{KeyValue, PageIndexPolicy, ParquetMetaData};
     use parquet::file::page_index::column_index::ColumnIndexMetaData;
     use tokio::fs::File;
 
@@ -199,7 +189,10 @@ mod tests {
         let file_metadata_cache =
             ctx.runtime_env().cache_manager.get_file_metadata_cache();
         let stats = DFParquetMetadata::new(&store, &meta[0])
-            .with_file_metadata_cache(Some(Arc::clone(&file_metadata_cache)))
+            .with_file_metadata_cache(Some((
+                Arc::clone(&file_metadata_cache),
+                ObjectStoreUrl::local_filesystem(),
+            )))
             .fetch_statistics(&schema)
             .await?;
 
@@ -210,7 +203,10 @@ mod tests {
         assert_eq!(c2_stats.null_count, Precision::Exact(3));
 
         let stats = DFParquetMetadata::new(&store, &meta[1])
-            .with_file_metadata_cache(Some(Arc::clone(&file_metadata_cache)))
+            .with_file_metadata_cache(Some((
+                Arc::clone(&file_metadata_cache),
+                ObjectStoreUrl::local_filesystem(),
+            )))
             .fetch_statistics(&schema)
             .await?;
 
@@ -300,6 +296,15 @@ mod tests {
         pub fn upcast(self: &Arc<Self>) -> Arc<dyn ObjectStore> {
             self.clone()
         }
+
+        /// Registers this store as the `file://` store of `state`, so that
+        /// [`FileFormat`] methods can key the file metadata cache by its URL.
+        pub fn register_as_local_filesystem(self: &Arc<Self>, state: &SessionState) {
+            state.runtime_env().register_object_store(
+                ObjectStoreUrl::local_filesystem().as_ref(),
+                self.upcast(),
+            );
+        }
     }
 
     #[async_trait]
@@ -310,7 +315,7 @@ mod tests {
             _payload: PutPayload,
             _opts: PutOptions,
         ) -> object_store::Result<PutResult> {
-            Err(object_store::Error::NotImplemented)
+            unimplemented!()
         }
 
         async fn put_multipart_opts(
@@ -318,7 +323,7 @@ mod tests {
             _location: &Path,
             _opts: PutMultipartOptions,
         ) -> object_store::Result<Box<dyn MultipartUpload>> {
-            Err(object_store::Error::NotImplemented)
+            unimplemented!()
         }
 
         async fn get_opts(
@@ -330,40 +335,34 @@ mod tests {
             self.inner.get_opts(location, options).await
         }
 
-        async fn head(&self, _location: &Path) -> object_store::Result<ObjectMeta> {
-            Err(object_store::Error::NotImplemented)
-        }
-
-        async fn delete(&self, _location: &Path) -> object_store::Result<()> {
-            Err(object_store::Error::NotImplemented)
+        fn delete_stream(
+            &self,
+            _locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            unimplemented!()
         }
 
         fn list(
             &self,
             _prefix: Option<&Path>,
         ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-            Box::pin(futures::stream::once(async {
-                Err(object_store::Error::NotImplemented)
-            }))
+            unimplemented!()
         }
 
         async fn list_with_delimiter(
             &self,
             _prefix: Option<&Path>,
         ) -> object_store::Result<ListResult> {
-            Err(object_store::Error::NotImplemented)
+            unimplemented!()
         }
 
-        async fn copy(&self, _from: &Path, _to: &Path) -> object_store::Result<()> {
-            Err(object_store::Error::NotImplemented)
-        }
-
-        async fn copy_if_not_exists(
+        async fn copy_opts(
             &self,
             _from: &Path,
             _to: &Path,
+            _options: CopyOptions,
         ) -> object_store::Result<()> {
-            Err(object_store::Error::NotImplemented)
+            unimplemented!()
         }
     }
 
@@ -383,6 +382,7 @@ mod tests {
 
         let session = SessionContext::new();
         let ctx = session.state();
+        store.register_as_local_filesystem(&ctx);
 
         // Use a size hint larger than the parquet footer but smaller than the actual metadata, requiring a second fetch
         // for the remaining metadata
@@ -393,8 +393,10 @@ mod tests {
         df_meta.fetch_metadata().await?;
         assert_eq!(store.request_count(), 2);
 
-        let df_meta =
-            df_meta.with_file_metadata_cache(Some(Arc::clone(&file_metadata_cache)));
+        let df_meta = df_meta.with_file_metadata_cache(Some((
+            Arc::clone(&file_metadata_cache),
+            ObjectStoreUrl::local_filesystem(),
+        )));
 
         // Increases by 3 because cache has no entries yet
         df_meta.fetch_metadata().await?;
@@ -424,8 +426,10 @@ mod tests {
         assert_eq!(store.request_count(), 10);
 
         // No increase, cache being used
-        let df_meta =
-            df_meta.with_file_metadata_cache(Some(Arc::clone(&file_metadata_cache)));
+        let df_meta = df_meta.with_file_metadata_cache(Some((
+            Arc::clone(&file_metadata_cache),
+            ObjectStoreUrl::local_filesystem(),
+        )));
         let stats = df_meta.fetch_statistics(&schema).await?;
         assert_eq!(store.request_count(), 10);
 
@@ -450,10 +454,13 @@ mod tests {
 
         let session = SessionContext::new();
         let ctx = session.state();
+        store.register_as_local_filesystem(&ctx);
         let file_metadata_cache =
             ctx.runtime_env().cache_manager.get_file_metadata_cache();
-        let df_meta =
-            df_meta.with_file_metadata_cache(Some(Arc::clone(&file_metadata_cache)));
+        let df_meta = df_meta.with_file_metadata_cache(Some((
+            Arc::clone(&file_metadata_cache),
+            ObjectStoreUrl::local_filesystem(),
+        )));
         // Increases by 1 because cache has no entries yet and new session context
         df_meta.fetch_metadata().await?;
         assert_eq!(store.request_count(), 2);
@@ -477,8 +484,10 @@ mod tests {
         let schema = format.infer_schema(&ctx, &store.upcast(), &meta).await?;
         assert_eq!(store.request_count(), 4);
         // No increase, cache being used
-        let df_meta =
-            df_meta.with_file_metadata_cache(Some(Arc::clone(&file_metadata_cache)));
+        let df_meta = df_meta.with_file_metadata_cache(Some((
+            Arc::clone(&file_metadata_cache),
+            ObjectStoreUrl::local_filesystem(),
+        )));
         let stats = df_meta.fetch_statistics(&schema).await?;
         assert_eq!(store.request_count(), 4);
 
@@ -501,8 +510,10 @@ mod tests {
         assert_eq!(store.request_count(), 1);
 
         // No increase because cache has an entry
-        let df_meta =
-            df_meta.with_file_metadata_cache(Some(Arc::clone(&file_metadata_cache)));
+        let df_meta = df_meta.with_file_metadata_cache(Some((
+            Arc::clone(&file_metadata_cache),
+            ObjectStoreUrl::local_filesystem(),
+        )));
         df_meta.fetch_metadata().await?;
         assert_eq!(store.request_count(), 1);
 
@@ -548,6 +559,7 @@ mod tests {
         let (files, _file_names) = store_parquet(vec![batch1], false).await?;
 
         let state = SessionContext::new().state();
+        store.register_as_local_filesystem(&state);
         // Make metadata size hint None to keep original behavior
         let format = ParquetFormat::default().with_metadata_size_hint(None);
         let _schema = format.infer_schema(&state, &store.upcast(), &files).await?;
@@ -560,7 +572,10 @@ mod tests {
         let file_metadata_cache =
             state.runtime_env().cache_manager.get_file_metadata_cache();
         let stats = DFParquetMetadata::new(store.as_ref(), &files[0])
-            .with_file_metadata_cache(Some(Arc::clone(&file_metadata_cache)))
+            .with_file_metadata_cache(Some((
+                Arc::clone(&file_metadata_cache),
+                ObjectStoreUrl::local_filesystem(),
+            )))
             .fetch_statistics(&schema)
             .await?;
         assert_eq!(stats.num_rows, Precision::Exact(4));
@@ -623,6 +638,7 @@ mod tests {
 
         let mut state = SessionContext::new().state();
         state = set_view_state(state, force_views);
+        store.register_as_local_filesystem(&state);
         let format = ParquetFormat::default()
             .with_force_view_types(force_views)
             .with_metadata_size_hint(None);
@@ -640,7 +656,10 @@ mod tests {
         let file_metadata_cache =
             state.runtime_env().cache_manager.get_file_metadata_cache();
         let stats = DFParquetMetadata::new(store.as_ref(), &files[0])
-            .with_file_metadata_cache(Some(Arc::clone(&file_metadata_cache)))
+            .with_file_metadata_cache(Some((
+                Arc::clone(&file_metadata_cache),
+                ObjectStoreUrl::local_filesystem(),
+            )))
             .fetch_statistics(&schema)
             .await?;
         assert_eq!(store.request_count(), 6);
@@ -669,7 +688,10 @@ mod tests {
 
         // No increase in request count because cache is not empty
         let stats = DFParquetMetadata::new(store.as_ref(), &files[1])
-            .with_file_metadata_cache(Some(Arc::clone(&file_metadata_cache)))
+            .with_file_metadata_cache(Some((
+                Arc::clone(&file_metadata_cache),
+                ObjectStoreUrl::local_filesystem(),
+            )))
             .fetch_statistics(&schema)
             .await?;
         assert_eq!(store.request_count(), 6);
@@ -720,12 +742,16 @@ mod tests {
 
         // test metadata
         assert_eq!(
-            exec.partition_statistics(None)?.num_rows,
+            StatisticsContext::new()
+                .compute(exec.as_ref(), &StatisticsArgs::new())?
+                .num_rows,
             Precision::Exact(8)
         );
         // TODO correct byte size: https://github.com/apache/datafusion/issues/14936
         assert_eq!(
-            exec.partition_statistics(None)?.total_byte_size,
+            StatisticsContext::new()
+                .compute(exec.as_ref(), &StatisticsArgs::new())?
+                .total_byte_size,
             Precision::Absent,
         );
 
@@ -769,11 +795,15 @@ mod tests {
 
         // note: even if the limit is set, the executor rounds up to the batch size
         assert_eq!(
-            exec.partition_statistics(None)?.num_rows,
+            StatisticsContext::new()
+                .compute(exec.as_ref(), &StatisticsArgs::new())?
+                .num_rows,
             Precision::Exact(8)
         );
         assert_eq!(
-            exec.partition_statistics(None)?.total_byte_size,
+            StatisticsContext::new()
+                .compute(exec.as_ref(), &StatisticsArgs::new())?
+                .total_byte_size,
             Precision::Absent,
         );
         let batches = collect(exec, task_ctx).await?;
@@ -1105,13 +1135,14 @@ mod tests {
         let testdata = datafusion_common::test_util::parquet_test_data();
         let path = format!("{testdata}/alltypes_tiny_pages.parquet");
         let file = File::open(path).await?;
-        let options = ArrowReaderOptions::new().with_page_index(true);
+        let options =
+            ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required);
         let builder =
             ParquetRecordBatchStreamBuilder::new_with_options(file, options.clone())
                 .await?
                 .metadata()
                 .clone();
-        check_page_index_validation(builder.column_index(), builder.offset_index());
+        check_page_index_validation(builder.page_index());
 
         let path = format!("{testdata}/alltypes_tiny_pages_plain.parquet");
         let file = File::open(path).await?;
@@ -1120,34 +1151,28 @@ mod tests {
             .await?
             .metadata()
             .clone();
-        check_page_index_validation(builder.column_index(), builder.offset_index());
+        check_page_index_validation(builder.page_index());
 
         Ok(())
     }
 
-    fn check_page_index_validation(
-        page_index: Option<&ParquetColumnIndex>,
-        offset_index: Option<&ParquetOffsetIndex>,
-    ) {
-        assert!(page_index.is_some());
-        assert!(offset_index.is_some());
-
+    fn check_page_index_validation(page_index: Option<&Arc<dyn PageIndexProvider>>) {
         let page_index = page_index.unwrap();
-        let offset_index = offset_index.unwrap();
+        assert!(page_index.is_complete());
 
-        // there is only one row group in one file.
-        assert_eq!(page_index.len(), 1);
-        assert_eq!(offset_index.len(), 1);
-        let page_index = page_index.first().unwrap();
-        let offset_index = offset_index.first().unwrap();
-
-        // 13 col in one row group
-        assert_eq!(page_index.len(), 13);
-        assert_eq!(offset_index.len(), 13);
+        // there is only one row group in one file, with 13 columns.
+        // All columns have an offset index; all except column 10 also have a
+        // column index.
+        for col in 0..13 {
+            assert_eq!(page_index.column_index(0, col).is_some(), col != 10);
+            assert!(page_index.offset_index(0, col).is_some());
+        }
+        assert!(page_index.column_index(1, 0).is_none());
+        assert!(page_index.offset_index(1, 0).is_none());
 
         // test result in int_col
-        let int_col_index = page_index.get(4).unwrap();
-        let int_col_offset = offset_index.get(4).unwrap().page_locations();
+        let int_col_index = page_index.column_index(0, 4).unwrap();
+        let int_col_offset = page_index.offset_index(0, 4).unwrap().page_locations();
 
         // 325 pages in int_col
         assert_eq!(int_col_offset.len(), 325);
@@ -1307,7 +1332,7 @@ mod tests {
         let opts = ParquetOptions {
             allow_single_file_parallelism: true,
             maximum_parallel_row_group_writers: 2,
-            maximum_buffered_record_batches_per_stream: 2,
+            maximum_buffered_record_batches_per_stream: ConfigNonZeroUsize::try_new(2)?,
             ..Default::default()
         };
 
@@ -1439,7 +1464,7 @@ mod tests {
         let opts = ParquetOptions {
             allow_single_file_parallelism: true,
             maximum_parallel_row_group_writers: 2,
-            maximum_buffered_record_batches_per_stream: 2,
+            maximum_buffered_record_batches_per_stream: ConfigNonZeroUsize::try_new(2)?,
             skip_arrow_metadata: true,
             ..Default::default()
         };
@@ -1452,7 +1477,7 @@ mod tests {
         let opts = ParquetOptions {
             allow_single_file_parallelism: true,
             maximum_parallel_row_group_writers: 2,
-            maximum_buffered_record_batches_per_stream: 2,
+            maximum_buffered_record_batches_per_stream: ConfigNonZeroUsize::try_new(2)?,
             skip_arrow_metadata: false,
             ..Default::default()
         };
@@ -1711,6 +1736,111 @@ mod tests {
         Ok(())
     }
 
+    /// The `ParquetSink` that `COPY` plans through
+    /// `ParquetFormat::create_writer_physical_plan` must not retain the metadata
+    /// of the files it writes, or memory grows with the number of files (#27026).
+    #[tokio::test]
+    async fn parquet_sink_planned_by_copy_does_not_retain_metadata() -> Result<()> {
+        let tmp_dir = tempfile::TempDir::new()?;
+        let out_dir = tmp_dir.path().join("out");
+        let ctx = SessionContext::new();
+
+        // Partitioning by `column2` writes one file per distinct value.
+        let plan = ctx
+            .sql(&format!(
+                "COPY (VALUES (1, 'a'), (2, 'b'), (3, 'a'), (4, 'c')) \
+                 TO '{}' STORED AS PARQUET PARTITIONED BY (column2)",
+                out_dir.display()
+            ))
+            .await?
+            .create_physical_plan()
+            .await?;
+        let parquet_sink = plan
+            .downcast_ref::<DataSinkExec>()
+            .expect("COPY plans a DataSinkExec")
+            .sink()
+            .downcast_ref::<ParquetSink>()
+            .expect("COPY ... STORED AS PARQUET plans a ParquetSink");
+
+        let count = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        assert_snapshot!(batches_to_string(&count), @r"
+        +-------+
+        | count |
+        +-------+
+        | 4     |
+        +-------+
+        ");
+
+        let mut files = vec![];
+        for partition in std::fs::read_dir(&out_dir)? {
+            for file in std::fs::read_dir(partition?.path())? {
+                files.push(file?.path());
+            }
+        }
+        assert_eq!(files.len(), 3, "one file per partition: {files:?}");
+        let rows_read = ctx
+            .read_parquet(out_dir.to_str().unwrap(), ParquetReadOptions::default())
+            .await?
+            .count()
+            .await?;
+        assert_eq!(rows_read, 4);
+
+        assert!(
+            parquet_sink.written().is_empty(),
+            "the planned sink retained metadata for {} files",
+            parquet_sink.written().len()
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parquet_sink_write_without_retained_metadata() -> Result<()> {
+        let field_a = Field::new("a", DataType::Utf8, false);
+        let field_b = Field::new("b", DataType::Utf8, false);
+        let schema = Arc::new(Schema::new(vec![field_a, field_b]));
+        let object_store_url = ObjectStoreUrl::local_filesystem();
+
+        let file_sink_config = FileSinkConfig {
+            original_url: String::default(),
+            object_store_url: object_store_url.clone(),
+            file_group: FileGroup::new(vec![PartitionedFile::new("/tmp".to_string(), 1)]),
+            table_paths: vec![ListingTableUrl::parse("file:///")?],
+            output_schema: schema.clone(),
+            table_partition_cols: vec![],
+            insert_op: InsertOp::Overwrite,
+            keep_partition_by_columns: false,
+            file_extension: "parquet".into(),
+            file_output_mode: FileOutputMode::Automatic,
+        };
+        let parquet_sink = Arc::new(
+            ParquetSink::new(file_sink_config, TableParquetOptions::default())
+                .with_retain_written_metadata(false),
+        );
+
+        let col_a: ArrayRef = Arc::new(StringArray::from(vec!["foo", "bar"]));
+        let col_b: ArrayRef = Arc::new(StringArray::from(vec!["baz", "baz"]));
+        let batch = RecordBatch::try_from_iter(vec![("a", col_a), ("b", col_b)])?;
+
+        let rows_written = FileSink::write_all(
+            parquet_sink.as_ref(),
+            Box::pin(RecordBatchStreamAdapter::new(
+                schema,
+                futures::stream::iter(vec![Ok(batch)]),
+            )),
+            &build_ctx(object_store_url.as_ref()),
+        )
+        .await?;
+
+        assert_eq!(rows_written, 2, "the file is still written and counted");
+        assert!(
+            parquet_sink.written().is_empty(),
+            "no file metadata is retained"
+        );
+
+        Ok(())
+    }
+
     #[tokio::test]
     async fn parquet_sink_write_memory_reservation() -> Result<()> {
         async fn test_memory_reservation(global: ParquetOptions) -> Result<()> {
@@ -1798,7 +1928,7 @@ mod tests {
         let row_parallel_write_opts = ParquetOptions {
             allow_single_file_parallelism: true,
             maximum_parallel_row_group_writers: 10,
-            maximum_buffered_record_batches_per_stream: 1,
+            maximum_buffered_record_batches_per_stream: ConfigNonZeroUsize::try_new(1)?,
             ..Default::default()
         };
         test_memory_reservation(row_parallel_write_opts)
@@ -1808,12 +1938,46 @@ mod tests {
         let col_parallel_write_opts = ParquetOptions {
             allow_single_file_parallelism: true,
             maximum_parallel_row_group_writers: 1,
-            maximum_buffered_record_batches_per_stream: 2,
+            maximum_buffered_record_batches_per_stream: ConfigNonZeroUsize::try_new(2)?,
             ..Default::default()
         };
         test_memory_reservation(col_parallel_write_opts)
             .await
             .expect("should track for column-parallel writes");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn infer_schema_rejects_duplicate_field_names() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![10, 20, 30])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![100, 200, 300])) as ArrayRef,
+            ],
+        )?;
+
+        let store = Arc::new(LocalFileSystem::new()) as _;
+        let (meta, _files) = store_parquet(vec![batch], false).await?;
+
+        let ctx = SessionContext::new().state();
+        let error = ParquetFormat::default()
+            .infer_schema(&ctx, &store, &meta)
+            .await
+            .expect_err("duplicate field names must not infer a schema")
+            .to_string();
+
+        assert!(
+            error.contains("duplicate unqualified field name") && error.contains("value"),
+            "unexpected error: {error}"
+        );
 
         Ok(())
     }

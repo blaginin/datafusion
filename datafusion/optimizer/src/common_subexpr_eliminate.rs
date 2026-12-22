@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`CommonSubexprEliminate`] to avoid redundant computation of common sub-expressions
 
@@ -30,11 +17,16 @@ use datafusion_common::alias::AliasGenerator;
 use datafusion_common::cse::{CSE, CSEController, FoundCommonNodes};
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{Column, DFSchema, DFSchemaRef, Result, qualified_name};
-use datafusion_expr::expr::{Alias, ScalarFunction};
+use datafusion_expr::expr::{
+    AggregateFunction, AggregateFunctionParams, Alias, HigherOrderFunction,
+    ScalarFunction, WindowFunction, WindowFunctionParams,
+};
 use datafusion_expr::logical_plan::{
     Aggregate, Filter, LogicalPlan, Projection, Sort, Window,
 };
-use datafusion_expr::{BinaryExpr, Case, Expr, Operator, SortExpr, col};
+use datafusion_expr::{
+    BinaryExpr, Case, Expr, ExpressionPlacement, Operator, SortExpr, col,
+};
 
 const CSE_PREFIX: &str = "__common_expr";
 
@@ -84,11 +76,22 @@ impl CommonSubexprEliminate {
             ..
         } = projection;
         let input = Arc::unwrap_or_clone(input);
-        self.try_unary_plan(expr, input, config)?
-            .map_data(|(new_expr, new_input)| {
-                Projection::try_new_with_schema(new_expr, Arc::new(new_input), schema)
-                    .map(LogicalPlan::Projection)
-            })
+        let rewritten = self.try_unary_plan(expr, input, config)?;
+        let transformed = rewritten.transformed;
+        rewritten.map_data(|(new_expr, new_input)| {
+            let new_input = Arc::new(new_input);
+            // The rewritten expressions keep their names, but their fields can
+            // differ: a CASE whose `WHEN x IS NOT NULL THEN x` guard is split
+            // into two common subexpressions can no longer be proven non-null.
+            // Derive the schema from the new expressions so it matches what
+            // the physical planner will compute from them.
+            if transformed {
+                Projection::try_new(new_expr, new_input)
+            } else {
+                Projection::try_new_with_schema(new_expr, new_input, schema)
+            }
+            .map(LogicalPlan::Projection)
+        })
     }
 
     fn try_optimize_sort(
@@ -323,11 +326,7 @@ impl CommonSubexprEliminate {
                                 .map(|expr| Some(name_preserver.save(expr)))
                                 .collect::<Vec<_>>()
                         } else {
-                            new_aggr_expr
-                                .clone()
-                                .into_iter()
-                                .map(|_| None)
-                                .collect::<Vec<_>>()
+                            (0..new_aggr_expr.len()).map(|_| None).collect()
                         };
 
                         let mut agg_exprs = common_exprs
@@ -335,7 +334,9 @@ impl CommonSubexprEliminate {
                             .map(|(expr, expr_alias)| expr.alias(expr_alias))
                             .collect::<Vec<_>>();
 
-                        let mut proj_exprs = vec![];
+                        let mut proj_exprs = Vec::with_capacity(
+                            new_group_expr.len() + rewritten_aggr_expr.len(),
+                        );
                         for expr in &new_group_expr {
                             extract_expressions(expr, &mut proj_exprs)
                         }
@@ -542,10 +543,6 @@ fn get_consecutive_window_exprs(
 }
 
 impl OptimizerRule for CommonSubexprEliminate {
-    fn supports_rewrite(&self) -> bool {
-        true
-    }
-
     fn apply_order(&self) -> Option<ApplyOrder> {
         // This rule handles recursion itself in a `ApplyOrder::TopDown` like manner.
         // This is because in some cases adjacent nodes are collected (e.g. `Window`) and
@@ -568,6 +565,7 @@ impl OptimizerRule for CommonSubexprEliminate {
             LogicalPlan::Window(window) => self.try_optimize_window(window, config)?,
             LogicalPlan::Aggregate(agg) => self.try_optimize_aggregate(agg, config)?,
             LogicalPlan::Join(_)
+            | LogicalPlan::AsOfJoin(_)
             | LogicalPlan::Repartition(_)
             | LogicalPlan::Union(_)
             | LogicalPlan::TableScan(_)
@@ -580,16 +578,21 @@ impl OptimizerRule for CommonSubexprEliminate {
             | LogicalPlan::Explain(_)
             | LogicalPlan::Analyze(_)
             | LogicalPlan::Statement(_)
-            | LogicalPlan::DescribeTable(_)
+            | LogicalPlan::Show(_)
             | LogicalPlan::Distinct(_)
             | LogicalPlan::Extension(_)
             | LogicalPlan::Dml(_)
             | LogicalPlan::Copy(_)
             | LogicalPlan::Unnest(_)
-            | LogicalPlan::RecursiveQuery(_) => {
+            | LogicalPlan::RecursiveQuery(_)
+            | LogicalPlan::MaterializedCte(_) => {
                 // This rule handles recursion itself in a `ApplyOrder::TopDown` like
-                // manner.
-                plan.map_children(|c| self.rewrite(c, config))?
+                // manner. Process uncorrelated subqueries in expressions
+                // (e.g., Expr::ScalarSubquery), then direct children.
+                plan.map_uncorrelated_subqueries(|c| self.rewrite(c, config))?
+                    .transform_sibling(|plan| {
+                        plan.map_children(|c| self.rewrite(c, config))
+                    })?
             }
         };
 
@@ -618,7 +621,6 @@ enum ExprMask {
     /// - [`Columns`](Expr::Column)
     /// - [`ScalarVariable`](Expr::ScalarVariable)
     /// - [`Alias`](Expr::Alias)
-    /// - [`Wildcard`](Expr::Wildcard)
     /// - [`AggregateFunction`](Expr::AggregateFunction)
     Normal,
 
@@ -649,12 +651,20 @@ impl CSEController for ExprCSEController<'_> {
 
     fn conditional_children(node: &Expr) -> Option<(Vec<&Expr>, Vec<&Expr>)> {
         match node {
-            // In case of `ScalarFunction`s we don't know which children are surely
+            // In case of `ScalarFunction`s and `HigherOrderFunction`s we don't know which children are surely
             // executed so start visiting all children conditionally and stop the
             // recursion with `TreeNodeRecursion::Jump`.
             Expr::ScalarFunction(ScalarFunction { func, args }) => {
                 func.conditional_arguments(args)
             }
+            Expr::HigherOrderFunction(HigherOrderFunction { func, args }) => {
+                func.conditional_arguments(args)
+            }
+
+            // A lambda body runs once per element of its input, and not at all for
+            // an empty input. Extracting a body subexpression would run it for
+            // every row.
+            Expr::Lambda(lambda) => Some((vec![], vec![lambda.body.as_ref()])),
 
             // In case of `And` and `Or` the first child is surely executed, but we
             // account subexpressions as conditional in the second.
@@ -689,17 +699,87 @@ impl CSEController for ExprCSEController<'_> {
                     .chain(else_expr.iter().map(|e| e.as_ref()))
                     .collect(),
             )),
+
+            // An aggregate function with a `FILTER` clause evaluates the filter for
+            // every input row, but it evaluates its arguments only for the rows that
+            // pass the filter. Extracting an argument subexpression into a projection
+            // below the aggregate would evaluate it for the rejected rows too, which
+            // can raise an error (for example a failed cast or a division by zero)
+            // that the filter must prevent. The `ORDER BY` expressions of the
+            // aggregate are conservatively handled like the arguments.
+            Expr::AggregateFunction(AggregateFunction {
+                params:
+                    AggregateFunctionParams {
+                        args,
+                        filter: Some(filter),
+                        order_by,
+                        ..
+                    },
+                ..
+            }) => Some((
+                vec![filter.as_ref()],
+                args.iter()
+                    .chain(order_by.iter().map(|sort| &sort.expr))
+                    .collect(),
+            )),
+
+            // The arguments of a window function with a `FILTER` clause are
+            // conservatively handled like the arguments of a filtered aggregate.
+            // The window executor does not guarantee the same today:
+            // `AggregateWindowExpr::get_result_column` evaluates the arguments
+            // before it applies the filter. This rule must not rely on that order,
+            // so it does not extract a subexpression that occurs only in such
+            // arguments. The `PARTITION BY` and `ORDER BY` expressions of the
+            // window are evaluated for every input row.
+            Expr::WindowFunction(window_function) => {
+                let WindowFunction {
+                    params:
+                        WindowFunctionParams {
+                            args,
+                            partition_by,
+                            order_by,
+                            filter: Some(filter),
+                            ..
+                        },
+                    ..
+                } = window_function.as_ref()
+                else {
+                    return None;
+                };
+                Some((
+                    partition_by
+                        .iter()
+                        .chain(order_by.iter().map(|sort| &sort.expr))
+                        .chain([filter.as_ref()])
+                        .collect(),
+                    args.iter().collect(),
+                ))
+            }
             _ => None,
         }
     }
 
+    // `Lambda` and `LambdaVariable` are valid. A lambda variable only appears in
+    // the body of the lambda that binds it, and `conditional_children` marks every
+    // lambda body as conditional. So CSE never extracts a subtree with a lambda
+    // variable that the subtree does not bind.
     fn is_valid(node: &Expr) -> bool {
         !node.is_volatile_node()
     }
 
     fn is_ignored(&self, node: &Expr) -> bool {
-        // TODO: remove the next line after `Expr::Wildcard` is removed
-        #[expect(deprecated)]
+        // MoveTowardsLeafNodes expressions (e.g. get_field) are cheap struct
+        // field accesses that the ExtractLeafExpressions / PushDownLeafProjections
+        // rules deliberately duplicate when needed (one copy for a filter
+        // predicate, another for an output column). CSE deduplicating them
+        // creates intermediate projections that fight with those rules,
+        // causing optimizer instability — ExtractLeafExpressions will undo
+        // the dedup, creating an infinite loop that runs until the iteration
+        // limit is hit. Skip them.
+        if node.placement() == ExpressionPlacement::MoveTowardsLeafNodes {
+            return true;
+        }
+
         let is_normal_minus_aggregates = matches!(
             node,
             // TODO: there's an argument for removing `Literal` from here,
@@ -711,7 +791,9 @@ impl CSEController for ExprCSEController<'_> {
                 | Expr::Column(..)
                 | Expr::ScalarVariable(..)
                 | Expr::Alias(..)
-                | Expr::Wildcard { .. }
+                | Expr::Lambda(_)
+                | Expr::LambdaVariable(_)
+                | Expr::WindowFunction(..)
         );
 
         let is_aggr = matches!(node, Expr::AggregateFunction(..));
@@ -806,6 +888,9 @@ fn extract_expressions(expr: &Expr, result: &mut Vec<Expr>) {
             let col = Column::new(qualifier, field_name);
             result.push(Expr::Column(col))
         }
+        result.push(Expr::Column(Column::from_name(
+            Aggregate::INTERNAL_GROUPING_ID,
+        )));
     } else {
         let (qualifier, field_name) = expr.qualified_name();
         let col = Column::new(qualifier, field_name);
@@ -815,23 +900,25 @@ fn extract_expressions(expr: &Expr, result: &mut Vec<Expr>) {
 
 #[cfg(test)]
 mod test {
-    use std::any::Any;
+
     use std::iter;
 
     use arrow::datatypes::{DataType, Field, Schema};
-    use datafusion_expr::logical_plan::{JoinType, table_scan};
+    use datafusion_expr::logical_plan::{JoinType, projection_schema, table_scan};
     use datafusion_expr::{
-        AccumulatorFactoryFunction, AggregateUDF, ColumnarValue, ScalarFunctionArgs,
-        ScalarUDF, ScalarUDFImpl, Signature, SimpleAggregateUDF, Volatility,
-        grouping_set, is_null, not,
+        AccumulatorFactoryFunction, AggregateUDF, ColumnarValue, ExprFunctionExt,
+        ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, SimpleAggregateUDF,
+        Volatility, WindowFunctionDefinition, grouping_set, is_null, not, when,
     };
     use datafusion_expr::{lit, logical_plan::builder::LogicalPlanBuilder};
 
     use super::*;
     use crate::assert_optimized_plan_eq_snapshot;
     use crate::optimizer::OptimizerContext;
+    use crate::test::udfs::leaf_udf_expr;
     use crate::test::*;
-    use datafusion_expr::test::function_stub::{avg, sum};
+    use datafusion_expr::test::function_stub::{avg, count, sum, sum_udaf};
+    use datafusion_functions_window::row_number::row_number_udwf;
 
     macro_rules! assert_optimized_plan_equal {
         (
@@ -923,7 +1010,7 @@ mod test {
         let return_type = DataType::UInt32;
         let accumulator: AccumulatorFactoryFunction = Arc::new(|_| unimplemented!());
         let udf_agg = |inner: Expr| {
-            Expr::AggregateFunction(datafusion_expr::expr::AggregateFunction::new_udf(
+            Expr::AggregateFunction(AggregateFunction::new_udf(
                 Arc::new(AggregateUDF::from(SimpleAggregateUDF::new_with_signature(
                     "my_agg",
                     Signature::exact(vec![DataType::UInt32], Volatility::Stable),
@@ -1081,6 +1168,27 @@ mod test {
           Aggregate: groupBy=[[table.test.col.a]], aggr=[[avg(__common_expr_1 AS UInt32(1) + table.test.col.a) AS __common_expr_2]]
             Projection: UInt32(1) + table.test.col.a AS __common_expr_1, table.test.col.a
               TableScan: table.test
+        "
+        )
+    }
+
+    #[test]
+    fn common_aggregate_grouping_set_preserves_internal_id() -> Result<()> {
+        let plan = LogicalPlanBuilder::from(test_table_scan()?)
+            .aggregate(
+                vec![grouping_set(vec![vec![col("a")]])],
+                vec![avg(col("b")).alias("first"), avg(col("b")).alias("second")],
+            )?
+            .filter(col(Aggregate::INTERNAL_GROUPING_ID).eq(lit(0_u8)))?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ r"
+        Filter: __grouping_id = UInt8(0)
+          Projection: test.a, __grouping_id, __common_expr_1 AS first, __common_expr_1 AS second
+            Aggregate: groupBy=[[GROUPING SETS ((test.a))]], aggr=[[avg(test.b) AS __common_expr_1]]
+              TableScan: test
         "
         )
     }
@@ -1267,20 +1375,31 @@ mod test {
 
     #[test]
     fn test_extract_expressions_from_grouping_set() -> Result<()> {
-        let mut result = Vec::with_capacity(3);
+        let mut result = Vec::with_capacity(4);
         let grouping = grouping_set(vec![vec![col("a"), col("b")], vec![col("c")]]);
         extract_expressions(&grouping, &mut result);
 
-        assert!(result.len() == 3);
+        assert_eq!(
+            result,
+            vec![
+                col("a"),
+                col("b"),
+                col("c"),
+                col(Aggregate::INTERNAL_GROUPING_ID),
+            ]
+        );
         Ok(())
     }
 
     #[test]
     fn test_extract_expressions_from_grouping_set_with_identical_expr() -> Result<()> {
-        let mut result = Vec::with_capacity(2);
+        let mut result = Vec::with_capacity(3);
         let grouping = grouping_set(vec![vec![col("a"), col("b")], vec![col("a")]]);
         extract_expressions(&grouping, &mut result);
-        assert!(result.len() == 2);
+        assert_eq!(
+            result,
+            vec![col("a"), col("b"), col(Aggregate::INTERNAL_GROUPING_ID),]
+        );
         Ok(())
     }
 
@@ -1348,7 +1467,7 @@ mod test {
     fn test_extract_expressions_from_col() -> Result<()> {
         let mut result = Vec::with_capacity(1);
         extract_expressions(&col("a"), &mut result);
-        assert!(result.len() == 1);
+        assert_eq!(result.len(), 1);
         Ok(())
     }
 
@@ -1685,9 +1804,6 @@ mod test {
     }
 
     impl ScalarUDFImpl for TestUdf {
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
         fn name(&self) -> &str {
             "my_udf"
         }
@@ -1811,10 +1927,6 @@ mod test {
         }
     }
     impl ScalarUDFImpl for RandomStub {
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-
         fn name(&self) -> &str {
             "random"
         }
@@ -1830,5 +1942,638 @@ mod test {
         fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
             panic!("dummy - not implemented")
         }
+    }
+
+    /// Identical MoveTowardsLeafNodes expressions should NOT be deduplicated
+    /// by CSE — they are cheap (e.g. struct field access) and the extraction
+    /// rules deliberately duplicate them. Deduplicating causes optimizer
+    /// instability where one optimizer rule will undo the work of another,
+    /// resulting in an infinite optimization loop until the
+    /// we hit the max iteration limit and then give up.
+    #[test]
+    fn test_leaf_expression_not_extracted() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        let leaf = leaf_udf_expr(col("a"));
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .project(vec![leaf.clone().alias("c1"), leaf.alias("c2")])?
+            .build()?;
+
+        // Plan should be unchanged — no __common_expr introduced
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: leaf_udf(test.a) AS c1, leaf_udf(test.a) AS c2
+          TableScan: test
+        "
+        )
+    }
+
+    /// When a MoveTowardsLeafNodes expression appears as a sub-expression of
+    /// a larger expression that IS duplicated, only the outer expression gets
+    /// deduplicated; the leaf sub-expression stays inline.
+    #[test]
+    fn test_leaf_subexpression_not_extracted() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        // leaf_udf(a) + b appears twice — the outer `+` is a common
+        // sub-expression, but leaf_udf(a) by itself is MoveTowardsLeafNodes
+        // and should not be extracted separately.
+        let common = leaf_udf_expr(col("a")) + col("b");
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .project(vec![common.clone().alias("c1"), common.alias("c2")])?
+            .build()?;
+
+        // The whole `leaf_udf(a) + b` gets deduplicated as __common_expr_1,
+        // but leaf_udf(a) alone is NOT pulled out.
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: __common_expr_1 AS c1, __common_expr_1 AS c2
+          Projection: leaf_udf(test.a) + test.b AS __common_expr_1, test.a, test.b, test.c
+            TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn test_window_function_is_not_extracted() -> Result<()> {
+        let wexpr = row_number_udwf().call(vec![]);
+
+        let plan = LogicalPlanBuilder::empty(true)
+            .window(vec![wexpr.clone(), wexpr.alias("aliased")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        WindowAggr: windowExpr=[[row_number() ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING, row_number() ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING AS aliased]]
+          EmptyRelation: rows=1
+        "
+        )
+    }
+
+    #[test]
+    fn test_aggregate_filter_arguments() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        // An aggregate evaluates its arguments only for the rows that pass its
+        // `FILTER`. Thus `a + b` must stay in the aggregates. The filter `c > 0` is
+        // evaluated for every row and is extracted.
+        let filter = col("c").gt(lit(0));
+        let plan = LogicalPlanBuilder::from(table_scan.clone())
+            .aggregate(
+                iter::empty::<Expr>(),
+                vec![
+                    sum(col("a") + col("b")).filter(filter.clone()).build()?,
+                    count(col("a") + col("b")).filter(filter.clone()).build()?,
+                ],
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ "
+        Aggregate: groupBy=[[]], aggr=[[sum(test.a + test.b) FILTER (WHERE __common_expr_1 AS test.c > Int32(0)) AS sum(test.a + test.b) FILTER (WHERE test.c > Int32(0)), count(test.a + test.b) FILTER (WHERE __common_expr_1 AS test.c > Int32(0)) AS count(test.a + test.b) FILTER (WHERE test.c > Int32(0))]]
+          Projection: test.c > Int32(0) AS __common_expr_1, test.a, test.b, test.c
+            TableScan: test
+        "
+        )?;
+
+        // `a + b` is surely evaluated by the aggregate without a `FILTER`, so it is
+        // extracted.
+        let plan = LogicalPlanBuilder::from(table_scan.clone())
+            .aggregate(
+                iter::empty::<Expr>(),
+                vec![
+                    sum(col("a") + col("b")).filter(filter.clone()).build()?,
+                    count(col("a") + col("b")),
+                ],
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ "
+        Aggregate: groupBy=[[]], aggr=[[sum(__common_expr_1 AS test.a + test.b) FILTER (WHERE test.c > Int32(0)), count(__common_expr_1 AS test.a + test.b)]]
+          Projection: test.a + test.b AS __common_expr_1, test.a, test.b, test.c
+            TableScan: test
+        "
+        )?;
+
+        // `a + b` is surely evaluated by the filter, so it is extracted.
+        let plan = LogicalPlanBuilder::from(table_scan.clone())
+            .aggregate(
+                iter::empty::<Expr>(),
+                vec![
+                    sum(col("a") + col("b"))
+                        .filter((col("a") + col("b")).gt(lit(0)))
+                        .build()?,
+                ],
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ "
+        Aggregate: groupBy=[[]], aggr=[[sum(__common_expr_1 AS test.a + test.b) FILTER (WHERE __common_expr_1 AS test.a + test.b > Int32(0)) AS sum(test.a + test.b) FILTER (WHERE test.a + test.b > Int32(0))]]
+          Projection: test.a + test.b AS __common_expr_1, test.a, test.b, test.c
+            TableScan: test
+        "
+        )?;
+
+        // Identical aggregates with a `FILTER` are still deduplicated.
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .aggregate(
+                iter::empty::<Expr>(),
+                vec![
+                    sum(col("a") + col("b"))
+                        .filter(filter.clone())
+                        .build()?
+                        .alias("s1"),
+                    sum(col("a") + col("b")).filter(filter).build()?.alias("s2"),
+                ],
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ "
+        Projection: __common_expr_2 AS s1, __common_expr_2 AS s2
+          Aggregate: groupBy=[[]], aggr=[[sum(test.a + test.b) FILTER (WHERE __common_expr_1) AS __common_expr_2]]
+            Projection: test.c > Int32(0) AS __common_expr_1, test.a, test.b, test.c
+              TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn test_aggregate_filter_order_by() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        // The `ORDER BY` expressions of an aggregate with a `FILTER` are handled
+        // like its arguments, so `a + b` is not extracted.
+        let filter = col("c").gt(lit(0));
+        let order_by = vec![(col("a") + col("b")).sort(true, false)];
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .aggregate(
+                iter::empty::<Expr>(),
+                vec![
+                    sum(col("a"))
+                        .order_by(order_by.clone())
+                        .filter(filter.clone())
+                        .build()?,
+                    sum(col("b")).order_by(order_by).filter(filter).build()?,
+                ],
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ "
+        Aggregate: groupBy=[[]], aggr=[[sum(test.a) FILTER (WHERE __common_expr_1 AS test.c > Int32(0)) ORDER BY [test.a + test.b ASC NULLS LAST] AS sum(test.a) FILTER (WHERE test.c > Int32(0)) ORDER BY [test.a + test.b ASC NULLS LAST], sum(test.b) FILTER (WHERE __common_expr_1 AS test.c > Int32(0)) ORDER BY [test.a + test.b ASC NULLS LAST] AS sum(test.b) FILTER (WHERE test.c > Int32(0)) ORDER BY [test.a + test.b ASC NULLS LAST]]]
+          Projection: test.c > Int32(0) AS __common_expr_1, test.a, test.b, test.c
+            TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn test_window_filter_arguments() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        // CSE conservatively treats the arguments of a window function with a
+        // `FILTER` as conditionally evaluated, although the window executor
+        // evaluates them before it applies the filter today. The `PARTITION BY`
+        // expressions and the filter are evaluated for every input row.
+        let window_sum = |arg: Expr| {
+            Expr::from(WindowFunction::new(
+                WindowFunctionDefinition::AggregateUDF(sum_udaf()),
+                vec![arg],
+            ))
+            .partition_by(vec![col("a") * col("b")])
+            .filter(col("c").gt(lit(0)))
+            .build()
+        };
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .window(vec![
+                window_sum(col("a") + col("b"))?,
+                window_sum((col("a") + col("b")) * lit(2))?,
+            ])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ "
+        Projection: test.a, test.b, test.c, sum(test.a + test.b) FILTER (WHERE test.c > Int32(0)) PARTITION BY [test.a * test.b] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING, sum(test.a + test.b * Int32(2)) FILTER (WHERE test.c > Int32(0)) PARTITION BY [test.a * test.b] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+          WindowAggr: windowExpr=[[sum(test.a + test.b) FILTER (WHERE __common_expr_2 AS test.c > Int32(0)) PARTITION BY [__common_expr_1 AS test.a * test.b] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING AS sum(test.a + test.b) FILTER (WHERE test.c > Int32(0)) PARTITION BY [test.a * test.b] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING, sum((test.a + test.b) * Int32(2)) FILTER (WHERE __common_expr_2 AS test.c > Int32(0)) PARTITION BY [__common_expr_1 AS test.a * test.b] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING AS sum(test.a + test.b * Int32(2)) FILTER (WHERE test.c > Int32(0)) PARTITION BY [test.a * test.b] ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING]]
+            Projection: test.a * test.b AS __common_expr_1, test.c > Int32(0) AS __common_expr_2, test.a, test.b, test.c
+              TableScan: test
+        "
+        )
+    }
+
+    /// A projection rewritten by CSE carries the schema its new expressions
+    /// derive, not the one derived before the rewrite.
+    #[test]
+    fn projection_schema_follows_rewritten_exprs() -> Result<()> {
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
+        let table_scan = table_scan(Some("t"), &schema, None)?.build()?;
+        let a = || col("a") + lit(1);
+        let expr = when(a().is_not_null(), a())
+            .when(a().is_not_null(), a())
+            .otherwise(lit(0))?;
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .project(vec![expr])?
+            .build()?;
+        // Before the rewrite the guard proves the CASE non-null.
+        assert!(!plan.schema().field(0).is_nullable());
+
+        let optimized = CommonSubexprEliminate::new()
+            .rewrite(plan, &OptimizerContext::new())?
+            .data;
+        let LogicalPlan::Projection(projection) = &optimized else {
+            panic!("expected a projection, got {optimized}");
+        };
+        let derived = projection_schema(&projection.input, &projection.expr)?;
+        assert_eq!(projection.schema.as_ref(), derived.as_ref());
+        Ok(())
+    }
+    /// A higher-order function stub that takes a value and a lambda.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct HigherOrderStub {
+        signature: datafusion_expr::HigherOrderSignature,
+    }
+
+    impl datafusion_expr::HigherOrderUDFImpl for HigherOrderStub {
+        fn name(&self) -> &str {
+            "hof"
+        }
+
+        fn signature(&self) -> &datafusion_expr::HigherOrderSignature {
+            &self.signature
+        }
+
+        fn lambda_parameters(
+            &self,
+            _step: usize,
+            _fields: &[datafusion_expr::ValueOrLambda<
+                arrow::datatypes::FieldRef,
+                Option<arrow::datatypes::FieldRef>,
+            >],
+        ) -> Result<datafusion_expr::LambdaParametersProgress> {
+            Ok(datafusion_expr::LambdaParametersProgress::Complete(vec![
+                vec![Arc::new(Field::new("", DataType::UInt32, true))],
+            ]))
+        }
+
+        fn return_field_from_args(
+            &self,
+            _args: datafusion_expr::HigherOrderReturnFieldArgs,
+        ) -> Result<arrow::datatypes::FieldRef> {
+            Ok(Arc::new(Field::new("", DataType::UInt32, true)))
+        }
+
+        fn invoke_with_args(
+            &self,
+            _args: datafusion_expr::HigherOrderFunctionArgs,
+        ) -> Result<ColumnarValue> {
+            unimplemented!()
+        }
+    }
+
+    fn hof(volatility: Volatility, value: Expr, lambda: Expr) -> Expr {
+        let func = datafusion_expr::HigherOrderUDF::new_from_impl(HigherOrderStub {
+            signature: datafusion_expr::HigherOrderSignature::any(2, volatility),
+        });
+        Expr::HigherOrderFunction(HigherOrderFunction::new(
+            Arc::new(func),
+            vec![value, lambda],
+        ))
+    }
+
+    fn lambda_var(name: &str) -> Expr {
+        Expr::LambdaVariable(datafusion_expr::expr::LambdaVariable::new(
+            name.to_string(),
+            Some(Arc::new(Field::new(name, DataType::UInt32, true))),
+        ))
+    }
+
+    #[test]
+    fn test_lambda_body_subexpression_not_extracted() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        // The lambda body runs once per element, and not at all for an empty
+        // list. Extracting `test.b + test.c` would run it for every row.
+        let common = col("b") + col("c");
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .project(vec![
+                hof(
+                    Volatility::Immutable,
+                    col("a"),
+                    datafusion_expr::lambda(
+                        ["x"],
+                        lambda_var("x") + common.clone() + common,
+                    ),
+                )
+                .alias("c1"),
+            ])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ "
+        Projection: hof(test.a, (x) -> x + test.b + test.c + test.b + test.c) AS c1
+          TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn test_closed_lambda_extracted() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        let common = hof(
+            Volatility::Immutable,
+            col("a"),
+            datafusion_expr::lambda(["x"], lambda_var("x") + col("b")),
+        );
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .filter(
+                common
+                    .clone()
+                    .eq(lit(1u32))
+                    .or(common.clone().eq(lit(2u32)))
+                    .or(common.eq(lit(3u32))),
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ "
+        Projection: test.a, test.b, test.c
+          Filter: __common_expr_1 = UInt32(1) OR __common_expr_1 = UInt32(2) OR __common_expr_1 = UInt32(3)
+            Projection: hof(test.a, (x) -> x + test.b) AS __common_expr_1, test.a, test.b, test.c
+              TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn test_closed_lambda_in_or_of_conjunctions_extracted() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        // The shape of https://github.com/apache/datafusion/issues/27631 after
+        // PushDownFilter. `u` is in the first leg of each `AND`, so it is
+        // extracted. `v` is only in the second legs, which are conditional, so
+        // it stays repeated.
+        let u = hof(
+            Volatility::Immutable,
+            col("a"),
+            datafusion_expr::lambda(["x"], lambda_var("x") + col("b")),
+        );
+        let v = hof(
+            Volatility::Immutable,
+            col("a"),
+            datafusion_expr::lambda(["x"], lambda_var("x") + col("c")),
+        );
+        let branch = |i: u32| u.clone().eq(lit(i)).and(v.clone().eq(lit(i)));
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .filter(branch(1).or(branch(2)).or(branch(3)))?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ "
+        Projection: test.a, test.b, test.c
+          Filter: __common_expr_1 = UInt32(1) AND hof(test.a, (x) -> x + test.c) = UInt32(1) OR __common_expr_1 = UInt32(2) AND hof(test.a, (x) -> x + test.c) = UInt32(2) OR __common_expr_1 = UInt32(3) AND hof(test.a, (x) -> x + test.c) = UInt32(3)
+            Projection: hof(test.a, (x) -> x + test.b) AS __common_expr_1, test.a, test.b, test.c
+              TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn test_closed_lambda_ignoring_params_extracted() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        let common = hof(
+            Volatility::Immutable,
+            col("a"),
+            datafusion_expr::lambda(["x"], col("b") + lit(1u32)),
+        );
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .filter(
+                common
+                    .clone()
+                    .eq(lit(1u32))
+                    .or(common.clone().eq(lit(2u32)))
+                    .or(common.eq(lit(3u32))),
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ "
+        Projection: test.a, test.b, test.c
+          Filter: __common_expr_1 = UInt32(1) OR __common_expr_1 = UInt32(2) OR __common_expr_1 = UInt32(3)
+            Projection: hof(test.a, (x) -> test.b + UInt32(1)) AS __common_expr_1, test.a, test.b, test.c
+              TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn test_lambda_with_shadowed_parameter_extracted() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        // The inner lambda rebinds `x`, so the inner `x` is bound and the outer
+        // lambda is closed.
+        let common = hof(
+            Volatility::Immutable,
+            col("a"),
+            datafusion_expr::lambda(
+                ["x"],
+                hof(
+                    Volatility::Immutable,
+                    lambda_var("x"),
+                    datafusion_expr::lambda(["x"], lambda_var("x") + lit(1u32)),
+                ),
+            ),
+        );
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .project(vec![common.clone().alias("c1"), common.alias("c2")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ "
+        Projection: __common_expr_1 AS c1, __common_expr_1 AS c2
+          Projection: hof(test.a, (x) -> hof(x, (x) -> x + UInt32(1))) AS __common_expr_1, test.a, test.b, test.c
+            TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn test_lambda_parameter_named_like_column_extracted() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        // The parameter `b` and the column `test.b` are different expressions.
+        let common = hof(
+            Volatility::Immutable,
+            col("a"),
+            datafusion_expr::lambda(["b"], lambda_var("b") + col("b")),
+        );
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .project(vec![common.clone().alias("c1"), common.alias("c2")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ "
+        Projection: __common_expr_1 AS c1, __common_expr_1 AS c2
+          Projection: hof(test.a, (b) -> b + test.b) AS __common_expr_1, test.a, test.b, test.c
+            TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn test_closed_lambda_in_lambda_body_not_extracted() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        // The outer lambda body runs once per element, and not at all for an
+        // empty list. Extracting `inner` would run it for every row.
+        let inner = hof(
+            Volatility::Immutable,
+            col("b"),
+            datafusion_expr::lambda(["y"], lambda_var("y") + col("c")),
+        );
+        let outer = hof(
+            Volatility::Immutable,
+            col("a"),
+            datafusion_expr::lambda(["x"], inner.clone() * inner),
+        );
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .project(vec![outer.alias("c1")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ "
+        Projection: hof(test.a, (x) -> hof(test.b, (y) -> y + test.c) * hof(test.b, (y) -> y + test.c)) AS c1
+          TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn test_lambda_variable_subtree_not_extracted() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        // `x + test.b` is repeated in one body and across two identical
+        // lambdas. It references `x`, so only the whole call is extracted.
+        let body = (lambda_var("x") + col("b")) * (lambda_var("x") + col("b"));
+        let common = hof(
+            Volatility::Immutable,
+            col("a"),
+            datafusion_expr::lambda(["x"], body),
+        );
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .project(vec![common.clone().alias("c1"), common.alias("c2")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ "
+        Projection: __common_expr_1 AS c1, __common_expr_1 AS c2
+          Projection: hof(test.a, (x) -> (x + test.b) * (x + test.b)) AS __common_expr_1, test.a, test.b, test.c
+            TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn test_lambdas_with_swapped_params_not_merged() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        let body = lambda_var("x") - lambda_var("y");
+        let xy = hof(
+            Volatility::Immutable,
+            col("a"),
+            datafusion_expr::lambda(["x", "y"], body.clone()),
+        );
+        let yx = hof(
+            Volatility::Immutable,
+            col("a"),
+            datafusion_expr::lambda(["y", "x"], body),
+        );
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .project(vec![xy.alias("c1"), yx.alias("c2")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ "
+        Projection: hof(test.a, (x, y) -> x - y) AS c1, hof(test.a, (y, x) -> x - y) AS c2
+          TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn test_lambda_with_outer_variable_not_extracted() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        // The inner `hof` references `x`, which the outer lambda binds. Extracting
+        // the inner `hof` would detach `x` from its binder.
+        let inner = hof(
+            Volatility::Immutable,
+            col("b"),
+            datafusion_expr::lambda(["y"], lambda_var("x") + lambda_var("y")),
+        );
+        let outer = hof(
+            Volatility::Immutable,
+            col("a"),
+            datafusion_expr::lambda(["x"], inner.clone() * inner),
+        );
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .project(vec![outer.alias("c1")])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ "
+        Projection: hof(test.a, (x) -> hof(test.b, (y) -> x + y) * hof(test.b, (y) -> x + y)) AS c1
+          TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn test_volatile_lambda_not_extracted() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        let rand = rand_func().call(vec![]);
+        let not_extracted = hof(
+            Volatility::Immutable,
+            col("a"),
+            datafusion_expr::lambda(["x"], lambda_var("x") + rand),
+        );
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .project(vec![
+                not_extracted.clone().alias("c1"),
+                not_extracted.alias("c2"),
+            ])?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @ "
+        Projection: hof(test.a, (x) -> x + random()) AS c1, hof(test.a, (x) -> x + random()) AS c2
+          TableScan: test
+        "
+        )
     }
 }

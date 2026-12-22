@@ -1,25 +1,12 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Rewrite for order by expressions
 
 use crate::expr::Alias;
 use crate::expr_rewriter::normalize_col;
-use crate::{Cast, Expr, LogicalPlan, TryCast, expr::Sort};
+use crate::{Cast, Distinct, Expr, LogicalPlan, TryCast, expr::Sort};
 
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
@@ -32,12 +19,24 @@ pub fn rewrite_sort_cols_by_aggs(
     sorts: impl IntoIterator<Item = impl Into<Sort>>,
     plan: &LogicalPlan,
 ) -> Result<Vec<Sort>> {
+    let plan_inputs = plan.inputs();
+    let proj_exprs = if plan_inputs.len() == 1 {
+        plan.expressions()
+    } else {
+        vec![]
+    };
+    let shadowed = shadowed_output_columns(plan)?;
     sorts
         .into_iter()
         .map(|e| {
             let sort = e.into();
             Ok(Sort::new(
-                rewrite_sort_col_by_aggs(sort.expr, plan)?,
+                rewrite_sort_col_by_aggs(
+                    sort.expr,
+                    &plan_inputs,
+                    &proj_exprs,
+                    &shadowed,
+                )?,
                 sort.asc,
                 sort.nulls_first,
             ))
@@ -45,17 +44,67 @@ pub fn rewrite_sort_cols_by_aggs(
         .collect()
 }
 
-fn rewrite_sort_col_by_aggs(expr: Expr, plan: &LogicalPlan) -> Result<Expr> {
-    let plan_inputs = plan.inputs();
-
+fn rewrite_sort_col_by_aggs(
+    expr: Expr,
+    plan_inputs: &[&LogicalPlan],
+    proj_exprs: &[Expr],
+    shadowed: &[Column],
+) -> Result<Expr> {
     // Joins, and Unions are not yet handled (should have a projection
     // on top of them)
     if plan_inputs.len() == 1 {
-        let proj_exprs = plan.expressions();
-        rewrite_in_terms_of_projection(expr, &proj_exprs, plan_inputs[0])
+        rewrite_in_terms_of_projection(expr, proj_exprs, plan_inputs[0], shadowed)
     } else {
         Ok(expr)
     }
+}
+
+/// Output columns that may mean something different above `plan` than the
+/// same name means inside its expressions (e.g. `price` in
+/// `10 - price AS price`). A projection item, group key or `DISTINCT ON`
+/// item that is a plain column means the same on both sides. Other plans
+/// count all of their output columns.
+fn shadowed_output_columns(plan: &LogicalPlan) -> Result<Vec<Column>> {
+    let columns = plan.schema().columns();
+    let output_exprs = match plan {
+        LogicalPlan::Projection(projection) => projection.expr.iter().collect(),
+        LogicalPlan::Aggregate(aggregate) => aggregate.output_expressions()?,
+        LogicalPlan::Distinct(Distinct::On(distinct_on)) => {
+            distinct_on.select_expr.iter().collect()
+        }
+        _ => return Ok(columns),
+    };
+    Ok(output_exprs
+        .into_iter()
+        .zip(columns)
+        .filter(|(expr, out)| !matches!(expr, Expr::Column(c) if c == out))
+        .map(|(_, out)| out)
+        .collect())
+}
+
+/// Does `expr` read a `shadowed` output column? The arguments of an aggregate
+/// or window function are evaluated over the input, so a same-named column
+/// inside them is the input column and is not checked.
+fn references_shadowed(expr: &Expr, shadowed: &[Column]) -> Result<bool> {
+    let mut found = false;
+    expr.apply(|e| {
+        Ok(match e {
+            Expr::AggregateFunction(_) | Expr::WindowFunction(_) => {
+                TreeNodeRecursion::Jump
+            }
+            Expr::Column(col)
+                if shadowed.iter().any(|out| {
+                    out.name == col.name
+                        && (col.relation.is_none() || col.relation == out.relation)
+                }) =>
+            {
+                found = true;
+                TreeNodeRecursion::Stop
+            }
+            _ => TreeNodeRecursion::Continue,
+        })
+    })?;
+    Ok(found)
 }
 
 /// Rewrites a sort expression in terms of the output of the previous [`LogicalPlan`]
@@ -69,16 +118,33 @@ fn rewrite_sort_col_by_aggs(expr: Expr, plan: &LogicalPlan) -> Result<Expr> {
 /// Remember that:
 /// 1. given a projection with exprs: [a, b + c]
 /// 2. t produces an output schema with two columns "a", "b + c"
+///
+/// An expression that references a `shadowed` output column is left as is:
+/// the column already names an output column,
+/// and the expression is evaluated over the output. Projection expressions
+/// are written over the input, so an unqualified input column can share its
+/// name with a different output column (e.g.
+/// `price AS old_price, 10 - price AS price`); matching such an expression
+/// against the projection would read the input column instead.
+/// Sub-expressions that reference only input columns, such as `min(c2)` in
+/// `c1 + min(c2)`, are still rewritten.
 fn rewrite_in_terms_of_projection(
     expr: Expr,
     proj_exprs: &[Expr],
     input: &LogicalPlan,
+    shadowed: &[Column],
 ) -> Result<Expr> {
     // assumption is that each item in exprs, such as "b + c" is
     // available as an output column named "b + c"
     expr.transform(|expr| {
-        // search for unnormalized names first such as "c1" (such as aliases)
-        if let Some(found) = proj_exprs.iter().find(|a| (**a) == expr) {
+        if references_shadowed(&expr, shadowed)? {
+            return Ok(Transformed::no(expr));
+        }
+
+        // search for unnormalized names first such as "c1" (such as aliases).
+        // Also look inside aliases so e.g. `count(Int64(1))` matches
+        // `count(Int64(1)) AS count(*)`.
+        if let Some(found) = proj_exprs.iter().find(|a| expr_match(&expr, a)) {
             let (qualifier, field_name) = found.qualified_name();
             let col = Expr::Column(Column::new(qualifier, field_name));
             return Ok(Transformed::yes(col));
@@ -89,9 +155,7 @@ fn rewrite_in_terms_of_projection(
         // (e.g. "c1" --> "t.c1") because that normalization is done
         // at the input of the aggregate.
 
-        let normalized_expr = if let Ok(e) = normalize_col(expr.clone(), input) {
-            e
-        } else {
+        let Ok(normalized_expr) = normalize_col(expr.clone(), input) else {
             // The expr is not based on Aggregate plan output. Skip it.
             return Ok(Transformed::no(expr));
         };
@@ -102,29 +166,27 @@ fn rewrite_in_terms_of_projection(
 
         let search_col = Expr::Column(Column::new_unqualified(name));
 
-        // look for the column named the same as this expr
-        let mut found = None;
-        for proj_expr in proj_exprs {
-            proj_expr.apply(|e| {
-                if expr_match(&search_col, e) {
-                    found = Some(e.clone());
-                    return Ok(TreeNodeRecursion::Stop);
-                }
-                Ok(TreeNodeRecursion::Continue)
-            })?;
-        }
+        // Search only top-level projection expressions for a match.
+        // We intentionally avoid a recursive search (e.g. `apply`) to
+        // prevent matching sub-expressions of composites like
+        // `min(c2) + max(c3)` when the ORDER BY is just `min(c2)`.
+        let found = proj_exprs
+            .iter()
+            .find(|proj_expr| expr_match(&search_col, proj_expr));
 
         if let Some(found) = found {
+            let (qualifier, field_name) = found.qualified_name();
+            let col = Expr::Column(Column::new(qualifier, field_name));
             return Ok(Transformed::yes(match normalized_expr {
-                Expr::Cast(Cast { expr: _, data_type }) => Expr::Cast(Cast {
-                    expr: Box::new(found),
-                    data_type,
+                Expr::Cast(Cast { expr: _, field }) => Expr::Cast(Cast {
+                    expr: Box::new(col),
+                    field,
                 }),
-                Expr::TryCast(TryCast { expr: _, data_type }) => Expr::TryCast(TryCast {
-                    expr: Box::new(found),
-                    data_type,
+                Expr::TryCast(TryCast { expr: _, field }) => Expr::TryCast(TryCast {
+                    expr: Box::new(col),
+                    field,
                 }),
-                _ => found,
+                _ => col,
             }));
         }
 
@@ -151,14 +213,19 @@ mod test {
 
     use arrow::datatypes::{DataType, Field, Schema};
 
+    use crate::expr::WindowFunction;
     use crate::{
-        LogicalPlanBuilder, cast, col, lit, logical_plan::builder::LogicalTableSource,
-        try_cast,
+        LogicalPlanBuilder, WindowFunctionDefinition, cast, col, lit,
+        logical_plan::builder::LogicalTableSource, try_cast,
     };
 
     use super::*;
     use crate::test::function_stub::avg;
+    use crate::test::function_stub::count;
+    use crate::test::function_stub::max;
+    use crate::test::function_stub::max_udaf;
     use crate::test::function_stub::min;
+    use crate::test::function_stub::sum;
 
     #[test]
     fn rewrite_sort_cols_by_agg() {
@@ -235,23 +302,493 @@ mod test {
             TestCase {
                 desc: r#"min(c2) --> "min(c2)" -- (column *named* "min(t.c2)"!)"#,
                 input: sort(min(col("c2"))),
-                expected: sort(col("min(t.c2)")),
+                expected: sort(Expr::Column(Column::new_unqualified("min(t.c2)"))),
             },
             TestCase {
                 desc: r#"c1 + min(c2) --> "c1 + min(c2)" -- (column *named* "min(t.c2)"!)"#,
                 input: sort(col("c1") + min(col("c2"))),
-                // should be "c1" not t.c1
-                expected: sort(col("c1") + col("min(t.c2)")),
+                expected: sort(
+                    col("c1") + Expr::Column(Column::new_unqualified("min(t.c2)")),
+                ),
             },
             TestCase {
-                desc: r#"avg(c3) --> "avg(t.c3)" as average (column *named* "avg(t.c3)", aliased)"#,
+                desc: r#"avg(c3) --> "average" (column *named* "average", from alias)"#,
                 input: sort(avg(col("c3"))),
-                expected: sort(col("avg(t.c3)").alias("average")),
+                expected: sort(col("average")),
             },
         ];
 
         for case in cases {
             case.run(&agg)
+        }
+    }
+
+    /// When an aggregate is aliased in the projection,
+    /// ORDER BY on the original aggregate expression should resolve to
+    /// a Column reference using the alias name — not leak the inner
+    /// Alias expression node or resolve to a descendant subtree.
+    #[test]
+    fn rewrite_sort_resolves_alias_to_column_ref() {
+        let plan = make_input()
+            .aggregate(vec![col("c1")], vec![min(col("c2")), max(col("c3"))])
+            .unwrap()
+            .project(vec![
+                col("c1"),
+                min(col("c2")).alias("min_val"),
+                max(col("c3")).alias("max_val"),
+            ])
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let cases = vec![
+            TestCase {
+                desc: "min(c2) with alias 'min_val' should resolve to col(min_val)",
+                input: sort(min(col("c2"))),
+                expected: sort(col("min_val")),
+            },
+            TestCase {
+                desc: "max(c3) with alias 'max_val' should resolve to col(max_val)",
+                input: sort(max(col("c3"))),
+                expected: sort(col("max_val")),
+            },
+        ];
+
+        for case in cases {
+            case.run(&plan)
+        }
+    }
+
+    /// A sort key that references an output column must use that output
+    /// column, even when an unqualified input column of the same name is
+    /// read by another projection expression.
+    /// See <https://github.com/apache/datafusion/issues/27795>
+    #[test]
+    fn output_column_not_matched_against_unqualified_input() {
+        let plan = LogicalPlanBuilder::values(vec![vec![lit(1), lit(20)]])
+            .unwrap()
+            .project(vec![
+                col("column1").alias("column2"),
+                col("column2").alias("column1"),
+                (lit(10) - col("column1")).alias("diff"),
+            ])
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let cases = vec![
+            TestCase {
+                desc: "column1 is an output column and stays column1",
+                input: sort(col("column1")),
+                expected: sort(col("column1")),
+            },
+            TestCase {
+                desc: "column2 is an output column and stays column2",
+                input: sort(col("column2")),
+                expected: sort(col("column2")),
+            },
+            TestCase {
+                desc: "column1 inside an expression is the output column too, \
+                       so the expression is not matched to diff",
+                input: sort(lit(10) - col("column1")),
+                expected: sort(lit(10) - col("column1")),
+            },
+            TestCase {
+                desc: "same for a cast of the output column",
+                input: sort(cast(col("column1"), DataType::Int64)),
+                expected: sort(cast(col("column1"), DataType::Int64)),
+            },
+        ];
+
+        for case in cases {
+            case.run(&plan)
+        }
+    }
+
+    /// Parts of a sort key that reference only input columns are still
+    /// rewritten to the projection's output columns.
+    #[test]
+    fn input_only_columns_still_resolve_to_aliases() {
+        let plan = LogicalPlanBuilder::values(vec![vec![lit(1), lit(20)]])
+            .unwrap()
+            .project(vec![
+                col("column1"),
+                (lit(10) - col("column2")).alias("diff"),
+            ])
+            .unwrap()
+            .build()
+            .unwrap();
+        TestCase {
+            desc: "an expression over an input-only column resolves to its alias",
+            input: sort(lit(10) - col("column2")),
+            expected: sort(col("diff")),
+        }
+        .run(&plan);
+
+        let plan = LogicalPlanBuilder::values(vec![vec![lit(1), lit(20)]])
+            .unwrap()
+            .project(vec![col("column1"), col("column2").alias("b")])
+            .unwrap()
+            .build()
+            .unwrap();
+        TestCase {
+            desc: "an input-only column inside a mixed expression is rewritten",
+            input: sort(col("column1") + col("column2")),
+            expected: sort(col("column1") + col("b")),
+        }
+        .run(&plan);
+    }
+
+    /// A column passed through unchanged means the same above and below the
+    /// projection, so an expression using it still matches a SELECT item.
+    #[test]
+    fn pass_through_column_still_matches_projection() {
+        let plan = LogicalPlanBuilder::values(vec![vec![lit(1), lit(20)]])
+            .unwrap()
+            .project(vec![
+                col("column1"),
+                (col("column1") + col("column2")).alias("s"),
+            ])
+            .unwrap()
+            .build()
+            .unwrap();
+        TestCase {
+            desc: "column1 + column2 resolves to s",
+            input: sort(col("column1") + col("column2")),
+            expected: sort(col("s")),
+        }
+        .run(&plan);
+    }
+
+    /// An aggregate alias can reuse an input column name too.
+    #[test]
+    fn aggregate_alias_not_matched_against_unqualified_input() {
+        let plan = LogicalPlanBuilder::values(vec![vec![lit(1), lit(20)]])
+            .unwrap()
+            .aggregate(
+                vec![col("column1").alias("k")],
+                vec![sum(col("column2")).alias("column1")],
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        TestCase {
+            desc: "column1 is the sum, not the group key k",
+            input: sort(col("column1")),
+            expected: sort(col("column1")),
+        }
+        .run(&plan);
+    }
+
+    /// Group keys and plain `DISTINCT ON` items pass through unchanged, and
+    /// window function arguments read the input, so these expressions still
+    /// resolve to the matching output column.
+    #[test]
+    fn pass_through_columns_of_other_plans_still_match() {
+        let values = || LogicalPlanBuilder::values(vec![vec![lit(1), lit(20)]]).unwrap();
+
+        let plan = values()
+            .aggregate(
+                vec![col("column1"), col("column1") + col("column2")],
+                Vec::<Expr>::new(),
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        TestCase {
+            desc: "a group expression over a group key resolves to its output",
+            input: sort(col("column1") + col("column2")),
+            expected: sort(Expr::Column(Column::new_unqualified("column1 + column2"))),
+        }
+        .run(&plan);
+
+        let window = Expr::from(WindowFunction::new(
+            WindowFunctionDefinition::AggregateUDF(max_udaf()),
+            vec![col("column1")],
+        ));
+        let (qualifier, name) = window.qualified_name();
+        let plan = values()
+            .window(vec![window.clone()])
+            .unwrap()
+            .build()
+            .unwrap();
+        TestCase {
+            desc: "a window over an input column resolves to the window output",
+            input: sort(window),
+            expected: sort(Expr::Column(Column::new(qualifier, name))),
+        }
+        .run(&plan);
+
+        let plan = values()
+            .distinct_on(
+                vec![col("column1")],
+                vec![col("column1"), (col("column1") + col("column2")).alias("s")],
+                None,
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        TestCase {
+            desc: "column1 + column2 resolves to s",
+            input: sort(col("column1") + col("column2")),
+            expected: sort(col("s")),
+        }
+        .run(&plan);
+    }
+
+    /// An alias can reuse the name of an aggregate's argument; the argument
+    /// still means the input column.
+    #[test]
+    fn aggregate_argument_not_blocked_by_shadowed_name() {
+        let values = || LogicalPlanBuilder::values(vec![vec![lit(1), lit(20)]]).unwrap();
+
+        let plan = values()
+            .aggregate(vec![col("column1")], vec![min(col("column2"))])
+            .unwrap()
+            .project(vec![col("column1"), min(col("column2")).alias("column2")])
+            .unwrap()
+            .build()
+            .unwrap();
+        TestCase {
+            desc: "min(column2) resolves to the projected column2",
+            input: sort(min(col("column2"))),
+            expected: sort(col("column2")),
+        }
+        .run(&plan);
+
+        let plan = values()
+            .aggregate(
+                vec![col("column1")],
+                vec![sum(col("column2")).alias("column2")],
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        TestCase {
+            desc: "sum(column2) resolves to the aggregate output column2",
+            input: sort(sum(col("column2"))),
+            expected: sort(col("column2")),
+        }
+        .run(&plan);
+    }
+
+    /// A `DISTINCT ON` item can alias an input column name too.
+    #[test]
+    fn distinct_on_alias_not_matched_against_unqualified_input() {
+        let plan = LogicalPlanBuilder::values(vec![vec![lit(1), lit(20)]])
+            .unwrap()
+            .distinct_on(
+                vec![col("column2")],
+                vec![
+                    col("column1").alias("column2"),
+                    col("column2").alias("column1"),
+                ],
+                None,
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        TestCase {
+            desc: "column1 is the output column1, not the input column1 AS column2",
+            input: sort(col("column1")),
+            expected: sort(col("column1")),
+        }
+        .run(&plan);
+    }
+
+    /// A shadowed output column is matched by qualifier, as
+    /// `DFSchema::has_column` does.
+    #[test]
+    fn shadowed_output_column_matched_by_qualifier() {
+        let plan = LogicalPlanBuilder::values(vec![vec![lit(1), lit(20)]])
+            .unwrap()
+            .project(vec![
+                col("column1").alias("k"),
+                (lit(10) - col("column1")).alias_qualified(Some("u"), "column1"),
+            ])
+            .unwrap()
+            .build()
+            .unwrap();
+        TestCase {
+            desc: "unqualified column1 is the output u.column1, not k",
+            input: sort(col("column1")),
+            expected: sort(col("column1")),
+        }
+        .run(&plan);
+
+        let plan = make_input()
+            .project(vec![
+                col("t.c1").alias("old_c1"),
+                (lit(10) - col("t.c1")).alias("c1"),
+            ])
+            .unwrap()
+            .build()
+            .unwrap();
+        TestCase {
+            desc: "qualified t.c1 is the input column, so it resolves to old_c1",
+            input: sort(col("t.c1")),
+            expected: sort(col("old_c1")),
+        }
+        .run(&plan);
+    }
+
+    #[test]
+    fn composite_proj_expr_containing_sort_col_as_subexpr() {
+        let plan = make_input()
+            .aggregate(vec![col("c1")], vec![min(col("c2")), max(col("c3"))])
+            .unwrap()
+            .project(vec![
+                col("c1"),
+                (min(col("c2")) + max(col("c3"))).alias("range"),
+                min(col("c2")).alias("min_val"),
+                max(col("c3")).alias("max_val"),
+            ])
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let cases = vec![
+            TestCase {
+                desc: "sort by min(c2) should resolve to col(min_val), not col(range)",
+                input: sort(min(col("c2"))),
+                expected: sort(col("min_val")),
+            },
+            TestCase {
+                desc: "sort by max(c3) should resolve to col(max_val), not col(range)",
+                input: sort(max(col("c3"))),
+                expected: sort(col("max_val")),
+            },
+        ];
+
+        for case in cases {
+            case.run(&plan)
+        }
+    }
+
+    #[test]
+    fn composite_before_standalone_should_not_shadow() {
+        let plan = make_input()
+            .aggregate(vec![col("c1")], vec![min(col("c2")), max(col("c2"))])
+            .unwrap()
+            .project(vec![
+                col("c1"),
+                (min(col("c2")) + max(col("c2"))).alias("combined"),
+                min(col("c2")),
+            ])
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let cases = vec![TestCase {
+            desc: "sort by min(c2) should resolve to col(min(t.c2)), not col(combined)",
+            input: sort(min(col("c2"))),
+            expected: sort(Expr::Column(Column::new_unqualified("min(t.c2)"))),
+        }];
+
+        for case in cases {
+            case.run(&plan)
+        }
+    }
+
+    #[test]
+    fn duplicate_aggregate_in_multiple_proj_exprs() {
+        let plan = make_input()
+            .aggregate(vec![col("c1")], vec![min(col("c2"))])
+            .unwrap()
+            .project(vec![
+                col("c1"),
+                min(col("c2")).alias("first_alias"),
+                min(col("c2")).alias("second_alias"),
+            ])
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let cases = vec![TestCase {
+            desc: "sort by min(c2) with two aliases picks first_alias",
+            input: sort(min(col("c2"))),
+            expected: sort(col("first_alias")),
+        }];
+
+        for case in cases {
+            case.run(&plan)
+        }
+    }
+
+    #[test]
+    fn sort_agg_not_in_select_with_aliased_aggs() {
+        let plan = make_input()
+            .aggregate(
+                vec![col("c1")],
+                vec![min(col("c2")), max(col("c3")), sum(col("c3"))],
+            )
+            .unwrap()
+            .project(vec![
+                col("c1"),
+                min(col("c2")).alias("min_val"),
+                max(col("c3")).alias("max_val"),
+            ])
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let cases = vec![TestCase {
+            desc: "sort by sum(c3) not in projection should not be rewritten",
+            input: sort(sum(col("c3"))),
+            expected: sort(sum(col("c3"))),
+        }];
+
+        for case in cases {
+            case.run(&plan)
+        }
+    }
+
+    #[test]
+    fn cast_on_aliased_aggregate() {
+        let plan = make_input()
+            .aggregate(vec![col("c1")], vec![min(col("c2"))])
+            .unwrap()
+            .project(vec![col("c1"), min(col("c2")).alias("min_val")])
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let cases = vec![
+            TestCase {
+                desc: "CAST on aliased aggregate should preserve cast and resolve alias",
+                input: sort(cast(min(col("c2")), DataType::Int64)),
+                expected: sort(cast(col("min_val"), DataType::Int64)),
+            },
+            TestCase {
+                desc: "TryCast on aliased aggregate should preserve try_cast and resolve alias",
+                input: sort(try_cast(min(col("c2")), DataType::Int64)),
+                expected: sort(try_cast(col("min_val"), DataType::Int64)),
+            },
+        ];
+
+        for case in cases {
+            case.run(&plan)
+        }
+    }
+
+    #[test]
+    fn count_star_with_alias() {
+        let plan = make_input()
+            .aggregate(vec![col("c1")], vec![count(lit(1))])
+            .unwrap()
+            .project(vec![col("c1"), count(lit(1)).alias("cnt")])
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let cases = vec![TestCase {
+            desc: "sort by count(1) should resolve to cnt alias",
+            input: sort(count(lit(1))),
+            expected: sort(col("cnt")),
+        }];
+
+        for case in cases {
+            case.run(&plan)
         }
     }
 
@@ -269,12 +806,12 @@ mod test {
             TestCase {
                 desc: "Cast is preserved by rewrite_sort_cols_by_aggs",
                 input: sort(cast(col("c2"), DataType::Int64)),
-                expected: sort(cast(col("c2").alias("c2"), DataType::Int64)),
+                expected: sort(cast(col("c2"), DataType::Int64)),
             },
             TestCase {
                 desc: "TryCast is preserved by rewrite_sort_cols_by_aggs",
                 input: sort(try_cast(col("c2"), DataType::Int64)),
-                expected: sort(try_cast(col("c2").alias("c2"), DataType::Int64)),
+                expected: sort(try_cast(col("c2"), DataType::Int64)),
             },
         ];
 

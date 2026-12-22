@@ -1,27 +1,21 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use super::literal::{
+    has_struct_literal_value, name_struct_literals_like_first_struct_expr,
+};
+use crate::logical_plan::consumer::SubstraitConsumerContext;
 use crate::logical_plan::consumer::{SubstraitConsumer, from_substrait_func_args};
 use datafusion::common::Result;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{
     DFSchema, DataFusionError, ScalarValue, not_impl_err, plan_err, substrait_err,
 };
 use datafusion::execution::FunctionRegistry;
-use datafusion::logical_expr::{Between, BinaryExpr, Expr, Like, Operator, expr};
+use datafusion::logical_expr::{
+    Between, BinaryExpr, Expr, ExprSchemable, Like, Operator, expr,
+};
 use std::vec::Drain;
 use substrait::proto::expression::ScalarFunction;
 
@@ -29,6 +23,7 @@ pub async fn from_scalar_function(
     consumer: &impl SubstraitConsumer,
     f: &ScalarFunction,
     input_schema: &DFSchema,
+    context: &SubstraitConsumerContext,
 ) -> Result<Expr> {
     let Some(fn_signature) = consumer
         .get_extensions()
@@ -42,7 +37,22 @@ pub async fn from_scalar_function(
     };
 
     let fn_name = substrait_fun_name(fn_signature);
-    let args = from_substrait_func_args(consumer, &f.arguments, input_schema).await?;
+    let mut args =
+        from_substrait_func_args(consumer, &f.arguments, input_schema, context).await?;
+
+    let higher_order_func = consumer
+        .get_function_registry()
+        .higher_order_function(fn_name)
+        .or_else(|e| {
+            if let Some(alt_name) = substrait_to_df_name(fn_name) {
+                consumer
+                    .get_function_registry()
+                    .higher_order_function(alt_name)
+                    .or(Err(e))
+            } else {
+                Err(e)
+            }
+        });
 
     let udf_func = consumer.get_function_registry().udf(fn_name).or_else(|e| {
         if let Some(alt_name) = substrait_to_df_name(fn_name) {
@@ -52,13 +62,30 @@ pub async fn from_scalar_function(
         }
     });
 
-    // try to first match the requested function into registered udfs, then built-in ops
+    // try to first match the requested function into registered higher-order functions, then udfs, built-in ops
     // and finally built-in expressions
-    if let Ok(func) = udf_func {
-        Ok(Expr::ScalarFunction(expr::ScalarFunction::new_udf(
+    if let Ok(func) = higher_order_func {
+        let expr = Expr::HigherOrderFunction(expr::HigherOrderFunction::new(
             func.to_owned(),
             args,
-        )))
+        ));
+        // Substrait types carry no struct field names, so a lambda parameter over a list
+        // of structs is declared as `{c0, c1, ...}`, and a field access in the body such
+        // as `get_field(x, 'b')` would not find `b`. Give the parameters the fields the
+        // function derives from its arguments instead, which keep the list's field names.
+        //
+        // A function that uses a parameter of an outer lambda can't be resolved on its
+        // own, as only the outer function knows that parameter's type. In
+        // `array_transform(s, x -> array_transform([1, 2], i -> get_field(x, 'a') + i))`
+        // the inner call uses `x`, so it is resolved when the outer call is.
+        if uses_outer_lambda_parameters(&expr, &mut Vec::new())? {
+            Ok(expr)
+        } else {
+            Ok(expr.resolve_lambda_variables(input_schema)?.data)
+        }
+    } else if let Ok(func) = udf_func {
+        let call = expr::ScalarFunction::new_udf(func.to_owned(), args);
+        Ok(name_struct_literal_args_if_needed(call, input_schema))
     } else if let Some(op) = name_to_op(fn_name) {
         if args.len() < 2 {
             return not_impl_err!(
@@ -66,12 +93,93 @@ pub async fn from_scalar_function(
                 f.arguments.len()
             );
         }
+        // an operator always combines its operands, so they need the same field names
+        name_struct_literals_like_first_struct_expr(&mut args, input_schema);
         // In those cases we build a balanced tree of BinaryExprs
         arg_list_to_binary_op_tree(op, args)
     } else if let Some(builder) = BuiltinExprBuilder::try_from_name(fn_name) {
-        builder.build(consumer, f, args).await
+        // these combine their arguments too, as in `s BETWEEN low AND high`
+        name_struct_literals_like_first_struct_expr(&mut args, input_schema);
+        builder.build(consumer, f, args)
     } else {
         not_impl_err!("Unsupported function name: {fn_name:?}")
+    }
+}
+
+/// Renames the struct literals among the arguments of `call` after a same-shaped
+/// argument, only if `call` doesn't type-check without it.
+///
+/// `coalesce(s, [])` needs one type for `s: List<Struct{a, b}>` and the literal's
+/// `List<Struct{c0, c1}>`, so the literal takes `s`'s names. `named_struct('left', s,
+/// 'right', {c0: 42})` type-checks as is, and renaming would break a later
+/// `get_field(..., 'c0')`, so the literal is left alone. Function signatures can't tell
+/// these apart, hence the check; operators always combine their operands and always
+/// rename.
+fn name_struct_literal_args_if_needed(
+    mut call: expr::ScalarFunction,
+    input_schema: &DFSchema,
+) -> Expr {
+    if !call
+        .args
+        .iter()
+        .any(|arg| has_struct_literal_value(arg, input_schema))
+    {
+        return Expr::ScalarFunction(call);
+    }
+    // works as is (`get_type` runs the function's own type coercion): keep the names
+    let original = Expr::ScalarFunction(call.clone());
+    if original.get_type(input_schema).is_ok() {
+        return original;
+    }
+    // doesn't type-check: retry with the literals renamed
+    name_struct_literals_like_first_struct_expr(&mut call.args, input_schema);
+    let renamed = Expr::ScalarFunction(call);
+    // if renaming doesn't help either, keep the original so the error stays the same
+    if renamed.get_type(input_schema).is_ok() {
+        renamed
+    } else {
+        original
+    }
+}
+
+/// Checks whether `expr` uses a lambda parameter that comes from outside of it.
+///
+/// In `array_transform(s, x -> array_transform([1, 2], i -> get_field(x, 'a') + i))`,
+/// the inner `array_transform([1, 2], i -> get_field(x, 'a') + i)` uses its own
+/// parameter `i`, but also `x`, which belongs to the outer lambda, so this returns true
+/// for it. For the whole expression it returns false: `x` and `i` both belong to
+/// lambdas inside it.
+///
+/// `own_params` collects the parameters of the lambdas we are inside of while walking
+/// `expr`.
+fn uses_outer_lambda_parameters(
+    expr: &Expr,
+    own_params: &mut Vec<String>,
+) -> Result<bool> {
+    match expr {
+        // a parameter that wasn't collected on the way down comes from outside `expr`
+        Expr::LambdaVariable(var) => Ok(!own_params.contains(&var.name)),
+        Expr::Lambda(lambda) => {
+            // a lambda's parameters can be used in its body, and only there
+            let before = own_params.len();
+            own_params.extend(lambda.params.iter().cloned());
+            let uses = uses_outer_lambda_parameters(&lambda.body, own_params);
+            own_params.truncate(before);
+            uses
+        }
+        // anything else: check its children, stopping at the first one that uses one
+        _ => {
+            let mut uses = false;
+            expr.apply_children(|child| {
+                uses = uses_outer_lambda_parameters(child, own_params)?;
+                Ok(if uses {
+                    TreeNodeRecursion::Stop
+                } else {
+                    TreeNodeRecursion::Continue
+                })
+            })?;
+            Ok(uses)
+        }
     }
 }
 
@@ -113,9 +221,13 @@ pub fn name_to_op(name: &str) -> Option<Operator> {
         "str_concat" => Some(Operator::StringConcat),
         "at_arrow" => Some(Operator::AtArrow),
         "arrow_at" => Some(Operator::ArrowAt),
+        "overlap" => Some(Operator::Overlap),
         "bitwise_xor" => Some(Operator::BitwiseXor),
-        "bitwise_shift_right" => Some(Operator::BitwiseShiftRight),
-        "bitwise_shift_left" => Some(Operator::BitwiseShiftLeft),
+        // `shift_left` / `shift_right` are the names used by Substrait's
+        // functions_arithmetic.yaml. The `bitwise_*` names are what DataFusion's
+        // producer writes and are kept for compatibility with existing plans.
+        "shift_right" | "bitwise_shift_right" => Some(Operator::BitwiseShiftRight),
+        "shift_left" | "bitwise_shift_left" => Some(Operator::BitwiseShiftLeft),
         _ => None,
     }
 }
@@ -168,6 +280,32 @@ fn arg_list_to_binary_op_tree_inner(
     }))
 }
 
+/// Reads the `case_sensitivity` option of a `like` call.
+///
+/// Substrait says a consumer must use the first value it supports, and must
+/// reject the call when it supports none of them.
+fn case_insensitive_option(f: &ScalarFunction) -> Result<bool> {
+    let Some(option) = f
+        .options
+        .iter()
+        .find(|option| option.name.eq_ignore_ascii_case("case_sensitivity"))
+    else {
+        return Ok(false);
+    };
+    for preference in &option.preference {
+        if preference.eq_ignore_ascii_case("CASE_SENSITIVE") {
+            return Ok(false);
+        }
+        if preference.eq_ignore_ascii_case("CASE_INSENSITIVE") {
+            return Ok(true);
+        }
+    }
+    not_impl_err!(
+        "Unsupported case_sensitivity for `like`: {:?}",
+        option.preference
+    )
+}
+
 /// Build [`Expr`] from its name and required inputs.
 struct BuiltinExprBuilder {
     expr_name: String,
@@ -187,37 +325,37 @@ impl BuiltinExprBuilder {
         }
     }
 
-    pub async fn build(
+    pub fn build(
         self,
         consumer: &impl SubstraitConsumer,
         f: &ScalarFunction,
         args: Vec<Expr>,
     ) -> Result<Expr> {
         match self.expr_name.as_str() {
-            "like" => Self::build_like_expr(false, false, f, args).await,
-            "ilike" => Self::build_like_expr(true, false, f, args).await,
-            "like_match" => Self::build_like_expr(false, false, f, args).await,
-            "like_imatch" => Self::build_like_expr(true, false, f, args).await,
-            "like_not_match" => Self::build_like_expr(false, true, f, args).await,
-            "like_not_imatch" => Self::build_like_expr(true, true, f, args).await,
+            // `like` carries case sensitivity as an option. `ilike` is not a
+            // Substrait function, but DataFusion used to emit it, so plans
+            // written by an older version are still read.
+            "like" => Self::build_like_expr(case_insensitive_option(f)?, false, f, args),
+            "ilike" => Self::build_like_expr(true, false, f, args),
+            "like_match" => Self::build_like_expr(false, false, f, args),
+            "like_imatch" => Self::build_like_expr(true, false, f, args),
+            "like_not_match" => Self::build_like_expr(false, true, f, args),
+            "like_not_imatch" => Self::build_like_expr(true, true, f, args),
             "not" | "negative" | "negate" | "is_null" | "is_not_null" | "is_true"
             | "is_false" | "is_not_true" | "is_not_false" | "is_unknown"
-            | "is_not_unknown" => Self::build_unary_expr(&self.expr_name, args).await,
-            "and_not" | "xor" => Self::build_binary_expr(&self.expr_name, args).await,
-            "between" => Self::build_between_expr(&self.expr_name, args).await,
-            "logb" => {
-                Self::build_custom_handling_expr(consumer, &self.expr_name, args).await
-            }
+            | "is_not_unknown" => Self::build_unary_expr(&self.expr_name, args),
+            "and_not" | "xor" => Self::build_binary_expr(&self.expr_name, args),
+            "between" => Self::build_between_expr(&self.expr_name, args),
+            "logb" => Self::build_custom_handling_expr(consumer, &self.expr_name, args),
             _ => {
                 not_impl_err!("Unsupported builtin expression: {}", self.expr_name)
             }
         }
     }
 
-    async fn build_unary_expr(fn_name: &str, args: Vec<Expr>) -> Result<Expr> {
-        let [arg] = match args.try_into() {
-            Ok(args_arr) => args_arr,
-            Err(_) => return substrait_err!("Expected one argument for {fn_name} expr"),
+    fn build_unary_expr(fn_name: &str, args: Vec<Expr>) -> Result<Expr> {
+        let Ok([arg]) = <[Expr; 1]>::try_from(args) else {
+            return substrait_err!("Expected one argument for {fn_name} expr");
         };
         let arg = Box::new(arg);
 
@@ -238,7 +376,7 @@ impl BuiltinExprBuilder {
         Ok(expr)
     }
 
-    async fn build_like_expr(
+    fn build_like_expr(
         case_insensitive: bool,
         negated: bool,
         f: &ScalarFunction,
@@ -287,12 +425,9 @@ impl BuiltinExprBuilder {
         }))
     }
 
-    async fn build_binary_expr(fn_name: &str, args: Vec<Expr>) -> Result<Expr> {
-        let [a, b] = match args.try_into() {
-            Ok(args_arr) => args_arr,
-            Err(_) => {
-                return substrait_err!("Expected two arguments for `{fn_name}` expr");
-            }
+    fn build_binary_expr(fn_name: &str, args: Vec<Expr>) -> Result<Expr> {
+        let Ok([a, b]) = <[Expr; 2]>::try_from(args) else {
+            return substrait_err!("Expected two arguments for `{fn_name}` expr");
         };
         match fn_name {
             "and_not" => Ok(Self::build_and_not_expr(a, b)),
@@ -311,12 +446,9 @@ impl BuiltinExprBuilder {
         Self::build_and_not_expr(or_expr, and_expr)
     }
 
-    async fn build_between_expr(fn_name: &str, args: Vec<Expr>) -> Result<Expr> {
-        let [expression, low, high] = match args.try_into() {
-            Ok(args_arr) => args_arr,
-            Err(_) => {
-                return substrait_err!("Expected three arguments for `{fn_name}` expr");
-            }
+    fn build_between_expr(fn_name: &str, args: Vec<Expr>) -> Result<Expr> {
+        let Ok([expression, low, high]) = <[Expr; 3]>::try_from(args) else {
+            return substrait_err!("Expected three arguments for `{fn_name}` expr");
         };
 
         Ok(Expr::Between(Between {
@@ -328,18 +460,18 @@ impl BuiltinExprBuilder {
     }
 
     //This handles any functions that require custom handling
-    async fn build_custom_handling_expr(
+    fn build_custom_handling_expr(
         consumer: &impl SubstraitConsumer,
         fn_name: &str,
         args: Vec<Expr>,
     ) -> Result<Expr> {
         match fn_name {
-            "logb" => Self::build_logb_expr(consumer, args).await,
+            "logb" => Self::build_logb_expr(consumer, args),
             _ => not_impl_err!("Unsupported custom handled expression: {}", fn_name),
         }
     }
 
-    async fn build_logb_expr(
+    fn build_logb_expr(
         consumer: &impl SubstraitConsumer,
         args: Vec<Expr>,
     ) -> Result<Expr> {
@@ -364,8 +496,9 @@ impl BuiltinExprBuilder {
 
 #[cfg(test)]
 mod tests {
-    use super::arg_list_to_binary_op_tree;
+    use super::{arg_list_to_binary_op_tree, case_insensitive_option};
     use crate::extensions::Extensions;
+    use crate::logical_plan::consumer::SubstraitConsumerContext;
     use crate::logical_plan::consumer::tests::TEST_SESSION_STATE;
     use crate::logical_plan::consumer::{DefaultSubstraitConsumer, SubstraitConsumer};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
@@ -407,7 +540,13 @@ mod tests {
         let df_schema = DFSchema::try_from(schema).unwrap();
 
         // Consume the expression and ensure we don't crash
-        let _ = consumer.consume_scalar_function(&func, &df_schema).await?;
+        let _ = consumer
+            .consume_scalar_function(
+                &func,
+                &df_schema,
+                &SubstraitConsumerContext::default(),
+            )
+            .await?;
         Ok(())
     }
 
@@ -478,7 +617,57 @@ mod tests {
         let df_schema = DFSchema::try_from(schema).unwrap();
 
         // Consume the expression and ensure we don't get an error
-        let _ = consumer.consume_scalar_function(&func, &df_schema).await?;
+        let _ = consumer
+            .consume_scalar_function(
+                &func,
+                &df_schema,
+                &SubstraitConsumerContext::default(),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Substrait's functions_arithmetic.yaml names the shift functions
+    /// `shift_left` and `shift_right`; the older `bitwise_*` names must keep working.
+    #[tokio::test]
+    async fn test_shift_function_names() -> Result<()> {
+        let cases = [
+            ("shift_left:i32_i32", "Int32(8) << Int32(1)"),
+            ("shift_right:i32_i32", "Int32(8) >> Int32(1)"),
+            ("bitwise_shift_left:i32_i32", "Int32(8) << Int32(1)"),
+            ("bitwise_shift_right:i32_i32", "Int32(8) >> Int32(1)"),
+        ];
+        let int32_arg = |value| FunctionArgument {
+            arg_type: Some(ArgType::Value(Expression {
+                rex_type: Some(RexType::Literal(Literal {
+                    nullable: false,
+                    type_variation_reference: 0,
+                    literal_type: Some(LiteralType::I32(value)),
+                })),
+            })),
+        };
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+        let df_schema = DFSchema::try_from(schema).unwrap();
+
+        for (name, expected) in cases {
+            let mut extensions = Extensions::default();
+            extensions.functions.insert(0, String::from(name));
+            let consumer =
+                DefaultSubstraitConsumer::new(&extensions, &TEST_SESSION_STATE);
+            let func = ScalarFunction {
+                function_reference: 0,
+                arguments: vec![int32_arg(8), int32_arg(1)],
+                ..Default::default()
+            };
+            let expr = consumer
+                .consume_scalar_function(
+                    &func,
+                    &df_schema,
+                    &SubstraitConsumerContext::default(),
+                )
+                .await?;
+            assert_eq!(expr.to_string(), expected, "function name {name}");
+        }
         Ok(())
     }
 
@@ -542,7 +731,11 @@ mod tests {
         };
 
         let result = consumer
-            .consume_scalar_function(&func_like, &df_schema)
+            .consume_scalar_function(
+                &func_like,
+                &df_schema,
+                &SubstraitConsumerContext::default(),
+            )
             .await?;
 
         if let Expr::Like(like) = result {
@@ -561,7 +754,11 @@ mod tests {
         };
 
         let result = consumer
-            .consume_scalar_function(&func_not_like, &df_schema)
+            .consume_scalar_function(
+                &func_not_like,
+                &df_schema,
+                &SubstraitConsumerContext::default(),
+            )
             .await?;
 
         if let Expr::Like(like) = result {
@@ -570,6 +767,85 @@ mod tests {
         } else {
             panic!("Expected Expr::Like (negated), got {result:?}");
         }
+
+        Ok(())
+    }
+
+    fn scalar_function_with_case_sensitivity_preference(
+        preference: &[&str],
+    ) -> ScalarFunction {
+        ScalarFunction {
+            options: vec![substrait::proto::FunctionOption {
+                name: "case_sensitivity".to_string(),
+                preference: preference.iter().map(|s| s.to_string()).collect(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// Substrait says a consumer must use the first value it supports in the
+    /// `case_sensitivity` option's preference list, and must reject the call
+    /// when it supports none of them.
+    #[test]
+    fn case_insensitive_option_cases() -> Result<()> {
+        // No `case_sensitivity` option at all defaults to case-sensitive.
+        assert!(!case_insensitive_option(&ScalarFunction::default())?);
+
+        // A single supported preference, in either sensitivity.
+        assert!(!case_insensitive_option(
+            &scalar_function_with_case_sensitivity_preference(&["CASE_SENSITIVE"])
+        )?);
+        assert!(case_insensitive_option(
+            &scalar_function_with_case_sensitivity_preference(&["CASE_INSENSITIVE"])
+        )?);
+
+        // The option name and its preference values are matched
+        // case-insensitively (ASCII).
+        assert!(case_insensitive_option(&ScalarFunction {
+            options: vec![substrait::proto::FunctionOption {
+                name: "Case_Sensitivity".to_string(),
+                preference: vec!["case_insensitive".to_string()],
+            }],
+            ..Default::default()
+        })?);
+
+        // Preference ordering: a consumer must use the first value it
+        // supports, not necessarily the first value in the list.
+        // `CASE_INSENSITIVE_ASCII` is not a value this consumer supports, so
+        // it is skipped in favor of the next, supported preference.
+        assert!(case_insensitive_option(
+            &scalar_function_with_case_sensitivity_preference(&[
+                "CASE_INSENSITIVE_ASCII",
+                "CASE_INSENSITIVE"
+            ])
+        )?);
+        assert!(!case_insensitive_option(
+            &scalar_function_with_case_sensitivity_preference(&[
+                "CASE_INSENSITIVE_ASCII",
+                "CASE_SENSITIVE"
+            ])
+        )?);
+
+        // Rejection: every preference is unsupported.
+        let err =
+            case_insensitive_option(&scalar_function_with_case_sensitivity_preference(
+                &["CASE_INSENSITIVE_ASCII"],
+            ))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Unsupported case_sensitivity"),
+            "unexpected error: {err}"
+        );
+
+        // Rejection: an empty preference list supports nothing.
+        let err = case_insensitive_option(
+            &scalar_function_with_case_sensitivity_preference(&[]),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Unsupported case_sensitivity"),
+            "unexpected error: {err}"
+        );
 
         Ok(())
     }

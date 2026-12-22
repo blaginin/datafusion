@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Common behaviors that every file format needs to implement
 
@@ -25,10 +12,18 @@ use std::sync::Arc;
 use crate::file_groups::FileGroupPartitioner;
 use crate::file_scan_config::FileScanConfig;
 use crate::file_stream::FileOpener;
+use crate::morsel::{FileOpenerMorselizer, Morselizer};
+#[cfg(feature = "proto")]
+pub use crate::proto::registry::ExtensionFileSourceFromProto;
+#[cfg(feature = "proto")]
+#[doc(hidden)]
+pub use crate::proto::registry::decode_extension_file_source;
 #[expect(deprecated)]
 use crate::schema_adapter::SchemaAdapterFactory;
 use datafusion_common::config::ConfigOptions;
+use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{Result, not_impl_err};
+use datafusion_execution::memory_pool::MemoryPool;
 use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr::{EquivalenceProperties, LexOrdering, PhysicalExpr};
 use datafusion_physical_plan::DisplayFormatType;
@@ -39,12 +34,19 @@ use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
 use object_store::ObjectStore;
 
-/// Helper function to convert any type implementing FileSource to Arc&lt;dyn FileSource&gt;
+/// Helper function to convert any type implementing [`FileSource`] to `Arc<dyn FileSource>`
 pub fn as_file_source<T: FileSource + 'static>(source: T) -> Arc<dyn FileSource> {
     Arc::new(source)
 }
 
-/// file format specific behaviors for elements in [`DataSource`]
+/// File format specific behaviors for [`DataSource`]
+///
+/// # Schema information
+/// There are two important schemas for a [`FileSource`]:
+/// 1. [`Self::table_schema`] -- the schema for the overall table
+///    (file data plus partition columns)
+/// 2. The logical output schema, comprised of [`Self::table_schema`] with
+///    [`Self::projection`] applied
 ///
 /// See more details on specific implementations:
 /// * [`ArrowSource`](https://docs.rs/datafusion/latest/datafusion/datasource/physical_plan/struct.ArrowSource.html)
@@ -54,34 +56,99 @@ pub fn as_file_source<T: FileSource + 'static>(source: T) -> Arc<dyn FileSource>
 /// * [`ParquetSource`](https://docs.rs/datafusion/latest/datafusion/datasource/physical_plan/struct.ParquetSource.html)
 ///
 /// [`DataSource`]: crate::source::DataSource
-pub trait FileSource: Send + Sync {
-    /// Creates a `dyn FileOpener` based on given parameters
+pub trait FileSource: Any + Send + Sync {
+    /// Creates a `dyn FileOpener` based on given parameters.
+    ///
+    /// Note: File sources with a native morsel implementation should return an
+    /// error from this method and implementing [`Self::create_morselizer`] instead.
     fn create_file_opener(
         &self,
         object_store: Arc<dyn ObjectStore>,
         base_config: &FileScanConfig,
         partition: usize,
     ) -> Result<Arc<dyn FileOpener>>;
-    /// Any
-    fn as_any(&self) -> &dyn Any;
-    /// Returns the table schema for this file source.
+
+    /// Creates a `dyn Morselizer` based on given parameters.
     ///
-    /// This always returns the unprojected schema (the full schema of the data).
+    /// The default implementation preserves existing behavior by adapting the
+    /// legacy [`FileOpener`] API into a [`Morselizer`].
+    ///
+    /// It is preferred to implement the [`Morselizer`] API directly by
+    /// implementing this method.
+    fn create_morselizer(
+        &self,
+        object_store: Arc<dyn ObjectStore>,
+        base_config: &FileScanConfig,
+        partition: usize,
+    ) -> Result<Box<dyn Morselizer>> {
+        let opener = self.create_file_opener(object_store, base_config, partition)?;
+        Ok(Box::new(FileOpenerMorselizer::new(opener)))
+    }
+
+    /// Returns the table schema for the overall table (including partition columns, if any)
+    ///
+    /// This method returns the unprojected schema: the full schema of the data
+    /// without [`Self::projection`] applied.
+    ///
+    /// The output schema of this `FileSource` is this TableSchema
+    /// with [`Self::projection`] applied.
+    ///
+    /// Use [`ProjectionExprs::project_schema`] to get the projected schema
+    /// after applying the projection.
     fn table_schema(&self) -> &crate::table_schema::TableSchema;
+
     /// Initialize new type with batch size configuration
     fn with_batch_size(&self, batch_size: usize) -> Arc<dyn FileSource>;
-    /// Returns the filter expression that will be applied during the file scan.
+
+    /// Returns a copy of this source that charges the memory it buffers
+    /// while scanning to `pool`, or `None` (the default) when the source
+    /// keeps nothing worth accounting for between the batches it emits.
+    ///
+    /// Called with the task's memory pool before the scan is opened.
+    fn with_memory_pool(
+        &self,
+        _memory_pool: &Arc<dyn MemoryPool>,
+    ) -> Option<Arc<dyn FileSource>> {
+        None
+    }
+
+    /// Returns the filter expression that will be applied *during* the file scan.
+    ///
+    /// These expressions are in terms of the unprojected [`Self::table_schema`].
     fn filter(&self) -> Option<Arc<dyn PhysicalExpr>> {
         None
     }
-    /// Return the projection that will be applied to the output stream on top of the table schema.
+
+    /// Returns the part of [`Self::filter`] that every output row is
+    /// guaranteed to satisfy.
+    ///
+    /// [`FileScanConfig`] derives equivalence properties (constants and equal
+    /// columns) from this filter. A filter that the source uses only to skip
+    /// data (for example, row group or page pruning with statistics) does not
+    /// remove every non-matching row, so it must not be returned here.
+    ///
+    /// Returns `None` by default.
+    ///
+    /// [`FileScanConfig`]: crate::file_scan_config::FileScanConfig
+    fn exact_filter(&self) -> Option<Arc<dyn PhysicalExpr>> {
+        None
+    }
+
+    /// Return the projection that will be applied to the output stream on top
+    /// of [`Self::table_schema`].
+    ///
+    /// Note you can use [`ProjectionExprs::project_schema`] on the table
+    /// schema to get the effective output schema of this source.
     fn projection(&self) -> Option<&ProjectionExprs> {
         None
     }
+
     /// Return execution plan metrics
     fn metrics(&self) -> &ExecutionPlanMetricsSet;
+
     /// String representation of file source such as "csv", "json", "parquet"
     fn file_type(&self) -> &str;
+
     /// Format FileType specific information
     fn fmt_extra(&self, _t: DisplayFormatType, _f: &mut Formatter) -> fmt::Result {
         Ok(())
@@ -135,6 +202,19 @@ pub trait FileSource: Send + Sync {
     }
 
     /// Try to push down filters into this FileSource.
+    ///
+    /// `filters` must be in terms of the unprojected table schema (file schema
+    /// plus partition columns), before any projection is applied.
+    ///
+    /// Any filters that this FileSource chooses to evaluate itself should be
+    /// returned as `PushedDown::Yes` in the result, along with a FileSource
+    /// instance that incorporates those filters. Such filters are logically
+    /// applied "during" the file scan, meaning they may refer to columns not
+    /// included in the final output projection.
+    ///
+    /// Filters that cannot be pushed down should be marked as `PushedDown::No`,
+    /// and will be evaluated by an execution plan after the file source.
+    ///
     /// See [`ExecutionPlan::handle_child_pushdown_result`] for more details.
     ///
     /// [`ExecutionPlan::handle_child_pushdown_result`]: datafusion_physical_plan::ExecutionPlan::handle_child_pushdown_result
@@ -220,7 +300,20 @@ pub trait FileSource: Send + Sync {
         Ok(SortOrderPushdownResult::Unsupported)
     }
 
-    /// Try to push down a projection into a this FileSource.
+    /// Reorder files in the shared work queue to optimize query performance.
+    ///
+    /// For example, TopK queries benefit from reading files with the best
+    /// statistics first, so the dynamic filter threshold tightens quickly.
+    ///
+    /// The default implementation returns files unchanged (no reordering).
+    fn reorder_files(
+        &self,
+        files: Vec<crate::PartitionedFile>,
+    ) -> Vec<crate::PartitionedFile> {
+        files
+    }
+
+    /// Try to push down a projection into this FileSource.
     ///
     /// `FileSource` implementations that support projection pushdown should
     /// override this method and return a new `FileSource` instance with the
@@ -252,10 +345,12 @@ pub trait FileSource: Send + Sync {
     /// Deprecated: Set optional schema adapter factory.
     ///
     /// `SchemaAdapterFactory` has been removed. Use `PhysicalExprAdapterFactory` instead.
-    /// See `upgrading.md` for more details.
+    /// See the [52.0.0 upgrade guide] for more details.
+    ///
+    /// [52.0.0 upgrade guide]: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed
     #[deprecated(
         since = "53.0.0",
-        note = "SchemaAdapterFactory has been removed. Use PhysicalExprAdapterFactory instead. See upgrading.md for more details."
+        note = "SchemaAdapterFactory has been removed. Use PhysicalExprAdapterFactory instead. See the 52.0.0 upgrade guide for more details: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed"
     )]
     #[expect(deprecated)]
     fn with_schema_adapter_factory(
@@ -263,20 +358,72 @@ pub trait FileSource: Send + Sync {
         _factory: Arc<dyn SchemaAdapterFactory>,
     ) -> Result<Arc<dyn FileSource>> {
         not_impl_err!(
-            "SchemaAdapterFactory has been removed. Use PhysicalExprAdapterFactory instead. See upgrading.md for more details."
+            "SchemaAdapterFactory has been removed. Use PhysicalExprAdapterFactory instead. See the 52.0.0 upgrade guide for more details: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed"
         )
     }
 
     /// Deprecated: Returns the current schema adapter factory if set.
     ///
     /// `SchemaAdapterFactory` has been removed. Use `PhysicalExprAdapterFactory` instead.
-    /// See `upgrading.md` for more details.
+    /// See the [52.0.0 upgrade guide] for more details.
+    ///
+    /// [52.0.0 upgrade guide]: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed
     #[deprecated(
         since = "53.0.0",
-        note = "SchemaAdapterFactory has been removed. Use PhysicalExprAdapterFactory instead. See upgrading.md for more details."
+        note = "SchemaAdapterFactory has been removed. Use PhysicalExprAdapterFactory instead. See the 52.0.0 upgrade guide for more details: https://datafusion.apache.org/versions/52.0.0/library-user-guide/upgrading.html#schemaadapter-and-schemaadapterfactory-completely-removed"
     )]
     #[expect(deprecated)]
     fn schema_adapter_factory(&self) -> Option<Arc<dyn SchemaAdapterFactory>> {
         None
+    }
+
+    /// Apply a function to all physical expressions used by this file source.
+    ///
+    /// This includes:
+    /// - Filter predicates (which may contain dynamic filters)
+    /// - Projection expressions
+    ///
+    /// The function `f` should be called once per expression unless the function returns
+    /// [`TreeNodeRecursion::Stop`] to stop iteration.
+    ///
+    /// See [`ExecutionPlan::apply_expressions`] for more details and implementation examples.
+    ///
+    /// [`ExecutionPlan::apply_expressions`]: datafusion_physical_plan::ExecutionPlan::apply_expressions
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion>;
+
+    /// Serialize the format-specific part of this file source into a
+    /// [`FileSourceNode`], if it knows how. The shared [`FileScanConfig`]
+    /// encodes the format-agnostic base alongside it.
+    ///
+    /// A file source defined outside DataFusion returns the `extension` arm, which
+    /// carries a name and an opaque payload.
+    /// Implement [`ExtensionFileSourceFromProto`] and register it so that the
+    /// decoding session can rebuild the file source from that payload.
+    ///
+    /// The default returns `Ok(None)`. The caller then encodes the whole
+    /// [`DataSourceExec`](crate::source::DataSourceExec) with its extension codec.
+    ///
+    /// [`FileSourceNode`]: datafusion_proto_models::protobuf::FileSourceNode
+    #[cfg(feature = "proto")]
+    fn try_to_proto_file_source(
+        &self,
+        _ctx: &datafusion_physical_plan::proto::ExecutionPlanEncodeCtx<'_>,
+    ) -> Result<Option<datafusion_proto_models::protobuf::FileSourceNode>> {
+        Ok(None)
+    }
+}
+
+impl dyn FileSource {
+    /// Returns `true` if this source is of type `T`.
+    pub fn is<T: FileSource>(&self) -> bool {
+        (self as &dyn Any).is::<T>()
+    }
+
+    /// Attempts to downcast this source to a concrete type `T`.
+    pub fn downcast_ref<T: FileSource>(&self) -> Option<&T> {
+        (self as &dyn Any).downcast_ref()
     }
 }

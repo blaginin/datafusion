@@ -1,25 +1,18 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! The [SanityCheckPlan] rule ensures that a given plan can
 //! accommodate its infinite sources, if there are any. It will reject
 //! non-runnable query plans that use pipeline-breaking operators on
 //! infinite input(s). In addition, it will check if all order and
 //! distribution requirements of a plan are satisfied by its children.
+//!
+//! The physical planner runs the same check on the final plan of every query,
+//! after all physical optimizer rules, including rules appended by the user.
+//! The rule is therefore not part of the default rule list and is deprecated.
+//! Code that drives optimizer rules directly can call
+//! [`check_plan_tree_sanity`] on the final plan.
 
 use std::sync::Arc;
 
@@ -28,11 +21,16 @@ use datafusion_physical_plan::ExecutionPlan;
 
 use datafusion_common::config::{ConfigOptions, OptimizerOptions};
 use datafusion_common::plan_err;
-use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
+use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_physical_expr::intervals::utils::{check_support, is_datatype_supported};
-use datafusion_physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion_physical_plan::aggregates::AggregateExec;
+use datafusion_physical_plan::execution_plan::{
+    Boundedness, EmissionType, InvariantLevel,
+};
 use datafusion_physical_plan::joins::SymmetricHashJoinExec;
-use datafusion_physical_plan::{ExecutionPlanProperties, get_plan_string};
+use datafusion_physical_plan::{
+    ChildSatisfactionOptions, ExecutionPlanProperties, displayable, get_plan_string,
+};
 
 use crate::PhysicalOptimizerRule;
 use datafusion_physical_expr_common::sort_expr::format_physical_sort_requirement_list;
@@ -43,9 +41,14 @@ use itertools::izip;
 ///    are not satisfied by their children.
 /// 2. Plans that use pipeline-breaking operators on infinite input(s),
 ///    it is impossible to execute such queries (they will never generate output nor finish)
+#[deprecated(
+    since = "56.0.0",
+    note = "The physical planner checks the final plan after all rules. To check a plan outside the planner, use `check_plan_tree_sanity`"
+)]
 #[derive(Default, Debug)]
 pub struct SanityCheckPlan {}
 
+#[expect(deprecated)]
 impl SanityCheckPlan {
     #[expect(missing_docs)]
     pub fn new() -> Self {
@@ -53,14 +56,15 @@ impl SanityCheckPlan {
     }
 }
 
+#[expect(deprecated)]
 impl PhysicalOptimizerRule for SanityCheckPlan {
     fn optimize(
         &self,
         plan: Arc<dyn ExecutionPlan>,
         config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        plan.transform_up(|p| check_plan_sanity(p, &config.optimizer))
-            .data()
+        check_plan_sanity_recursive(&plan, &config.optimizer)?;
+        Ok(plan)
     }
 
     fn name(&self) -> &str {
@@ -72,13 +76,47 @@ impl PhysicalOptimizerRule for SanityCheckPlan {
     }
 }
 
+/// Checks every node of `plan` with [`check_plan_sanity`], children first.
+pub fn check_plan_tree_sanity(
+    plan: &Arc<dyn ExecutionPlan>,
+    optimizer_options: &OptimizerOptions,
+) -> Result<()> {
+    check_plan_sanity_recursive(plan, optimizer_options).map(|_| ())
+}
+
+/// Returns whether every node of `plan` has its order and distribution
+/// requirements satisfied by its children, as checked by
+/// [`check_input_requirements`].
+pub fn input_requirements_hold(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    let mut hold = true;
+    let _ = plan.apply(|node| {
+        if check_input_requirements(node).is_err() {
+            hold = false;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    hold
+}
+
+/// Bottom-up (post-order) read-only traversal that checks plan sanity.
+#[cfg_attr(feature = "recursive_protection", recursive::recursive)]
+fn check_plan_sanity_recursive(
+    plan: &Arc<dyn ExecutionPlan>,
+    optimizer_options: &OptimizerOptions,
+) -> Result<TreeNodeRecursion> {
+    plan.apply_children(|child| check_plan_sanity_recursive(child, optimizer_options))?;
+    check_plan_sanity(plan, optimizer_options)?;
+    Ok(TreeNodeRecursion::Continue)
+}
+
 /// This function propagates finiteness information and rejects any plan with
 /// pipeline-breaking operators acting on infinite inputs.
 pub fn check_finiteness_requirements(
-    input: Arc<dyn ExecutionPlan>,
+    input: &dyn ExecutionPlan,
     optimizer_options: &OptimizerOptions,
-) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
-    if let Some(exec) = input.as_any().downcast_ref::<SymmetricHashJoinExec>()
+) -> Result<()> {
+    if let Some(exec) = input.downcast_ref::<SymmetricHashJoinExec>()
         && !(optimizer_options.allow_symmetric_joins_without_pruning
             || (exec.check_if_order_information_available()? && is_prunable(exec)))
     {
@@ -97,11 +135,11 @@ pub fn check_finiteness_requirements(
         && input.pipeline_behavior() == EmissionType::Final)
     {
         plan_err!(
-            "Cannot execute pipeline breaking queries, operator: {:?}",
-            input
+            "Cannot execute pipeline breaking queries, operator: {}",
+            displayable(input).one_line().to_string().trim_end()
         )
     } else {
-        Ok(Transformed::no(input))
+        Ok(())
     }
 }
 
@@ -126,21 +164,31 @@ fn is_prunable(join: &SymmetricHashJoinExec) -> bool {
 /// Ensures that the plan is pipeline friendly and the order and
 /// distribution requirements from its children are satisfied.
 pub fn check_plan_sanity(
-    plan: Arc<dyn ExecutionPlan>,
+    plan: &Arc<dyn ExecutionPlan>,
     optimizer_options: &OptimizerOptions,
-) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
-    check_finiteness_requirements(Arc::clone(&plan), optimizer_options)?;
+) -> Result<()> {
+    check_finiteness_requirements(plan.as_ref(), optimizer_options)?;
+    check_input_requirements(plan)?;
+    plan.check_invariants(InvariantLevel::Executable)?;
+
+    Ok(())
+}
+
+/// Checks that the order and distribution requirements of `plan` are
+/// satisfied by its children.
+pub fn check_input_requirements(plan: &Arc<dyn ExecutionPlan>) -> Result<()> {
+    let input_distributions = plan.input_distribution_requirements();
 
     for ((idx, child), sort_req, dist_req) in izip!(
         plan.children().into_iter().enumerate(),
         plan.required_input_ordering(),
-        plan.required_input_distribution(),
+        input_distributions.per_child_distributions(),
     ) {
         let child_eq_props = child.equivalence_properties();
         if let Some(sort_req) = sort_req {
             let sort_req = sort_req.into_single();
             if !child_eq_props.ordering_satisfy_requirement(sort_req.clone())? {
-                let plan_str = get_plan_string(&plan);
+                let plan_str = get_plan_string(plan);
                 return plan_err!(
                     "Plan: {:?} does not satisfy order requirements: {}. Child-{} order: {}",
                     plan_str,
@@ -151,12 +199,18 @@ pub fn check_plan_sanity(
             }
         }
 
-        if !child
-            .output_partitioning()
-            .satisfaction(&dist_req, child_eq_props, true)
-            .is_satisfied()
-        {
-            let plan_str = get_plan_string(&plan);
+        let distribution_satisfaction = input_distributions.child_satisfaction(
+            idx,
+            child.as_ref(),
+            ChildSatisfactionOptions::new().with_allow_subset(true),
+        )?;
+        let accepts_partition_local_groups = plan
+            .downcast_ref::<AggregateExec>()
+            .is_some_and(|aggregate| {
+                aggregate.input_keeps_groups_local(child.as_ref(), true)
+            });
+        if !distribution_satisfaction.is_satisfied() && !accepts_partition_local_groups {
+            let plan_str = get_plan_string(plan);
             return plan_err!(
                 "Plan: {:?} does not satisfy distribution requirements: {}. Child-{} output partitioning: {}",
                 plan_str,
@@ -167,7 +221,7 @@ pub fn check_plan_sanity(
         }
     }
 
-    Ok(Transformed::no(plan))
+    Ok(())
 }
 
 // See tests in datafusion/core/tests/physical_optimizer

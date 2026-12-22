@@ -1,39 +1,22 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
-
-extern crate arrow;
-#[macro_use]
-extern crate criterion;
-extern crate datafusion;
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 mod data_utils;
 
-use crate::criterion::Criterion;
 use arrow::array::PrimitiveArray;
 use arrow::array::{ArrayRef, RecordBatch};
 use arrow::datatypes::ArrowNativeTypeOp;
 use arrow::datatypes::ArrowPrimitiveType;
 use arrow::datatypes::{DataType, Field, Fields, Schema};
 use criterion::Bencher;
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use datafusion::datasource::MemTable;
 use datafusion::execution::context::SessionContext;
 use datafusion_common::{ScalarValue, config::Dialect};
 use datafusion_expr::col;
 use rand_distr::num_traits::NumCast;
+use std::fmt::Write as _;
 use std::hint::black_box;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -46,9 +29,35 @@ const BENCHMARKS_PATH_1: &str = "../../benchmarks/";
 const BENCHMARKS_PATH_2: &str = "./benchmarks/";
 const CLICKBENCH_DATA_PATH: &str = "data/hits_partitioned/";
 
-/// Create a logical plan from the specified sql
+/// Create a logical plan from the specified sql (parse + SQL planning only, NO analysis or optimization)
 fn logical_plan(ctx: &SessionContext, rt: &Runtime, sql: &str) {
     black_box(rt.block_on(ctx.sql(sql)).unwrap());
+}
+
+/// Parse SQL and run the analyzer to get an analyzed (but unoptimized) LogicalPlan.
+/// This is the input to the optimizer.
+fn analyzed_plan(
+    ctx: &SessionContext,
+    rt: &Runtime,
+    sql: &str,
+) -> datafusion_expr::LogicalPlan {
+    let state = ctx.state();
+    let plan = rt.block_on(state.create_logical_plan(sql)).unwrap();
+    state
+        .analyzer()
+        .execute_and_check(plan, state.config().options(), |_, _| {})
+        .unwrap()
+}
+
+/// Run ONLY the optimizer on a pre-analyzed plan. Measures optimizer cost in isolation.
+fn optimize_plan(ctx: &SessionContext, plan: &datafusion_expr::LogicalPlan) {
+    let state = ctx.state();
+    black_box(
+        state
+            .optimizer()
+            .optimize(plan.clone(), &state, |_, _| {})
+            .unwrap(),
+    );
 }
 
 /// Create a physical ExecutionPlan (by way of logical plan)
@@ -61,6 +70,55 @@ fn physical_plan(ctx: &SessionContext, rt: &Runtime, sql: &str) {
             .await
             .unwrap()
     }));
+}
+
+/// Read the `q{N}.sql` query files from `dir`, in ascending numeric order.
+///
+/// The files are discovered by listing the directory rather than by walking a
+/// hardcoded range, so newly added queries are picked up without changing this
+/// code. Entries that do not match `q{N}.sql` (such as the `sorted_data`
+/// directory alongside the ClickBench queries) are ignored.
+///
+/// Panics if `dir` contains no queries, or if the numbering is not contiguous
+/// starting at `q0.sql`. A gap almost certainly means a query file was lost, and
+/// silently benchmarking a subset would hide that.
+fn read_numbered_queries(dir: &str) -> Vec<String> {
+    let entries = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("Failed to read query directory '{dir}': {e}"));
+
+    let mut numbers = entries
+        .map(|entry| {
+            entry.unwrap_or_else(|e| panic!("Failed to read entry in '{dir}': {e}"))
+        })
+        .filter_map(|entry| {
+            let file_name = entry.file_name();
+            let stem = file_name
+                .to_str()?
+                .strip_prefix('q')?
+                .strip_suffix(".sql")?;
+            stem.parse::<usize>().ok()
+        })
+        .collect::<Vec<_>>();
+    numbers.sort_unstable();
+
+    assert!(
+        !numbers.is_empty(),
+        "No `q{{N}}.sql` query files found in '{dir}'"
+    );
+    assert_eq!(
+        numbers,
+        (0..numbers.len()).collect::<Vec<_>>(),
+        "Query files in '{dir}' are not numbered contiguously from q0.sql"
+    );
+
+    numbers
+        .into_iter()
+        .map(|q| {
+            let path = format!("{dir}q{q}.sql");
+            std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("Failed to read query file '{path}': {e}"))
+        })
+        .collect()
 }
 
 /// Create schema with the specified number of columns
@@ -112,30 +170,32 @@ fn create_context() -> SessionContext {
 
 /// Register the table definitions as a MemTable with the context and return the
 /// context
-#[expect(clippy::needless_pass_by_value)]
 fn register_defs(ctx: SessionContext, defs: Vec<TableDef>) -> SessionContext {
-    defs.iter().for_each(|TableDef { name, schema }| {
+    for TableDef {
+        name,
+        schema,
+        constraints,
+    } in defs
+    {
         ctx.register_table(
-            name,
-            Arc::new(MemTable::try_new(Arc::new(schema.clone()), vec![vec![]]).unwrap()),
+            &name,
+            Arc::new(
+                MemTable::try_new(Arc::new(schema), vec![vec![]])
+                    .unwrap()
+                    .with_constraints(constraints),
+            ),
         )
         .unwrap();
-    });
+    }
     ctx
 }
 
-fn register_clickbench_hits_table(rt: &Runtime) -> SessionContext {
+fn register_clickbench_hits_table(rt: &Runtime, path: &str) -> SessionContext {
     let ctx = SessionContext::new();
 
     // use an external table for clickbench benchmarks
-    let path =
-        if PathBuf::from(format!("{BENCHMARKS_PATH_1}{CLICKBENCH_DATA_PATH}")).exists() {
-            format!("{BENCHMARKS_PATH_1}{CLICKBENCH_DATA_PATH}")
-        } else {
-            format!("{BENCHMARKS_PATH_2}{CLICKBENCH_DATA_PATH}")
-        };
-
-    let sql = format!("CREATE EXTERNAL TABLE hits STORED AS PARQUET LOCATION '{path}'");
+    let sql =
+        format!("CREATE EXTERNAL TABLE hits_raw STORED AS PARQUET LOCATION '{path}'");
 
     // ClickBench partitioned dataset was written by an ancient version of pyarrow that
     // that wrote strings with the wrong logical type. To read it correctly, we must
@@ -143,6 +203,17 @@ fn register_clickbench_hits_table(rt: &Runtime) -> SessionContext {
     rt.block_on(ctx.sql("SET datafusion.execution.parquet.binary_as_string  = true;"))
         .unwrap();
     rt.block_on(ctx.sql(&sql)).unwrap();
+
+    // ClickBench stores EventDate as UInt16 (days since 1970-01-01). Create a view
+    // that exposes it as SQL DATE so that queries comparing it with date literals
+    // (e.g. "EventDate >= '2013-07-01'") work correctly during planning.
+    rt.block_on(ctx.sql(
+        "CREATE VIEW hits AS \
+         SELECT * EXCEPT (\"EventDate\"), \
+                CAST(CAST(\"EventDate\" AS INTEGER) AS DATE) AS \"EventDate\" \
+         FROM hits_raw",
+    ))
+    .unwrap();
 
     let count =
         rt.block_on(async { ctx.table("hits").await.unwrap().count().await.unwrap() });
@@ -249,28 +320,61 @@ fn union_orderby_query(n: usize) -> String {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        query.push_str(&format!("(SELECT {select_list} FROM t ORDER BY c{i})"));
+        write!(query, "(SELECT {select_list} FROM t ORDER BY c{i})").ok();
     }
-    query.push_str(&format!(
+    write!(
+        query,
         "\nORDER BY {}",
         (0..n)
             .map(|i| format!("c{i}"))
             .collect::<Vec<_>>()
             .join(", ")
-    ));
+    )
+    .ok();
     query
 }
 
-fn criterion_benchmark(c: &mut Criterion) {
-    // verify that we can load the clickbench data prior to running the benchmark
-    if !PathBuf::from(format!("{BENCHMARKS_PATH_1}{CLICKBENCH_DATA_PATH}")).exists()
-        && !PathBuf::from(format!("{BENCHMARKS_PATH_2}{CLICKBENCH_DATA_PATH}")).exists()
-    {
-        panic!(
-            "benchmarks/data/hits_partitioned/ could not be loaded. Please run \
-         'benchmarks/bench.sh data clickbench_partitioned' prior to running this benchmark"
-        )
+/// `levels` nested projections over `t1`, each computing `width` expressions
+/// from the layer below, with the outermost query selecting `outer_columns`.
+fn wide_projection_stack_query(
+    levels: usize,
+    width: usize,
+    outer_columns: usize,
+) -> String {
+    let mut query = "t1".to_string();
+    let mut input_prefix = "a";
+    for level in 0..levels {
+        let prefix = if level % 2 == 0 { "p" } else { "q" };
+        let exprs: Vec<String> = (0..width)
+            .map(|i| format!("{input_prefix}{i} + {input_prefix}{i} AS {prefix}{i}"))
+            .collect();
+        query = format!("(SELECT {} FROM {query}) AS s{level}", exprs.join(", "));
+        input_prefix = prefix;
     }
+    let columns: Vec<String> = (0..outer_columns)
+        .map(|i| format!("{input_prefix}{i}"))
+        .collect();
+    format!("SELECT {} FROM {query}", columns.join(", "))
+}
+
+fn criterion_benchmark(c: &mut Criterion) {
+    // CI uses the small checked-in fixture; performance runs use the full dataset.
+    let clickbench_data_path =
+        std::env::var("CLICKBENCH_DATA_PATH").unwrap_or_else(|_| {
+            let path = format!("{BENCHMARKS_PATH_1}{CLICKBENCH_DATA_PATH}");
+            if PathBuf::from(&path).exists() {
+                path
+            } else {
+                format!("{BENCHMARKS_PATH_2}{CLICKBENCH_DATA_PATH}")
+            }
+        });
+    // verify that we can load the clickbench data prior to running the benchmark
+    assert!(
+        PathBuf::from(&clickbench_data_path).exists(),
+        "{clickbench_data_path} could not be loaded. Please run \
+         'benchmarks/bench.sh data clickbench_partitioned' prior to running this benchmark \
+         or set CLICKBENCH_DATA_PATH to an existing dataset"
+    );
 
     let ctx = create_context();
     let rt = Runtime::new().unwrap();
@@ -353,9 +457,10 @@ fn criterion_benchmark(c: &mut Criterion) {
             |b| {
                 let source = format!(
                     "SELECT 1 AS n{}",
-                    (0..partitioning_columns)
-                        .map(|i| format!(", {i} AS c{i}"))
-                        .collect::<String>()
+                    (0..partitioning_columns).fold(String::new(), |mut acc, i| {
+                        write!(acc, ", {i} AS c{i}").ok();
+                        acc
+                    })
                 );
                 let window = format!(
                     "SUM(n) OVER (PARTITION BY {}) AS sum_n",
@@ -591,22 +696,15 @@ fn criterion_benchmark(c: &mut Criterion) {
     // });
 
     // -- clickbench --
-    let clickbench_queries = (0..=42)
-        .map(|q| {
-            std::fs::read_to_string(format!(
-                "{benchmarks_path}queries/clickbench/queries/q{q}.sql"
-            ))
-            .unwrap()
-        })
-        .chain((0..=7).map(|q| {
-            std::fs::read_to_string(format!(
-                "{benchmarks_path}queries/clickbench/extended/q{q}.sql"
-            ))
-            .unwrap()
-        }))
-        .collect::<Vec<_>>();
+    let clickbench_queries =
+        read_numbered_queries(&format!("{benchmarks_path}queries/clickbench/queries/"))
+            .into_iter()
+            .chain(read_numbered_queries(&format!(
+                "{benchmarks_path}queries/clickbench/extended/"
+            )))
+            .collect::<Vec<_>>();
 
-    let clickbench_ctx = register_clickbench_hits_table(&rt);
+    let clickbench_ctx = register_clickbench_hits_table(&rt, &clickbench_data_path);
 
     // for (i, sql) in clickbench_queries.iter().enumerate() {
     //     c.bench_function(&format!("logical_plan_clickbench_q{}", i + 1), |b| {
@@ -639,6 +737,664 @@ fn criterion_benchmark(c: &mut Criterion) {
     c.bench_function("with_param_values_many_columns", |b| {
         benchmark_with_param_values_many_columns(&ctx, &rt, b);
     });
+
+    // ==========================================================================
+    // Logical planning benchmarks (parse + SQL-to-logical-plan only)
+    // These stress SQL planning across varying plan sizes, expression counts,
+    // and query shapes; see the `optimizer_*` section below for logical
+    // optimizer benchmarks.
+    // ==========================================================================
+
+    // --- Deep join trees (many plan nodes, few expressions) ---
+    // Each join adds ~3 nodes (Join, TableScan, CrossJoin/Filter).
+
+    // Register additional tables for join benchmarks
+    for i in 3..=16 {
+        ctx.register_table(format!("j{i}"), create_table_provider("x", 10))
+            .unwrap();
+    }
+
+    c.bench_function("logical_join_chain_4", |b| {
+        b.iter(|| {
+            logical_plan(
+                &ctx,
+                &rt,
+                "SELECT j3.x0 FROM j3 \
+                 JOIN j4 ON j3.x0 = j4.x0 \
+                 JOIN j5 ON j4.x0 = j5.x0 \
+                 JOIN j6 ON j5.x0 = j6.x0",
+            )
+        })
+    });
+
+    c.bench_function("logical_join_chain_8", |b| {
+        b.iter(|| {
+            logical_plan(
+                &ctx,
+                &rt,
+                "SELECT j3.x0 FROM j3 \
+                 JOIN j4 ON j3.x0 = j4.x0 \
+                 JOIN j5 ON j4.x0 = j5.x0 \
+                 JOIN j6 ON j5.x0 = j6.x0 \
+                 JOIN j7 ON j6.x0 = j7.x0 \
+                 JOIN j8 ON j7.x0 = j8.x0 \
+                 JOIN j9 ON j8.x0 = j9.x0 \
+                 JOIN j10 ON j9.x0 = j10.x0",
+            )
+        })
+    });
+
+    c.bench_function("logical_join_chain_16", |b| {
+        b.iter(|| {
+            logical_plan(
+                &ctx,
+                &rt,
+                "SELECT j3.x0 FROM j3 \
+                 JOIN j4 ON j3.x0 = j4.x0 \
+                 JOIN j5 ON j4.x0 = j5.x0 \
+                 JOIN j6 ON j5.x0 = j6.x0 \
+                 JOIN j7 ON j6.x0 = j7.x0 \
+                 JOIN j8 ON j7.x0 = j8.x0 \
+                 JOIN j9 ON j8.x0 = j9.x0 \
+                 JOIN j10 ON j9.x0 = j10.x0 \
+                 JOIN j11 ON j10.x0 = j11.x0 \
+                 JOIN j12 ON j11.x0 = j12.x0 \
+                 JOIN j13 ON j12.x0 = j13.x0 \
+                 JOIN j14 ON j13.x0 = j14.x0 \
+                 JOIN j15 ON j14.x0 = j15.x0 \
+                 JOIN j16 ON j15.x0 = j16.x0 \
+                 JOIN j3 AS j3b ON j16.x0 = j3b.x0 \
+                 JOIN j4 AS j4b ON j3b.x0 = j4b.x0",
+            )
+        })
+    });
+
+    // --- Wide expressions (few plan nodes, many expressions) ---
+
+    // Many WHERE clauses (filter expressions)
+    {
+        let predicates: Vec<String> = (0..50).map(|i| format!("a{i} > 0")).collect();
+        let query = format!("SELECT a0 FROM t1 WHERE {}", predicates.join(" AND "));
+        c.bench_function("logical_wide_filter_50_predicates", |b| {
+            b.iter(|| logical_plan(&ctx, &rt, &query))
+        });
+    }
+
+    {
+        let predicates: Vec<String> = (0..200).map(|i| format!("a{i} > 0")).collect();
+        let query = format!("SELECT a0 FROM t1 WHERE {}", predicates.join(" AND "));
+        c.bench_function("logical_wide_filter_200_predicates", |b| {
+            b.iter(|| logical_plan(&ctx, &rt, &query))
+        });
+    }
+
+    // Many aggregate expressions
+    {
+        let aggs: Vec<String> =
+            (0..50).map(|i| format!("SUM(a{i}), AVG(a{i})")).collect();
+        let query = format!("SELECT {} FROM t1", aggs.join(", "));
+        c.bench_function("logical_wide_aggregate_100_exprs", |b| {
+            b.iter(|| logical_plan(&ctx, &rt, &query))
+        });
+    }
+
+    {
+        let aggs: Vec<String> = (0..1000).map(|i| format!("SUM(d{i})")).collect();
+        let query = format!("SELECT {} FROM t1000", aggs.join(", "));
+        c.bench_function("logical_wide_aggregate_1000_exprs", |b| {
+            b.iter(|| logical_plan(&ctx, &rt, &query))
+        });
+    }
+
+    // Many CASE WHEN expressions (complex expressions)
+    {
+        let cases: Vec<String> = (0..50)
+            .map(|i| {
+                format!("CASE WHEN a{i} > 0 THEN a{i} * 2 ELSE a{i} + 1 END AS r{i}")
+            })
+            .collect();
+        let query = format!("SELECT {} FROM t1", cases.join(", "));
+        c.bench_function("logical_wide_case_50_exprs", |b| {
+            b.iter(|| logical_plan(&ctx, &rt, &query))
+        });
+    }
+
+    // Nested SELECT statements that each name every column of the one below.
+    // `{depth}_levels` counts the wrappers around the base query over `t700`,
+    // so `8_levels` plans nine SELECT statements.
+    {
+        let named_columns = |qualifier: &str, width: usize| {
+            (0..width)
+                .map(|i| format!("{qualifier}.c{i} AS c{i}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let nested_query = |depth: usize, projection: &dyn Fn(&str) -> String| {
+            let mut query = format!("SELECT {} FROM t700", projection("t700"));
+            for level in 0..depth {
+                query = format!(
+                    "SELECT {} FROM ({query}) l{level}",
+                    projection(&format!("l{level}"))
+                );
+            }
+            query
+        };
+        for (width, depth) in [(100, 1), (100, 8), (700, 1), (700, 8)] {
+            let query = nested_query(depth, &|qualifier| named_columns(qualifier, width));
+            c.bench_function(
+                &format!("logical_nested_select_{width}_columns_{depth}_levels"),
+                |b| b.iter(|| logical_plan(&ctx, &rt, &query)),
+            );
+        }
+        // Controls for the cases above: the same nesting through qualified
+        // wildcards, whose projections need no USING-column lookup (#26313).
+        // Compare each case with itself across revisions, not with the named
+        // cases, which also differ in parsing and other planning costs.
+        for depth in [1, 8] {
+            let query = nested_query(depth, &|qualifier| format!("{qualifier}.*"));
+            c.bench_function(
+                &format!("logical_nested_qualified_wildcard_700_columns_{depth}_levels"),
+                |b| b.iter(|| logical_plan(&ctx, &rt, &query)),
+            );
+        }
+    }
+
+    // --- Mixed: deep plan + wide expressions ---
+
+    c.bench_function("logical_join_4_with_agg_and_filter", |b| {
+        b.iter(|| {
+            logical_plan(
+                &ctx,
+                &rt,
+                "SELECT j3.x0, SUM(j4.x1), AVG(j5.x2), COUNT(j6.x3), \
+                        MIN(j3.x4), MAX(j4.x5) \
+                 FROM j3 \
+                 JOIN j4 ON j3.x0 = j4.x0 \
+                 JOIN j5 ON j4.x0 = j5.x0 \
+                 JOIN j6 ON j5.x0 = j6.x0 \
+                 WHERE j3.x1 > 0 AND j4.x2 < 100 AND j5.x3 != j6.x4 \
+                 GROUP BY j3.x0 \
+                 HAVING SUM(j4.x1) > 10 \
+                 ORDER BY j3.x0",
+            )
+        })
+    });
+
+    c.bench_function("logical_join_8_with_agg_sort_limit", |b| {
+        b.iter(|| {
+            logical_plan(
+                &ctx,
+                &rt,
+                "SELECT j3.x0, j4.x1, j5.x2, \
+                        SUM(j6.x3), AVG(j7.x4), COUNT(j8.x5), \
+                        MIN(j9.x6), MAX(j10.x7) \
+                 FROM j3 \
+                 JOIN j4 ON j3.x0 = j4.x0 \
+                 JOIN j5 ON j4.x0 = j5.x0 \
+                 JOIN j6 ON j5.x0 = j6.x0 \
+                 JOIN j7 ON j6.x0 = j7.x0 \
+                 JOIN j8 ON j7.x0 = j8.x0 \
+                 JOIN j9 ON j8.x0 = j9.x0 \
+                 JOIN j10 ON j9.x0 = j10.x0 \
+                 WHERE j3.x1 > 0 AND j5.x2 < 100 \
+                 GROUP BY j3.x0, j4.x1, j5.x2 \
+                 ORDER BY j3.x0 DESC \
+                 LIMIT 100",
+            )
+        })
+    });
+
+    // --- Subqueries ---
+
+    c.bench_function("logical_correlated_subquery_exists", |b| {
+        b.iter(|| {
+            logical_plan(
+                &ctx,
+                &rt,
+                "SELECT a0, a1 FROM t1 \
+                 WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.b0 = t1.a0)",
+            )
+        })
+    });
+
+    c.bench_function("logical_correlated_subquery_in", |b| {
+        b.iter(|| {
+            logical_plan(
+                &ctx,
+                &rt,
+                "SELECT a0, a1 FROM t1 \
+                 WHERE a0 IN (SELECT b0 FROM t2 WHERE t2.b1 = t1.a1)",
+            )
+        })
+    });
+
+    c.bench_function("logical_scalar_subquery", |b| {
+        b.iter(|| {
+            logical_plan(
+                &ctx,
+                &rt,
+                "SELECT a0, (SELECT MAX(b1) FROM t2 WHERE t2.b0 = t1.a0) AS max_b \
+                 FROM t1",
+            )
+        })
+    });
+
+    c.bench_function("logical_multiple_subqueries", |b| {
+        b.iter(|| {
+            logical_plan(
+                &ctx,
+                &rt,
+                "SELECT a0, a1 FROM t1 \
+                 WHERE a0 IN (SELECT b0 FROM t2 WHERE b1 > 0) \
+                   AND EXISTS (SELECT 1 FROM t2 WHERE t2.b0 = t1.a0 AND t2.b1 < 100) \
+                   AND a1 > (SELECT AVG(b1) FROM t2)",
+            )
+        })
+    });
+
+    // --- UNION queries ---
+
+    c.bench_function("logical_union_4_branches", |b| {
+        b.iter(|| {
+            logical_plan(
+                &ctx,
+                &rt,
+                "SELECT a0, a1 FROM t1 WHERE a0 > 0 \
+                 UNION ALL SELECT a0, a1 FROM t1 WHERE a0 > 10 \
+                 UNION ALL SELECT a0, a1 FROM t1 WHERE a0 > 20 \
+                 UNION ALL SELECT a0, a1 FROM t1 WHERE a0 > 30",
+            )
+        })
+    });
+
+    c.bench_function("logical_union_8_branches", |b| {
+        b.iter(|| {
+            logical_plan(
+                &ctx,
+                &rt,
+                "SELECT a0, a1 FROM t1 WHERE a0 > 0 \
+                 UNION ALL SELECT a0, a1 FROM t1 WHERE a0 > 10 \
+                 UNION ALL SELECT a0, a1 FROM t1 WHERE a0 > 20 \
+                 UNION ALL SELECT a0, a1 FROM t1 WHERE a0 > 30 \
+                 UNION ALL SELECT a0, a1 FROM t1 WHERE a0 > 40 \
+                 UNION ALL SELECT a0, a1 FROM t1 WHERE a0 > 50 \
+                 UNION ALL SELECT a0, a1 FROM t1 WHERE a0 > 60 \
+                 UNION ALL SELECT a0, a1 FROM t1 WHERE a0 > 70",
+            )
+        })
+    });
+
+    // --- DISTINCT ---
+
+    c.bench_function("logical_distinct_many_columns", |b| {
+        let cols: Vec<String> = (0..50).map(|i| format!("a{i}")).collect();
+        let query = format!("SELECT DISTINCT {} FROM t1", cols.join(", "));
+        b.iter(|| logical_plan(&ctx, &rt, &query))
+    });
+
+    // --- Nested views / CTEs (deeper plan trees) ---
+
+    c.bench_function("logical_nested_cte_4_levels", |b| {
+        b.iter(|| {
+            logical_plan(
+                &ctx,
+                &rt,
+                "WITH \
+                   cte1 AS (SELECT a0, a1, a2 FROM t1 WHERE a0 > 0), \
+                   cte2 AS (SELECT a0, a1 FROM cte1 WHERE a1 > 0), \
+                   cte3 AS (SELECT a0 FROM cte2 WHERE a0 < 100), \
+                   cte4 AS (SELECT a0, COUNT(*) AS cnt FROM cte3 GROUP BY a0) \
+                 SELECT * FROM cte4 ORDER BY a0 LIMIT 10",
+            )
+        })
+    });
+
+    // --- CTE materialization (unmarked, MATERIALIZED, NOT MATERIALIZED) ---
+    // A materialized CTE body is optimized on its own before the rest of the
+    // plan, so these measure that extra planning against inlined CTEs.
+    //
+    // The planner inlines unmarked and `NOT MATERIALIZED` CTEs alike, so their
+    // cases match. They are separate because the unmarked default can change:
+    // PostgreSQL materializes an unmarked CTE that the query reads more than
+    // once. `NOT MATERIALIZED` always inlines, so it stays the inlined baseline.
+    {
+        // sqlparser only parses `[NOT] MATERIALIZED` for the PostgreSQL dialect.
+        let cte_ctx = create_context();
+        rt.block_on(cte_ctx.sql("SET datafusion.sql_parser.dialect = 'PostgreSQL'"))
+            .unwrap();
+
+        let body = "SELECT a0, a1, SUM(a2) AS s FROM t1 WHERE a3 > 0 GROUP BY a0, a1";
+        let two_refs = "SELECT x.a0, x.s, y.s FROM c x JOIN c y ON x.a0 = y.a1";
+        for (name, marker) in [
+            ("unmarked", ""),
+            ("materialized", "MATERIALIZED "),
+            ("not_materialized", "NOT MATERIALIZED "),
+        ] {
+            let query = format!("WITH c AS {marker}({body}) SELECT * FROM c");
+            c.bench_function(&format!("physical_cte_{name}_one_ref"), |b| {
+                b.iter(|| physical_plan(&cte_ctx, &rt, &query))
+            });
+
+            let query = format!("WITH c AS {marker}({body}) {two_refs}");
+            c.bench_function(&format!("physical_cte_{name}_two_refs"), |b| {
+                b.iter(|| physical_plan(&cte_ctx, &rt, &query))
+            });
+
+            // Each CTE reads the previous one twice.
+            let mut query = format!("WITH c0 AS {marker}({body})");
+            for i in 1..6 {
+                let prev = i - 1;
+                write!(
+                    query,
+                    ", c{i} AS {marker}(SELECT x.a0, x.a1, x.s + y.s AS s \
+                     FROM c{prev} x JOIN c{prev} y ON x.a0 = y.a1)"
+                )
+                .unwrap();
+            }
+            query.push_str(" SELECT * FROM c5");
+            c.bench_function(&format!("physical_cte_{name}_chain_6"), |b| {
+                b.iter(|| physical_plan(&cte_ctx, &rt, &query))
+            });
+        }
+
+        // One CTE of each kind, each read twice.
+        let query = format!(
+            "WITH m AS MATERIALIZED ({body}), \
+               n AS NOT MATERIALIZED ({body}), \
+               u AS ({body}) \
+             SELECT m.a0, m.s, n.s, u.s FROM m \
+             JOIN m m2 ON m.a0 = m2.a1 \
+             JOIN n ON m.a0 = n.a0 \
+             JOIN n n2 ON n.a0 = n2.a1 \
+             JOIN u ON m.a0 = u.a0 \
+             JOIN u u2 ON u.a0 = u2.a1"
+        );
+        c.bench_function("physical_cte_mixed", |b| {
+            b.iter(|| physical_plan(&cte_ctx, &rt, &query))
+        });
+    }
+
+    // --- TPC-H logical plans (uncommented from existing code) ---
+    // These test real-world query patterns with moderate plan complexity.
+
+    c.bench_function("logical_plan_tpch_all", |b| {
+        b.iter(|| {
+            for sql in &all_tpch_sql_queries {
+                logical_plan(&tpch_ctx, &rt, sql)
+            }
+        })
+    });
+
+    c.bench_function("logical_plan_tpcds_all", |b| {
+        b.iter(|| {
+            for sql in &all_tpcds_sql_queries {
+                logical_plan(&tpcds_ctx, &rt, sql)
+            }
+        })
+    });
+
+    // ==========================================================================
+    // Optimizer-only benchmarks
+    // These measure ONLY the optimizer, not SQL parsing or analysis.
+    // Plans are pre-parsed and pre-analyzed in setup, then only optimization
+    // is measured in the benchmark loop.
+    // ==========================================================================
+
+    // Simple select (baseline: few nodes, few expressions)
+    {
+        let plan = analyzed_plan(&ctx, &rt, "SELECT c1 FROM t700");
+        c.bench_function("optimizer_select_one_from_700", |b| {
+            b.iter(|| optimize_plan(&ctx, &plan))
+        });
+    }
+
+    // Wide select (many expressions, few nodes)
+    {
+        let plan = analyzed_plan(&ctx, &rt, "SELECT * FROM t1000");
+        c.bench_function("optimizer_select_all_from_1000", |b| {
+            b.iter(|| optimize_plan(&ctx, &plan))
+        });
+    }
+
+    // Deep join chains (many nodes, few expressions)
+    {
+        let plan = analyzed_plan(
+            &ctx,
+            &rt,
+            "SELECT j3.x0 FROM j3 \
+             JOIN j4 ON j3.x0 = j4.x0 \
+             JOIN j5 ON j4.x0 = j5.x0 \
+             JOIN j6 ON j5.x0 = j6.x0",
+        );
+        c.bench_function("optimizer_join_chain_4", |b| {
+            b.iter(|| optimize_plan(&ctx, &plan))
+        });
+    }
+
+    {
+        let plan = analyzed_plan(
+            &ctx,
+            &rt,
+            "SELECT j3.x0 FROM j3 \
+             JOIN j4 ON j3.x0 = j4.x0 \
+             JOIN j5 ON j4.x0 = j5.x0 \
+             JOIN j6 ON j5.x0 = j6.x0 \
+             JOIN j7 ON j6.x0 = j7.x0 \
+             JOIN j8 ON j7.x0 = j8.x0 \
+             JOIN j9 ON j8.x0 = j9.x0 \
+             JOIN j10 ON j9.x0 = j10.x0",
+        );
+        c.bench_function("optimizer_join_chain_8", |b| {
+            b.iter(|| optimize_plan(&ctx, &plan))
+        });
+    }
+
+    // Wide filter (many expressions)
+    {
+        let predicates: Vec<String> = (0..200).map(|i| format!("a{i} > 0")).collect();
+        let query = format!("SELECT a0 FROM t1 WHERE {}", predicates.join(" AND "));
+        let plan = analyzed_plan(&ctx, &rt, &query);
+        c.bench_function("optimizer_wide_filter_200", |b| {
+            b.iter(|| optimize_plan(&ctx, &plan))
+        });
+    }
+
+    // Wide aggregate (many expressions)
+    {
+        let aggs: Vec<String> =
+            (0..50).map(|i| format!("SUM(a{i}), AVG(a{i})")).collect();
+        let query = format!("SELECT {} FROM t1", aggs.join(", "));
+        let plan = analyzed_plan(&ctx, &rt, &query);
+        c.bench_function("optimizer_wide_aggregate_100", |b| {
+            b.iter(|| optimize_plan(&ctx, &plan))
+        });
+    }
+
+    // Wide UNION ALL over distinct tables (one node with many inputs, as in
+    // queries generated over many tables)
+    {
+        let union_branches: Vec<String> = (0..200)
+            .map(|i| {
+                let table = format!("union_input_{i}");
+                ctx.register_table(table.as_str(), create_table_provider("u", 20))
+                    .unwrap();
+                format!("SELECT * FROM {table}")
+            })
+            .collect();
+        for inputs in [50, 200] {
+            let query = union_branches[..inputs].join(" UNION ALL ");
+            let plan = analyzed_plan(&ctx, &rt, &query);
+            c.bench_function(&format!("optimizer_wide_union_all_{inputs}"), |b| {
+                b.iter(|| optimize_plan(&ctx, &plan))
+            });
+        }
+    }
+
+    // Stacked wide projections of computed expressions (many expressions per
+    // node over a wide input, as produced by layered views). Each expression
+    // reads its input column twice so the layers are not merged.
+    for (name, outer_columns) in [
+        ("optimizer_wide_projection_stack_all", 200),
+        ("optimizer_wide_projection_stack_half", 100),
+    ] {
+        let query = wide_projection_stack_query(4, 200, outer_columns);
+        let plan = analyzed_plan(&ctx, &rt, &query);
+        c.bench_function(name, |b| b.iter(|| optimize_plan(&ctx, &plan)));
+    }
+
+    // Subquery (tests decorrelation rules)
+    {
+        let plan = analyzed_plan(
+            &ctx,
+            &rt,
+            "SELECT a0, a1 FROM t1 \
+             WHERE EXISTS (SELECT 1 FROM t2 WHERE t2.b0 = t1.a0)",
+        );
+        c.bench_function("optimizer_correlated_exists", |b| {
+            b.iter(|| optimize_plan(&ctx, &plan))
+        });
+    }
+
+    // Mixed: joins + aggregates + filter
+    {
+        let plan = analyzed_plan(
+            &ctx,
+            &rt,
+            "SELECT j3.x0, SUM(j4.x1), AVG(j5.x2), COUNT(j6.x3), \
+                    MIN(j3.x4), MAX(j4.x5) \
+             FROM j3 \
+             JOIN j4 ON j3.x0 = j4.x0 \
+             JOIN j5 ON j4.x0 = j5.x0 \
+             JOIN j6 ON j5.x0 = j6.x0 \
+             WHERE j3.x1 > 0 AND j4.x2 < 100 AND j5.x3 != j6.x4 \
+             GROUP BY j3.x0 \
+             HAVING SUM(j4.x1) > 10 \
+             ORDER BY j3.x0",
+        );
+        c.bench_function("optimizer_join_4_with_agg_filter", |b| {
+            b.iter(|| optimize_plan(&ctx, &plan))
+        });
+    }
+
+    // TPC-H all queries (optimizer only)
+    {
+        let plans: Vec<_> = all_tpch_sql_queries
+            .iter()
+            .map(|sql| analyzed_plan(&tpch_ctx, &rt, sql))
+            .collect();
+        c.bench_function("optimizer_tpch_all", |b| {
+            b.iter(|| {
+                for plan in &plans {
+                    optimize_plan(&tpch_ctx, plan)
+                }
+            })
+        });
+    }
+
+    // TPC-DS all queries (optimizer only)
+    {
+        let plans: Vec<_> = all_tpcds_sql_queries
+            .iter()
+            .map(|sql| analyzed_plan(&tpcds_ctx, &rt, sql))
+            .collect();
+        c.bench_function("optimizer_tpcds_all", |b| {
+            b.iter(|| {
+                for plan in &plans {
+                    optimize_plan(&tpcds_ctx, plan)
+                }
+            })
+        });
+    }
+
+    let mut queries: Vec<(&str, String)> = vec![
+        (
+            "optimizer_unique_calls",
+            "SELECT sqrt(a0), sqrt(a1) FROM t1".into(),
+        ),
+        (
+            "optimizer_projection_field",
+            "SELECT arrow_field(y)['name'] FROM (SELECT abs(a0) AS y FROM t1) AS t"
+                .into(),
+        ),
+    ];
+    for (name, field) in [
+        ("optimizer_cse_scalar_nested", false),
+        ("optimizer_cse_field_nested", true),
+    ] {
+        let mut expr = "sqrt(a0)".to_string();
+        for level in 1..8 {
+            expr = format!("sqrt({expr} + {level})");
+        }
+        let outer = if field {
+            format!("arrow_field({expr})['name']")
+        } else {
+            format!("{expr} + 1")
+        };
+        queries.push((name, format!("SELECT {outer}, sqrt(a0) FROM t1")));
+    }
+    for (name, sql) in queries {
+        let plan = analyzed_plan(&ctx, &rt, &sql);
+        c.bench_function(name, |b| b.iter(|| optimize_plan(&ctx, &plan)));
+    }
+
+    for (name, signature, value, execute_sql) in [
+        ("parameter", "(BIGINT)", "$1", "EXECUTE bench_stmt(5)"),
+        ("literal", "", "5", "EXECUTE bench_stmt"),
+    ] {
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+        let sql = format!(
+            "PREPARE bench_stmt{signature} AS \
+             SELECT value FROM (SELECT id + {value} AS value, unused \
+             FROM (VALUES (7, 100), (31, 200), (83, 300)) AS t(id, unused)) AS t \
+             WHERE value > 12"
+        );
+        let prepare = rt.block_on(state.create_logical_plan(&sql)).unwrap();
+        rt.block_on(ctx.execute_logical_plan(prepare.clone()))
+            .unwrap();
+        let execute = rt
+            .block_on(ctx.state().create_logical_plan(execute_sql))
+            .unwrap();
+        rt.block_on(async {
+            ctx.execute_logical_plan(execute.clone())
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap()
+        });
+
+        c.bench_function(&format!("prepare_{name}"), |b| {
+            // PREPARE mutates the session. Exclude fresh-session setup and teardown.
+            b.iter_batched(
+                || {
+                    (
+                        SessionContext::new_with_state(state.clone()),
+                        prepare.clone(),
+                    )
+                },
+                |(ctx, plan)| {
+                    let df = rt.block_on(ctx.execute_logical_plan(plan)).unwrap();
+                    black_box((ctx, df))
+                },
+                BatchSize::PerIteration,
+            );
+        });
+        c.bench_function(&format!("execute_{name}"), |b| {
+            b.iter_batched(
+                || execute.clone(),
+                |plan| {
+                    black_box(
+                        rt.block_on(ctx.execute_logical_plan(plan))
+                            .unwrap()
+                            .into_optimized_plan()
+                            .unwrap(),
+                    )
+                },
+                BatchSize::SmallInput,
+            );
+        });
+    }
 }
 
 criterion_group!(benches, criterion_benchmark);

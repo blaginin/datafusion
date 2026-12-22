@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Re-exports the [`datafusion_datasource_csv::file_format`] module, and contains tests for it.
 pub use datafusion_datasource_csv::file_format::*;
@@ -45,6 +32,7 @@ mod tests {
     use datafusion_datasource::file_format::FileFormat;
     use datafusion_datasource::write::BatchSerializer;
     use datafusion_expr::{col, lit};
+    use datafusion_physical_plan::statistics::{StatisticsArgs, StatisticsContext};
     use datafusion_physical_plan::{ExecutionPlan, collect};
 
     use arrow::array::{
@@ -65,7 +53,8 @@ mod tests {
     use object_store::path::Path;
     use object_store::{
         Attributes, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload,
-        ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+        ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions,
+        PutPayload, PutResult,
     };
     use regex::Regex;
     use rstest::*;
@@ -104,10 +93,6 @@ mod tests {
             unimplemented!()
         }
 
-        async fn get(&self, location: &Path) -> object_store::Result<GetResult> {
-            self.get_opts(location, GetOptions::default()).await
-        }
-
         async fn get_opts(
             &self,
             location: &Path,
@@ -117,6 +102,8 @@ mod tests {
             let len = bytes.len() as u64;
             let range = 0..len * self.max_iterations;
             let arc = self.iterations_detected.clone();
+            #[expect(clippy::result_large_err)]
+            // closure only ever returns Ok; Err type is never constructed
             let stream = futures::stream::repeat_with(move || {
                 let arc_inner = arc.clone();
                 *arc_inner.lock().unwrap() += 1;
@@ -136,6 +123,7 @@ mod tests {
                 },
                 range: Default::default(),
                 attributes: Attributes::default(),
+                extensions: Default::default(),
             })
         }
 
@@ -144,14 +132,6 @@ mod tests {
             _location: &Path,
             _ranges: &[Range<u64>],
         ) -> object_store::Result<Vec<Bytes>> {
-            unimplemented!()
-        }
-
-        async fn head(&self, _location: &Path) -> object_store::Result<ObjectMeta> {
-            unimplemented!()
-        }
-
-        async fn delete(&self, _location: &Path) -> object_store::Result<()> {
             unimplemented!()
         }
 
@@ -169,15 +149,19 @@ mod tests {
             unimplemented!()
         }
 
-        async fn copy(&self, _from: &Path, _to: &Path) -> object_store::Result<()> {
-            unimplemented!()
-        }
-
-        async fn copy_if_not_exists(
+        async fn copy_opts(
             &self,
             _from: &Path,
             _to: &Path,
+            _options: object_store::CopyOptions,
         ) -> object_store::Result<()> {
+            unimplemented!()
+        }
+
+        fn delete_stream(
+            &self,
+            _locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
             unimplemented!()
         }
     }
@@ -220,9 +204,16 @@ mod tests {
         assert_eq!(tt_batches, 50 /* 100/2 */);
 
         // test metadata
-        assert_eq!(exec.partition_statistics(None)?.num_rows, Precision::Absent);
         assert_eq!(
-            exec.partition_statistics(None)?.total_byte_size,
+            StatisticsContext::new()
+                .compute(exec.as_ref(), &StatisticsArgs::new())?
+                .num_rows,
+            Precision::Absent
+        );
+        assert_eq!(
+            StatisticsContext::new()
+                .compute(exec.as_ref(), &StatisticsArgs::new())?
+                .total_byte_size,
             Precision::Absent
         );
 
@@ -588,8 +579,7 @@ mod tests {
 
         //convert compressed_stream to decoded_stream
         let decoded_stream = compressed_csv
-            .read_to_delimited_chunks_from_stream(compressed_stream.unwrap())
-            .await;
+            .read_to_delimited_chunks_from_stream(compressed_stream.unwrap());
         let (schema, records_read) = compressed_csv
             .infer_schema_from_stream(&session_state, records_to_read, decoded_stream)
             .await?;
@@ -702,7 +692,7 @@ mod tests {
     ) -> Result<usize> {
         let df = ctx.sql(&format!("EXPLAIN {sql}")).await?;
         let result = df.collect().await?;
-        let plan = format!("{}", &pretty_format_batches(&result)?);
+        let plan = format!("{}", pretty_format_batches(&result)?);
 
         let re = Regex::new(r"DataSourceExec: file_groups=\{(\d+) group").unwrap();
 
@@ -985,18 +975,10 @@ mod tests {
 
         let files: Vec<_> = std::fs::read_dir(&path).unwrap().collect();
         assert_eq!(files.len(), 1);
-        assert!(
-            files
-                .last()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .path()
-                .file_name()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .ends_with(".csv")
+        let file_path = files.last().unwrap().as_ref().unwrap().path();
+        assert_eq!(
+            file_path.extension().and_then(|ext| ext.to_str()),
+            Some("csv")
         );
 
         Ok(())
@@ -1623,6 +1605,33 @@ mod tests {
         for f in exec.schema().fields() {
             assert_eq!(*f.data_type(), DataType::Utf8);
         }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn infer_schema_rejects_duplicate_header_names() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("duplicate_header.csv");
+        std::fs::write(&path, "id,value,value\n1,10,100\n")?;
+
+        let store = Arc::new(LocalFileSystem::new()) as _;
+        let meta = crate::test::object_store::local_unpartitioned_file(&path);
+
+        let ctx = SessionContext::new().state();
+        let error = CsvFormat::default()
+            .with_has_header(true)
+            .infer_schema(&ctx, &store, std::slice::from_ref(&meta))
+            .await
+            .expect_err("duplicate header names must not infer a schema")
+            .to_string();
+
+        assert!(
+            error.contains("duplicate unqualified field name")
+                && error.contains("value")
+                && error.contains("duplicate_header.csv"),
+            "unexpected error: {error}"
+        );
 
         Ok(())
     }

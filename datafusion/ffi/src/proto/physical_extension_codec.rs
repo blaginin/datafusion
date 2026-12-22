@@ -1,32 +1,25 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::any::Any;
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use abi_stable::StableAbi;
-use abi_stable::std_types::{RResult, RSlice, RStr, RVec};
 use datafusion_common::error::Result;
 use datafusion_execution::TaskContext;
 use datafusion_expr::{
     AggregateUDF, AggregateUDFImpl, ScalarUDF, ScalarUDFImpl, WindowUDF, WindowUDFImpl,
 };
 use datafusion_physical_plan::ExecutionPlan;
-use datafusion_proto::physical_plan::PhysicalExtensionCodec;
+use datafusion_proto::physical_plan::{
+    DefaultPhysicalProtoConverter, PhysicalExtensionCodec,
+    PhysicalProtoConverterExtension,
+};
+
+use stabby::slice::Slice as SSlice;
+use stabby::str::Str as SStr;
+use stabby::vec::Vec as SVec;
 use tokio::runtime::Handle;
 
 use crate::execution::FFI_TaskContextProvider;
@@ -34,59 +27,59 @@ use crate::execution_plan::FFI_ExecutionPlan;
 use crate::udaf::FFI_AggregateUDF;
 use crate::udf::FFI_ScalarUDF;
 use crate::udwf::FFI_WindowUDF;
-use crate::util::FFIResult;
-use crate::{df_result, rresult_return};
+use crate::util::FFI_Result;
+use crate::{df_result, sresult_return};
 
 /// A stable struct for sharing [`PhysicalExtensionCodec`] across FFI boundaries.
 #[repr(C)]
-#[derive(Debug, StableAbi)]
+#[derive(Debug)]
 pub struct FFI_PhysicalExtensionCodec {
     /// Decode bytes into an execution plan.
     try_decode: unsafe extern "C" fn(
         &Self,
-        buf: RSlice<u8>,
-        inputs: RVec<FFI_ExecutionPlan>,
-    ) -> FFIResult<FFI_ExecutionPlan>,
+        buf: SSlice<u8>,
+        inputs: SVec<FFI_ExecutionPlan>,
+    ) -> FFI_Result<FFI_ExecutionPlan>,
 
     /// Encode an execution plan into bytes.
     try_encode:
-        unsafe extern "C" fn(&Self, node: FFI_ExecutionPlan) -> FFIResult<RVec<u8>>,
+        unsafe extern "C" fn(&Self, node: FFI_ExecutionPlan) -> FFI_Result<SVec<u8>>,
 
     /// Decode bytes into a user defined scalar function.
     try_decode_udf: unsafe extern "C" fn(
         &Self,
-        name: RStr,
-        buf: RSlice<u8>,
-    ) -> FFIResult<FFI_ScalarUDF>,
+        name: SStr,
+        buf: SSlice<u8>,
+    ) -> FFI_Result<FFI_ScalarUDF>,
 
     /// Encode a user defined scalar function into bytes.
     try_encode_udf:
-        unsafe extern "C" fn(&Self, node: FFI_ScalarUDF) -> FFIResult<RVec<u8>>,
+        unsafe extern "C" fn(&Self, node: FFI_ScalarUDF) -> FFI_Result<SVec<u8>>,
 
     /// Decode bytes into a user defined aggregate function.
     try_decode_udaf: unsafe extern "C" fn(
         &Self,
-        name: RStr,
-        buf: RSlice<u8>,
-    ) -> FFIResult<FFI_AggregateUDF>,
+        name: SStr,
+        buf: SSlice<u8>,
+    ) -> FFI_Result<FFI_AggregateUDF>,
 
     /// Encode a user defined aggregate function into bytes.
     try_encode_udaf:
-        unsafe extern "C" fn(&Self, node: FFI_AggregateUDF) -> FFIResult<RVec<u8>>,
+        unsafe extern "C" fn(&Self, node: FFI_AggregateUDF) -> FFI_Result<SVec<u8>>,
 
     /// Decode bytes into a user defined window function.
     try_decode_udwf: unsafe extern "C" fn(
         &Self,
-        name: RStr,
-        buf: RSlice<u8>,
-    ) -> FFIResult<FFI_WindowUDF>,
+        name: SStr,
+        buf: SSlice<u8>,
+    ) -> FFI_Result<FFI_WindowUDF>,
 
     /// Encode a user defined window function into bytes.
     try_encode_udwf:
-        unsafe extern "C" fn(&Self, node: FFI_WindowUDF) -> FFIResult<RVec<u8>>,
+        unsafe extern "C" fn(&Self, node: FFI_WindowUDF) -> FFI_Result<SVec<u8>>,
 
     /// Access the current [`TaskContext`].
-    task_ctx_provider: FFI_TaskContextProvider,
+    pub(crate) task_ctx_provider: FFI_TaskContextProvider,
 
     /// Used to create a clone on the provider of the execution plan. This should
     /// only need to be called by the receiver of the plan.
@@ -111,139 +104,150 @@ unsafe impl Send for FFI_PhysicalExtensionCodec {}
 unsafe impl Sync for FFI_PhysicalExtensionCodec {}
 
 struct PhysicalExtensionCodecPrivateData {
-    provider: Arc<dyn PhysicalExtensionCodec>,
+    codec: Arc<dyn PhysicalExtensionCodec>,
     runtime: Option<Handle>,
 }
 
 impl FFI_PhysicalExtensionCodec {
     fn inner(&self) -> &Arc<dyn PhysicalExtensionCodec> {
         let private_data = self.private_data as *const PhysicalExtensionCodecPrivateData;
-        unsafe { &(*private_data).provider }
+        unsafe { &(*private_data).codec }
     }
 
-    fn runtime(&self) -> &Option<Handle> {
+    fn runtime(&self) -> Option<&Handle> {
         let private_data = self.private_data as *const PhysicalExtensionCodecPrivateData;
-        unsafe { &(*private_data).runtime }
+        unsafe { (*private_data).runtime.as_ref() }
     }
 }
 
 unsafe extern "C" fn try_decode_fn_wrapper(
     codec: &FFI_PhysicalExtensionCodec,
-    buf: RSlice<u8>,
-    inputs: RVec<FFI_ExecutionPlan>,
-) -> FFIResult<FFI_ExecutionPlan> {
+    buf: SSlice<u8>,
+    inputs: SVec<FFI_ExecutionPlan>,
+) -> FFI_Result<FFI_ExecutionPlan> {
+    let runtime = codec.runtime().cloned();
     let task_ctx: Arc<TaskContext> =
-        rresult_return!((&codec.task_ctx_provider).try_into());
+        sresult_return!((&codec.task_ctx_provider).try_into());
     let codec = codec.inner();
     let inputs = inputs
         .into_iter()
         .map(|plan| <Arc<dyn ExecutionPlan>>::try_from(&plan))
         .collect::<Result<Vec<_>>>();
-    let inputs = rresult_return!(inputs);
+    let inputs = sresult_return!(inputs);
 
-    let plan =
-        rresult_return!(codec.try_decode(buf.as_ref(), &inputs, task_ctx.as_ref()));
+    let plan = sresult_return!(codec.try_decode(
+        buf.as_ref(),
+        &inputs,
+        task_ctx.as_ref(),
+        &DefaultPhysicalProtoConverter {},
+    ));
 
-    RResult::ROk(FFI_ExecutionPlan::new(plan, None))
+    FFI_Result::Ok(FFI_ExecutionPlan::new(plan, runtime))
 }
 
 unsafe extern "C" fn try_encode_fn_wrapper(
     codec: &FFI_PhysicalExtensionCodec,
     node: FFI_ExecutionPlan,
-) -> FFIResult<RVec<u8>> {
+) -> FFI_Result<SVec<u8>> {
     let codec = codec.inner();
 
-    let plan: Arc<dyn ExecutionPlan> = rresult_return!((&node).try_into());
+    let plan: Arc<dyn ExecutionPlan> = sresult_return!((&node).try_into());
 
     let mut bytes = Vec::new();
-    rresult_return!(codec.try_encode(plan, &mut bytes));
+    sresult_return!(codec.try_encode(
+        plan,
+        &mut bytes,
+        &DefaultPhysicalProtoConverter {}
+    ));
 
-    RResult::ROk(bytes.into())
+    FFI_Result::Ok(bytes.into_iter().collect())
 }
 
 unsafe extern "C" fn try_decode_udf_fn_wrapper(
     codec: &FFI_PhysicalExtensionCodec,
-    name: RStr,
-    buf: RSlice<u8>,
-) -> FFIResult<FFI_ScalarUDF> {
+    name: SStr,
+    buf: SSlice<u8>,
+) -> FFI_Result<FFI_ScalarUDF> {
     let codec = codec.inner();
 
-    let udf = rresult_return!(codec.try_decode_udf(name.as_str(), buf.as_ref()));
+    let udf = sresult_return!(codec.try_decode_udf(name.as_str(), buf.as_ref()));
     let udf = FFI_ScalarUDF::from(udf);
 
-    RResult::ROk(udf)
+    FFI_Result::Ok(udf)
 }
 
 unsafe extern "C" fn try_encode_udf_fn_wrapper(
     codec: &FFI_PhysicalExtensionCodec,
     node: FFI_ScalarUDF,
-) -> FFIResult<RVec<u8>> {
+) -> FFI_Result<SVec<u8>> {
     let codec = codec.inner();
     let node: Arc<dyn ScalarUDFImpl> = (&node).into();
     let node = ScalarUDF::new_from_shared_impl(node);
 
     let mut bytes = Vec::new();
-    rresult_return!(codec.try_encode_udf(&node, &mut bytes));
+    sresult_return!(codec.try_encode_udf(&node, &mut bytes));
 
-    RResult::ROk(bytes.into())
+    FFI_Result::Ok(bytes.into_iter().collect())
 }
 
 unsafe extern "C" fn try_decode_udaf_fn_wrapper(
     codec: &FFI_PhysicalExtensionCodec,
-    name: RStr,
-    buf: RSlice<u8>,
-) -> FFIResult<FFI_AggregateUDF> {
+    name: SStr,
+    buf: SSlice<u8>,
+) -> FFI_Result<FFI_AggregateUDF> {
     let codec_inner = codec.inner();
-    let udaf = rresult_return!(codec_inner.try_decode_udaf(name.into(), buf.as_ref()));
+    let udaf = sresult_return!(codec_inner.try_decode_udaf(name.into(), buf.as_ref()));
     let udaf = FFI_AggregateUDF::from(udaf);
 
-    RResult::ROk(udaf)
+    FFI_Result::Ok(udaf)
 }
 
 unsafe extern "C" fn try_encode_udaf_fn_wrapper(
     codec: &FFI_PhysicalExtensionCodec,
     node: FFI_AggregateUDF,
-) -> FFIResult<RVec<u8>> {
+) -> FFI_Result<SVec<u8>> {
     let codec = codec.inner();
     let udaf: Arc<dyn AggregateUDFImpl> = (&node).into();
     let udaf = AggregateUDF::new_from_shared_impl(udaf);
 
     let mut bytes = Vec::new();
-    rresult_return!(codec.try_encode_udaf(&udaf, &mut bytes));
+    sresult_return!(codec.try_encode_udaf(&udaf, &mut bytes));
 
-    RResult::ROk(bytes.into())
+    FFI_Result::Ok(bytes.into_iter().collect())
 }
 
 unsafe extern "C" fn try_decode_udwf_fn_wrapper(
     codec: &FFI_PhysicalExtensionCodec,
-    name: RStr,
-    buf: RSlice<u8>,
-) -> FFIResult<FFI_WindowUDF> {
+    name: SStr,
+    buf: SSlice<u8>,
+) -> FFI_Result<FFI_WindowUDF> {
     let codec = codec.inner();
-    let udwf = rresult_return!(codec.try_decode_udwf(name.into(), buf.as_ref()));
+    let udwf = sresult_return!(codec.try_decode_udwf(name.into(), buf.as_ref()));
     let udwf = FFI_WindowUDF::from(udwf);
 
-    RResult::ROk(udwf)
+    FFI_Result::Ok(udwf)
 }
 
 unsafe extern "C" fn try_encode_udwf_fn_wrapper(
     codec: &FFI_PhysicalExtensionCodec,
     node: FFI_WindowUDF,
-) -> FFIResult<RVec<u8>> {
+) -> FFI_Result<SVec<u8>> {
     let codec = codec.inner();
     let udwf: Arc<dyn WindowUDFImpl> = (&node).into();
     let udwf = WindowUDF::new_from_shared_impl(udwf);
 
     let mut bytes = Vec::new();
-    rresult_return!(codec.try_encode_udwf(&udwf, &mut bytes));
+    sresult_return!(codec.try_encode_udwf(&udwf, &mut bytes));
 
-    RResult::ROk(bytes.into())
+    FFI_Result::Ok(bytes.into_iter().collect())
 }
 
-unsafe extern "C" fn release_fn_wrapper(provider: &mut FFI_PhysicalExtensionCodec) {
+unsafe extern "C" fn release_fn_wrapper(codec: &mut FFI_PhysicalExtensionCodec) {
     unsafe {
         let private_data = Box::from_raw(
-            provider.private_data as *mut PhysicalExtensionCodecPrivateData,
+            codec
+                .private_data
+                .cast::<PhysicalExtensionCodecPrivateData>(),
         );
         drop(private_data);
     }
@@ -253,7 +257,7 @@ unsafe extern "C" fn clone_fn_wrapper(
     codec: &FFI_PhysicalExtensionCodec,
 ) -> FFI_PhysicalExtensionCodec {
     let old_codec = Arc::clone(codec.inner());
-    let runtime = codec.runtime().clone();
+    let runtime = codec.runtime().cloned();
 
     FFI_PhysicalExtensionCodec::new(old_codec, runtime, codec.task_ctx_provider.clone())
 }
@@ -266,14 +270,30 @@ impl Drop for FFI_PhysicalExtensionCodec {
 
 impl FFI_PhysicalExtensionCodec {
     /// Creates a new [`FFI_PhysicalExtensionCodec`].
+    ///
+    /// If `codec` is already foreign, this re-exports its original FFI handle
+    /// rather than adding another wrapper layer. The handle still adopts the
+    /// `task_ctx_provider` supplied here, so it is never silently discarded and
+    /// an imported codec can be rebound to a different session.
+    ///
+    /// `runtime` is only honored when a new wrapper is created. An
+    /// already-foreign handle keeps the runtime of the library that owns it,
+    /// because that value lives in private data this side cannot reach.
     pub fn new(
-        provider: Arc<dyn PhysicalExtensionCodec + Send>,
+        codec: Arc<dyn PhysicalExtensionCodec>,
         runtime: Option<Handle>,
         task_ctx_provider: impl Into<FFI_TaskContextProvider>,
     ) -> Self {
+        if let Some(codec) = (Arc::clone(&codec) as Arc<dyn Any>)
+            .downcast_ref::<ForeignPhysicalExtensionCodec>()
+        {
+            let mut codec = codec.0.clone();
+            codec.task_ctx_provider = task_ctx_provider.into();
+            return codec;
+        }
+
         let task_ctx_provider = task_ctx_provider.into();
-        let private_data =
-            Box::new(PhysicalExtensionCodecPrivateData { provider, runtime });
+        let private_data = Box::new(PhysicalExtensionCodecPrivateData { codec, runtime });
 
         Self {
             try_decode: try_decode_fn_wrapper,
@@ -289,7 +309,7 @@ impl FFI_PhysicalExtensionCodec {
             clone: clone_fn_wrapper,
             release: release_fn_wrapper,
             version: crate::version,
-            private_data: Box::into_raw(private_data) as *mut c_void,
+            private_data: Box::into_raw(private_data).cast::<c_void>(),
             library_marker_id: crate::get_library_marker_id,
         }
     }
@@ -306,11 +326,11 @@ unsafe impl Send for ForeignPhysicalExtensionCodec {}
 unsafe impl Sync for ForeignPhysicalExtensionCodec {}
 
 impl From<&FFI_PhysicalExtensionCodec> for Arc<dyn PhysicalExtensionCodec> {
-    fn from(provider: &FFI_PhysicalExtensionCodec) -> Self {
-        if (provider.library_marker_id)() == crate::get_library_marker_id() {
-            Arc::clone(provider.inner())
+    fn from(codec: &FFI_PhysicalExtensionCodec) -> Self {
+        if (codec.library_marker_id)() == crate::get_library_marker_id() {
+            Arc::clone(codec.inner())
         } else {
-            Arc::new(ForeignPhysicalExtensionCodec(provider.clone()))
+            Arc::new(ForeignPhysicalExtensionCodec(codec.clone()))
         }
     }
 }
@@ -327,6 +347,7 @@ impl PhysicalExtensionCodec for ForeignPhysicalExtensionCodec {
         buf: &[u8],
         inputs: &[Arc<dyn ExecutionPlan>],
         _ctx: &TaskContext,
+        _proto_converter: &dyn PhysicalProtoConverterExtension,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let inputs = inputs
             .iter()
@@ -340,7 +361,12 @@ impl PhysicalExtensionCodec for ForeignPhysicalExtensionCodec {
         Ok(plan)
     }
 
-    fn try_encode(&self, node: Arc<dyn ExecutionPlan>, buf: &mut Vec<u8>) -> Result<()> {
+    fn try_encode(
+        &self,
+        node: Arc<dyn ExecutionPlan>,
+        buf: &mut Vec<u8>,
+        _proto_converter: &dyn PhysicalProtoConverterExtension,
+    ) -> Result<()> {
         let plan = FFI_ExecutionPlan::new(node, None);
         let bytes = df_result!(unsafe { (self.0.try_encode)(&self.0, plan) })?;
 
@@ -418,10 +444,15 @@ pub(crate) mod tests {
     use datafusion_functions_aggregate::sum::Sum;
     use datafusion_functions_window::rank::{Rank, RankType};
     use datafusion_physical_plan::ExecutionPlan;
-    use datafusion_proto::physical_plan::PhysicalExtensionCodec;
+    use datafusion_proto::physical_plan::{
+        DefaultPhysicalProtoConverter, PhysicalExtensionCodec,
+        PhysicalProtoConverterExtension,
+    };
 
     use crate::execution_plan::tests::EmptyExec;
-    use crate::proto::physical_extension_codec::FFI_PhysicalExtensionCodec;
+    use crate::proto::physical_extension_codec::{
+        FFI_PhysicalExtensionCodec, ForeignPhysicalExtensionCodec,
+    };
 
     #[derive(Debug)]
     pub(crate) struct TestExtensionCodec;
@@ -441,6 +472,7 @@ pub(crate) mod tests {
             buf: &[u8],
             _inputs: &[Arc<dyn ExecutionPlan>],
             _ctx: &TaskContext,
+            _proto_converter: &dyn PhysicalProtoConverterExtension,
         ) -> Result<Arc<dyn ExecutionPlan>> {
             if buf[0] != Self::MAGIC_NUMBER {
                 return exec_err!(
@@ -459,10 +491,11 @@ pub(crate) mod tests {
             &self,
             node: Arc<dyn ExecutionPlan>,
             buf: &mut Vec<u8>,
+            _proto_converter: &dyn PhysicalProtoConverterExtension,
         ) -> Result<()> {
             buf.push(Self::MAGIC_NUMBER);
 
-            let Some(_) = node.as_any().downcast_ref::<EmptyExec>() else {
+            let Some(_) = node.downcast_ref::<EmptyExec>() else {
                 return exec_err!("TestExtensionCodec only expects EmptyExec");
             };
 
@@ -489,9 +522,9 @@ pub(crate) mod tests {
             buf.push(Self::MAGIC_NUMBER);
 
             let udf = node.inner();
-            if !udf.as_any().is::<AbsFunc>() {
+            if !udf.is::<AbsFunc>() {
                 return exec_err!("TestExtensionCodec only expects Abs UDF");
-            };
+            }
 
             buf.push(Self::ABS_FUNC_SERIALIZED);
 
@@ -516,7 +549,7 @@ pub(crate) mod tests {
             buf.push(Self::MAGIC_NUMBER);
 
             let udf = node.inner();
-            let Some(_udf) = udf.as_any().downcast_ref::<Sum>() else {
+            let Some(_udf) = udf.downcast_ref::<Sum>() else {
                 return exec_err!("TestExtensionCodec only expects Sum UDAF");
             };
 
@@ -546,7 +579,7 @@ pub(crate) mod tests {
             buf.push(Self::MAGIC_NUMBER);
 
             let udf = node.inner();
-            let Some(udf) = udf.as_any().downcast_ref::<Rank>() else {
+            let Some(udf) = udf.downcast_ref::<Rank>() else {
                 return exec_err!("TestExtensionCodec only expects Rank UDWF");
             };
 
@@ -579,12 +612,20 @@ pub(crate) mod tests {
         let exec = create_test_exec();
         let input_execs = [create_test_exec()];
         let mut bytes = Vec::new();
-        foreign_codec.try_encode(Arc::clone(&exec), &mut bytes)?;
+        foreign_codec.try_encode(
+            Arc::clone(&exec),
+            &mut bytes,
+            &DefaultPhysicalProtoConverter {},
+        )?;
 
-        let returned_exec =
-            foreign_codec.try_decode(&bytes, &input_execs, ctx.task_ctx().as_ref())?;
+        let returned_exec = foreign_codec.try_decode(
+            &bytes,
+            &input_execs,
+            ctx.task_ctx().as_ref(),
+            &DefaultPhysicalProtoConverter {},
+        )?;
 
-        assert!(returned_exec.as_any().is::<EmptyExec>());
+        assert!(returned_exec.is::<EmptyExec>());
 
         Ok(())
     }
@@ -605,7 +646,7 @@ pub(crate) mod tests {
 
         let returned_udf = foreign_codec.try_decode_udf(udf.name(), &bytes)?;
 
-        assert!(returned_udf.inner().as_any().is::<AbsFunc>());
+        assert!(returned_udf.inner().is::<AbsFunc>());
 
         Ok(())
     }
@@ -626,7 +667,7 @@ pub(crate) mod tests {
 
         let returned_udf = foreign_codec.try_decode_udaf(udf.name(), &bytes)?;
 
-        assert!(returned_udf.inner().as_any().is::<Sum>());
+        assert!(returned_udf.inner().is::<Sum>());
 
         Ok(())
     }
@@ -650,21 +691,19 @@ pub(crate) mod tests {
 
         let returned_udf = foreign_codec.try_decode_udwf(udf.name(), &bytes)?;
 
-        assert!(returned_udf.inner().as_any().is::<Rank>());
+        assert!(returned_udf.inner().is::<Rank>());
 
         Ok(())
     }
 
     #[test]
     fn ffi_physical_extension_codec_local_bypass() {
-        let codec =
-            Arc::new(TestExtensionCodec {}) as Arc<dyn PhysicalExtensionCodec + Send>;
+        let codec = Arc::new(TestExtensionCodec {}) as Arc<dyn PhysicalExtensionCodec>;
         let (_ctx, task_ctx_provider) = crate::util::tests::test_session_and_ctx();
 
         let mut ffi_codec =
             FFI_PhysicalExtensionCodec::new(Arc::clone(&codec), None, task_ctx_provider);
 
-        let codec = codec as Arc<dyn PhysicalExtensionCodec>;
         // Verify local libraries can be downcast to their original
         let foreign_codec: Arc<dyn PhysicalExtensionCodec> = (&ffi_codec).into();
         assert!(arc_ptr_eq(&foreign_codec, &codec));
@@ -673,5 +712,35 @@ pub(crate) mod tests {
         ffi_codec.library_marker_id = crate::mock_foreign_marker_id;
         let foreign_codec: Arc<dyn PhysicalExtensionCodec> = (&ffi_codec).into();
         assert!(!arc_ptr_eq(&foreign_codec, &codec));
+    }
+
+    /// Importing a codec and re-wrapping it with a different task context
+    /// provider must rebind the handle. See
+    /// <https://github.com/apache/datafusion/issues/24722>.
+    #[test]
+    fn ffi_physical_extension_codec_rebind_adopts_task_ctx_provider() {
+        let (_ctx_a, provider_a) = crate::util::tests::test_session_and_ctx();
+        let (ctx_b, provider_b) = crate::util::tests::test_session_and_ctx();
+
+        let mut ffi_codec = FFI_PhysicalExtensionCodec::new(
+            Arc::new(TestExtensionCodec {}) as Arc<dyn PhysicalExtensionCodec>,
+            None,
+            provider_a,
+        );
+        ffi_codec.library_marker_id = crate::mock_foreign_marker_id;
+
+        let imported: Arc<dyn PhysicalExtensionCodec> = (&ffi_codec).into();
+        assert!(
+            (Arc::clone(&imported) as Arc<dyn std::any::Any>)
+                .downcast_ref::<ForeignPhysicalExtensionCodec>()
+                .is_some()
+        );
+
+        let rebound = FFI_PhysicalExtensionCodec::new(imported, None, provider_b);
+
+        let task_ctx: Arc<TaskContext> = (&rebound.task_ctx_provider)
+            .try_into()
+            .expect("rebound codec resolves");
+        assert_eq!(task_ctx.session_id(), ctx_b.task_ctx().session_id());
     }
 }

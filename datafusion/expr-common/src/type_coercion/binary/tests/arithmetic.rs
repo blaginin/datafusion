@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use super::*;
 use datafusion_common::assert_contains;
@@ -40,8 +27,8 @@ fn test_date_timestamp_arithmetic_error() -> Result<()> {
         &DataType::Timestamp(Millisecond, None),
     )
     .get_input_types()?;
-    assert_eq!(lhs, DataType::Timestamp(Millisecond, None));
-    assert_eq!(rhs, DataType::Timestamp(Millisecond, None));
+    assert_eq!(lhs, DataType::Timestamp(Nanosecond, None));
+    assert_eq!(rhs, DataType::Timestamp(Nanosecond, None));
 
     let err =
         BinaryTypeCoercer::new(&DataType::Date32, &Operator::Plus, &DataType::Date64)
@@ -58,78 +45,117 @@ fn test_date_timestamp_arithmetic_error() -> Result<()> {
 }
 
 #[test]
+fn test_timestamp_session_timezone_coercion() -> Result<()> {
+    let aware = DataType::Timestamp(Millisecond, Some("America/New_York".into()));
+    let naive = DataType::Timestamp(Nanosecond, None);
+    let expected = DataType::Timestamp(Nanosecond, Some("+08:00".into()));
+
+    for op in [Operator::Minus, Operator::Eq, Operator::Gt] {
+        let (lhs, rhs) = BinaryTypeCoercer::new(&aware, &op, &naive)
+            .with_session_time_zone(Some("+08:00"))
+            .get_input_types()?;
+        assert_eq!((lhs, rhs), (expected.clone(), expected.clone()));
+
+        let (lhs, rhs) = BinaryTypeCoercer::new(&naive, &op, &aware)
+            .with_session_time_zone(Some("+08:00"))
+            .get_input_types()?;
+        assert_eq!((lhs, rhs), (expected.clone(), expected.clone()));
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_timestamp_without_session_timezone_coercion() -> Result<()> {
+    let aware_ms = DataType::Timestamp(Millisecond, Some("America/New_York".into()));
+    let aware_ns = DataType::Timestamp(Nanosecond, Some("America/New_York".into()));
+    let naive = DataType::Timestamp(Nanosecond, None);
+
+    // Comparisons fall back to reading the naive side in the aware side's
+    // timezone, in either operand order.
+    for op in [Operator::Eq, Operator::Gt] {
+        for (lhs, rhs) in [(&aware_ms, &naive), (&naive, &aware_ms)] {
+            let (lhs, rhs) = BinaryTypeCoercer::new(lhs, &op, rhs)
+                .with_session_time_zone(None)
+                .get_input_types()?;
+            assert_eq!((lhs, rhs), (aware_ns.clone(), aware_ns.clone()));
+        }
+    }
+
+    // Subtraction uses the aware operand's timezone at both equal and different
+    // units when no session timezone is configured.
+    let (lhs, rhs) = BinaryTypeCoercer::new(&aware_ms, &Operator::Minus, &naive)
+        .with_session_time_zone(None)
+        .get_input_types()?;
+    assert_eq!((lhs, rhs), (aware_ns.clone(), aware_ns.clone()));
+
+    let (lhs, rhs) = BinaryTypeCoercer::new(&aware_ns, &Operator::Minus, &naive)
+        .with_session_time_zone(None)
+        .get_input_types()?;
+    assert_eq!((lhs, rhs), (aware_ns.clone(), aware_ns.clone()));
+
+    // A session timezone doesn't disturb pairs that are both aware or both
+    // naive: those already denote the same kind of value.
+    let (lhs, rhs) = BinaryTypeCoercer::new(&aware_ms, &Operator::Minus, &aware_ms)
+        .with_session_time_zone(Some("+08:00"))
+        .get_input_types()?;
+    assert_eq!((lhs, rhs), (aware_ms.clone(), aware_ms));
+
+    let (lhs, rhs) = BinaryTypeCoercer::new(&naive, &Operator::Minus, &naive)
+        .with_session_time_zone(Some("+08:00"))
+        .get_input_types()?;
+    assert_eq!((lhs, rhs), (naive.clone(), naive));
+
+    Ok(())
+}
+
+#[test]
 fn test_decimal_mathematics_op_type() {
     // Decimal32
     assert_eq!(
-        coerce_numeric_type_to_decimal32(&DataType::Int8).unwrap(),
-        DataType::Decimal32(3, 0)
-    );
-    assert_eq!(
-        coerce_numeric_type_to_decimal32(&DataType::Int16).unwrap(),
-        DataType::Decimal32(5, 0)
-    );
-    assert!(coerce_numeric_type_to_decimal32(&DataType::Int32).is_none());
-    assert!(coerce_numeric_type_to_decimal32(&DataType::Int64).is_none(),);
-    assert_eq!(
-        coerce_numeric_type_to_decimal32(&DataType::Float16).unwrap(),
+        coerce_float_type_to_decimal32(&DataType::Float16).unwrap(),
         DataType::Decimal32(6, 3)
     );
-    assert!(coerce_numeric_type_to_decimal32(&DataType::Float32).is_none(),);
-    assert!(coerce_numeric_type_to_decimal32(&DataType::Float64).is_none());
+    assert!(coerce_float_type_to_decimal32(&DataType::Float32).is_none());
+    assert!(coerce_float_type_to_decimal32(&DataType::Float64).is_none());
 
     // Decimal64
     assert_eq!(
-        coerce_numeric_type_to_decimal64(&DataType::Int8).unwrap(),
-        DataType::Decimal64(3, 0)
-    );
-    assert_eq!(
-        coerce_numeric_type_to_decimal64(&DataType::Int16).unwrap(),
-        DataType::Decimal64(5, 0)
-    );
-    assert_eq!(
-        coerce_numeric_type_to_decimal64(&DataType::Int32).unwrap(),
-        DataType::Decimal64(10, 0)
-    );
-    assert!(coerce_numeric_type_to_decimal64(&DataType::Int64).is_none(),);
-    assert_eq!(
-        coerce_numeric_type_to_decimal64(&DataType::Float16).unwrap(),
+        coerce_float_type_to_decimal64(&DataType::Float16).unwrap(),
         DataType::Decimal64(6, 3)
     );
     assert_eq!(
-        coerce_numeric_type_to_decimal64(&DataType::Float32).unwrap(),
+        coerce_float_type_to_decimal64(&DataType::Float32).unwrap(),
         DataType::Decimal64(14, 7)
     );
-    assert!(coerce_numeric_type_to_decimal64(&DataType::Float64).is_none());
+    assert!(coerce_float_type_to_decimal64(&DataType::Float64).is_none());
 
     // Decimal128
     assert_eq!(
-        coerce_numeric_type_to_decimal128(&DataType::Int8).unwrap(),
-        DataType::Decimal128(3, 0)
-    );
-    assert_eq!(
-        coerce_numeric_type_to_decimal128(&DataType::Int16).unwrap(),
-        DataType::Decimal128(5, 0)
-    );
-    assert_eq!(
-        coerce_numeric_type_to_decimal128(&DataType::Int32).unwrap(),
-        DataType::Decimal128(10, 0)
-    );
-    assert_eq!(
-        coerce_numeric_type_to_decimal128(&DataType::Int64).unwrap(),
-        DataType::Decimal128(20, 0)
-    );
-    assert_eq!(
-        coerce_numeric_type_to_decimal128(&DataType::Float16).unwrap(),
+        coerce_float_type_to_decimal128(&DataType::Float16).unwrap(),
         DataType::Decimal128(6, 3)
     );
     assert_eq!(
-        coerce_numeric_type_to_decimal128(&DataType::Float32).unwrap(),
+        coerce_float_type_to_decimal128(&DataType::Float32).unwrap(),
         DataType::Decimal128(14, 7)
     );
     assert_eq!(
-        coerce_numeric_type_to_decimal128(&DataType::Float64).unwrap(),
+        coerce_float_type_to_decimal128(&DataType::Float64).unwrap(),
         DataType::Decimal128(30, 15)
     );
+}
+
+#[test]
+fn test_integer_decimal_precision() {
+    assert_eq!(integer_decimal_precision(&DataType::Int8), Some((3, 0)));
+    assert_eq!(integer_decimal_precision(&DataType::UInt8), Some((3, 0)));
+    assert_eq!(integer_decimal_precision(&DataType::Int16), Some((5, 0)));
+    assert_eq!(integer_decimal_precision(&DataType::UInt16), Some((5, 0)));
+    assert_eq!(integer_decimal_precision(&DataType::Int32), Some((10, 0)));
+    assert_eq!(integer_decimal_precision(&DataType::UInt32), Some((10, 0)));
+    assert_eq!(integer_decimal_precision(&DataType::Int64), Some((20, 0)));
+    assert_eq!(integer_decimal_precision(&DataType::UInt64), Some((20, 0)));
+    assert_eq!(integer_decimal_precision(&DataType::Float64), None);
 }
 
 #[test]
@@ -224,6 +250,53 @@ fn test_type_coercion_arithmetic() -> Result<()> {
     test_coercion_binary_rule!(UInt8, UInt8, Operator::Minus, UInt8);
     // (Int8, _) | (_, Int8) => Some(Int8)
     test_coercion_binary_rule!(Int8, Int8, Operator::Plus, Int8);
+
+    Ok(())
+}
+
+#[test]
+fn test_bitwise_coercion_non_integer_types() -> Result<()> {
+    let err = BinaryTypeCoercer::new(
+        &DataType::Float32,
+        &Operator::BitwiseAnd,
+        &DataType::Float32,
+    )
+    .get_input_types()
+    .unwrap_err()
+    .to_string();
+    assert_contains!(
+        &err,
+        "Cannot infer common type for bitwise operation Float32 & Float32"
+    );
+
+    let err = BinaryTypeCoercer::new(
+        &DataType::Float32,
+        &Operator::BitwiseAnd,
+        &DataType::Float64,
+    )
+    .get_input_types()
+    .unwrap_err()
+    .to_string();
+    assert_contains!(
+        &err,
+        "Cannot infer common type for bitwise operation Float32 & Float64"
+    );
+
+    let err = BinaryTypeCoercer::new(
+        &DataType::Decimal128(10, 2),
+        &Operator::BitwiseAnd,
+        &DataType::Decimal128(10, 2),
+    )
+    .get_input_types()
+    .unwrap_err()
+    .to_string();
+    assert_contains!(
+        &err,
+        "Cannot infer common type for bitwise operation Decimal128(10, 2) & Decimal128(10, 2)"
+    );
+
+    let dict_int8 = DataType::Dictionary(DataType::Int8.into(), DataType::Int8.into());
+    test_coercion_binary_rule!(dict_int8, dict_int8, Operator::BitwiseAnd, dict_int8);
 
     Ok(())
 }
@@ -425,6 +498,96 @@ fn test_decimal_precision_overflow_cross_variant() -> Result<()> {
         &DataType::Decimal64(10, 3),
     );
     assert!(result.is_some());
+
+    Ok(())
+}
+
+#[test]
+fn test_timestamp_minus_mixed_timezone_awareness() -> Result<()> {
+    let aware_tz: Arc<str> = Arc::from("America/New_York");
+    let aware_ms = DataType::Timestamp(Millisecond, Some(Arc::clone(&aware_tz)));
+    let aware_ns = DataType::Timestamp(Nanosecond, Some(Arc::clone(&aware_tz)));
+    let naive_ns = DataType::Timestamp(Nanosecond, None);
+
+    // Differing units already coerced to the aware zone; equal units did not.
+    // Both must now coerce both operands to the aware zone at the finer unit,
+    // in either operand order.
+    test_coercion_binary_rule!(aware_ms, naive_ns, Operator::Minus, aware_ns);
+    test_coercion_binary_rule!(naive_ns, aware_ms, Operator::Minus, aware_ns);
+    test_coercion_binary_rule!(aware_ns, naive_ns, Operator::Minus, aware_ns);
+    test_coercion_binary_rule!(naive_ns, aware_ns, Operator::Minus, aware_ns);
+
+    // Pairs that are both aware or both naive are untouched.
+    test_coercion_binary_rule!(aware_ns, aware_ns, Operator::Minus, aware_ns);
+    test_coercion_binary_rule!(naive_ns, naive_ns, Operator::Minus, naive_ns);
+    // Two different aware zones keep their own types (arrow subtracts the
+    // instants directly); unchanged by this rule.
+    let other_tz = DataType::Timestamp(Nanosecond, Some(Arc::from("+08:00")));
+    test_coercion_binary_rule!(aware_ns, other_tz, Operator::Minus, aware_ns, other_tz);
+
+    // For contrast, comparisons already coerced the mixed pair this way.
+    test_coercion_binary_rule!(aware_ms, naive_ns, Operator::Eq, aware_ns);
+
+    Ok(())
+}
+
+/// An integer too wide for the decimal's variant used to turn decimal
+/// arithmetic into integer arithmetic.
+#[test]
+fn test_coercion_arithmetic_decimal_wide_integer() -> Result<()> {
+    // Int32 needs 10 digits, past Decimal32's 9
+    test_math_decimal_coercion_rule(
+        DataType::Decimal32(9, 2),
+        DataType::Int32,
+        DataType::Decimal64(9, 2),
+        DataType::Decimal64(10, 0),
+    );
+    test_math_decimal_coercion_rule(
+        DataType::Int32,
+        DataType::Decimal32(9, 2),
+        DataType::Decimal64(10, 0),
+        DataType::Decimal64(9, 2),
+    );
+
+    // Int64 and UInt64 need 20, past Decimal64's 18
+    test_math_decimal_coercion_rule(
+        DataType::Decimal32(9, 2),
+        DataType::Int64,
+        DataType::Decimal128(9, 2),
+        DataType::Decimal128(20, 0),
+    );
+    test_math_decimal_coercion_rule(
+        DataType::Decimal32(9, 2),
+        DataType::UInt64,
+        DataType::Decimal128(9, 2),
+        DataType::Decimal128(20, 0),
+    );
+    test_math_decimal_coercion_rule(
+        DataType::Decimal64(18, 2),
+        DataType::Int64,
+        DataType::Decimal128(18, 2),
+        DataType::Decimal128(20, 0),
+    );
+    test_math_decimal_coercion_rule(
+        DataType::Int64,
+        DataType::Decimal64(18, 2),
+        DataType::Decimal128(20, 0),
+        DataType::Decimal128(18, 2),
+    );
+
+    // A pair whose precisions the variant still holds leaves it alone
+    test_math_decimal_coercion_rule(
+        DataType::Decimal32(9, 2),
+        DataType::Int8,
+        DataType::Decimal32(9, 2),
+        DataType::Decimal32(3, 0),
+    );
+    test_math_decimal_coercion_rule(
+        DataType::Decimal64(18, 2),
+        DataType::Int32,
+        DataType::Decimal64(18, 2),
+        DataType::Decimal64(10, 0),
+    );
 
     Ok(())
 }

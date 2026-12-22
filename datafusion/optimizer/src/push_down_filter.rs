@@ -1,50 +1,76 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`PushDownFilter`] applies filters as early as possible
+//!
+//! # Precedence: pure extraction projections win
+//!
+//! [`PushDownLeafProjections`] moves a *pure extraction projection* towards the
+//! leaves. Such a projection has only `__datafusion_extracted_N` aliases and
+//! pass-through columns. [`PushDownFilter`] moves filters towards the leaves
+//! too. For an adjacent filter and pure extraction projection the two rules
+//! want the opposite order, so they undo each other on every optimizer pass.
+//!
+//! **Invariant: `PushDownFilter` yields to a pure extraction projection.** A
+//! filter is never moved below such a projection. The extraction projection
+//! stays at the bottom of the plan, next to the scan, and the filter stays
+//! above it.
+//!
+//! The reason is that the extraction projection is the node a source absorbs.
+//! A Parquet scan merges it into the file projection and reads only the struct
+//! leaf, which is what the rule exists for.
+//!
+//! The filter node stays above the projection, but its predicates still reach
+//! the source. Usually `PushDownFilter` records them in
+//! [`TableScan::filters`](datafusion_expr::logical_plan::TableScan) in the pass
+//! that runs before the extraction projection exists. A filter can also reach
+//! the projection later, for example when a rewrite puts a filter on an
+//! optimized plan and optimizes it again. For that case, when the projection is
+//! directly above a scan, `PushDownFilter` offers the scan each predicate that
+//! reads only pass-through columns. The scan records the predicates that its
+//! source accepts, and a predicate that the source applies exactly leaves the
+//! filter.
+//!
+//! [`PushDownLeafProjections`]: crate::extract_leaf_expressions::PushDownLeafProjections
 
+use datafusion_expr::logical_plan::MaterializedCtePlan;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
 use indexmap::IndexSet;
 use itertools::Itertools;
+use log::{Level, debug, log_enabled};
 
+use datafusion_common::instant::Instant;
 use datafusion_common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
 use datafusion_common::{
-    Column, DFSchema, Result, assert_eq_or_internal_err, assert_or_internal_err,
-    internal_err, plan_err, qualified_name,
+    Column, DFSchema, Result, ScalarValue, assert_eq_or_internal_err, internal_err,
+    plan_err, qualified_name,
 };
 use datafusion_expr::expr::WindowFunction;
 use datafusion_expr::expr_rewriter::replace_col;
-use datafusion_expr::logical_plan::{Join, JoinType, LogicalPlan, TableScan, Union};
+use datafusion_expr::logical_plan::{Join, JoinType, LogicalPlan, TableScan};
 use datafusion_expr::utils::{
     conjunction, expr_to_columns, split_conjunction, split_conjunction_owned,
 };
 use datafusion_expr::{
-    BinaryExpr, Expr, Filter, Operator, Projection, TableProviderFilterPushDown, and, or,
+    BinaryExpr, Distinct, EmptyRelation, Expr, Filter, Operator, Projection,
+    TableProviderFilterPushDown, and, or,
 };
 
+use crate::extract_leaf_expressions::is_pure_extraction_projection;
 use crate::optimizer::ApplyOrder;
-use crate::simplify_expressions::simplify_predicates;
-use crate::utils::{has_all_column_refs, is_restrict_null_predicate};
+use crate::simplify_expressions::{reorder_predicates, simplify_predicates};
+use crate::utils::{
+    ColumnReference, aggregate_emits_on_empty_input, has_all_column_refs,
+    is_restrict_null_predicate, schema_columns,
+};
 use crate::{OptimizerConfig, OptimizerRule};
+use datafusion_expr::ExpressionPlacement;
 
 /// Optimizer rule for pushing (moving) filter expressions down in a plan so
 /// they are applied as early as possible.
@@ -61,7 +87,7 @@ use crate::{OptimizerConfig, OptimizerRule};
 ///    Sort (a, b)
 /// ```
 ///
-/// A better plan is to  filter the data *before* the Sort, which sorts fewer
+/// A better plan is to filter the data *before* the Sort, which sorts fewer
 /// rows and therefore does less work overall:
 ///
 /// ```text
@@ -75,7 +101,7 @@ use crate::{OptimizerConfig, OptimizerRule};
 /// different result.
 ///
 /// ```text
-///  Filter (a > 10)   <-- can not move this Filter before the limit
+///  Filter (a > 10)   <-- cannot move this Filter before the limit
 ///    Limit (fetch=3)
 ///      Sort (a, b)
 /// ```
@@ -85,46 +111,46 @@ use crate::{OptimizerConfig, OptimizerRule};
 /// satisfies `filter(op(data)) = op(filter(data))`.
 ///
 /// The filter-commutative property is plan and column-specific. A filter on `a`
-/// can be pushed through a `Aggregate(group_by = [a], agg=[sum(b))`. However, a
-/// filter on  `sum(b)` can not be pushed through the same aggregate.
+/// can be pushed through a `Aggregate(group_by = [a], agg=[sum(b)])`. However, a
+/// filter on `sum(b)` cannot be pushed through the same aggregate.
 ///
 /// # Handling Conjunctions
 ///
-/// It is possible to only push down **part** of a filter expression if is
+/// It is possible to only push down **part** of a filter expression if it is
 /// connected with `AND`s (more formally if it is a "conjunction").
 ///
 /// For example, given the following plan:
 ///
 /// ```text
 /// Filter(a > 10 AND sum(b) < 5)
-///   Aggregate(group_by = [a], agg = [sum(b))
+///   Aggregate(group_by = [a], agg = [sum(b)])
 /// ```
 ///
-/// The `a > 10` is commutative with the `Aggregate` but  `sum(b) < 5` is not.
-/// Therefore it is possible to only push part of the expression, resulting in:
+/// The `a > 10` is commutative with the `Aggregate` but `sum(b) < 5` is not.
+/// Therefore it is possible to only push down part of the expression, resulting in:
 ///
 /// ```text
 /// Filter(sum(b) < 5)
-///   Aggregate(group_by = [a], agg = [sum(b))
+///   Aggregate(group_by = [a], agg = [sum(b)])
 ///     Filter(a > 10)
 /// ```
 ///
 /// # Handling Column Aliases
 ///
-/// This optimizer must sometimes handle re-writing filter expressions when they
-/// pushed, for example if there is a projection that aliases `a+1` to `"b"`:
+/// This optimizer must sometimes handle rewriting filter expressions when they are
+/// pushed. For example, consider a projection that aliases `a+1` to `"b"`:
 ///
 /// ```text
 /// Filter (b > 10)
 ///     Projection: [a+1 AS "b"]  <-- changes the name of `a+1` to `b`
 /// ```
 ///
-/// To apply the filter prior to the `Projection`, all references to `b` must be
+/// To push this filter below the `Projection`, all references to `b` must be
 /// rewritten to `a+1`:
 ///
 /// ```text
-/// Projection: a AS "b"
-///     Filter: (a + 1 > 10)  <--- changed from b to a + 1
+/// Projection: [a+1 AS "b"]
+///     Filter: (a+1 > 10)  <--- changed from b to a+1
 /// ```
 /// # Implementation Notes
 ///
@@ -167,35 +193,21 @@ pub(crate) fn lr_is_preserved(join_type: JoinType) -> (bool, bool) {
         JoinType::Right => (false, true),
         JoinType::Full => (false, false),
         // No columns from the right side of the join can be referenced in output
-        // predicates for semi/anti joins, so whether we specify t/f doesn't matter.
+        // predicates for semi/anti joins. The right side must stay `false`:
+        // `PullUpCorrelatedExpr` uses it to refuse to pull a correlated filter
+        // out of a side that the join does not output.
         JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => (true, false),
         // No columns from the left side of the join can be referenced in output
-        // predicates for semi/anti joins, so whether we specify t/f doesn't matter.
+        // predicates for semi/anti joins. The left side must stay `false`:
+        // `PullUpCorrelatedExpr` uses it to refuse to pull a correlated filter
+        // out of a side that the join does not output.
         JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => (false, true),
     }
 }
 
-/// For a given JOIN type, determine whether each input of the join is preserved
-/// for the join condition (`ON` clause filters).
-///
-/// It is only correct to push filters below a join for preserved inputs.
-///
-/// # Return Value
-/// A tuple of booleans - (left_preserved, right_preserved).
-///
-/// See [`lr_is_preserved`] for a definition of "preserved".
+/// See [`JoinType::on_lr_is_preserved`] for details.
 pub(crate) fn on_lr_is_preserved(join_type: JoinType) -> (bool, bool) {
-    match join_type {
-        JoinType::Inner => (true, true),
-        JoinType::Left => (false, true),
-        JoinType::Right => (true, false),
-        JoinType::Full => (false, false),
-        JoinType::LeftSemi | JoinType::RightSemi => (true, true),
-        JoinType::LeftAnti => (false, true),
-        JoinType::RightAnti => (true, false),
-        JoinType::LeftMark => (false, true),
-        JoinType::RightMark => (true, false),
-    }
+    join_type.on_lr_is_preserved()
 }
 
 /// Evaluates the columns referenced in the given expression to see if they refer
@@ -205,11 +217,11 @@ struct ColumnChecker<'a> {
     /// schema of left join input
     left_schema: &'a DFSchema,
     /// columns in left_schema, computed on demand
-    left_columns: Option<HashSet<Column>>,
+    left_columns: Option<HashSet<ColumnReference<'a>>>,
     /// schema of right join input
     right_schema: &'a DFSchema,
     /// columns in left_schema, computed on demand
-    right_columns: Option<HashSet<Column>>,
+    right_columns: Option<HashSet<ColumnReference<'a>>>,
 }
 
 impl<'a> ColumnChecker<'a> {
@@ -239,38 +251,20 @@ impl<'a> ColumnChecker<'a> {
     }
 }
 
-/// Returns all columns in the schema
-fn schema_columns(schema: &DFSchema) -> HashSet<Column> {
-    schema
-        .iter()
-        .flat_map(|(qualifier, field)| {
-            [
-                Column::new(qualifier.cloned(), field.name()),
-                // we need to push down filter using unqualified column as well
-                Column::new_unqualified(field.name()),
-            ]
-        })
-        .collect::<HashSet<_>>()
-}
-
 /// Determine whether the predicate can evaluate as the join conditions
 fn can_evaluate_as_join_condition(predicate: &Expr) -> Result<bool> {
-    let mut is_evaluate = true;
-    predicate.apply(|expr| match expr {
-        Expr::Column(_)
-        | Expr::Literal(_, _)
-        | Expr::Placeholder(_)
-        | Expr::ScalarVariable(_, _) => Ok(TreeNodeRecursion::Jump),
+    Ok(!predicate.exists(|expr| match expr {
         Expr::Exists { .. }
         | Expr::InSubquery(_)
         | Expr::SetComparison(_)
         | Expr::ScalarSubquery(_)
         | Expr::OuterReferenceColumn(_, _)
-        | Expr::Unnest(_) => {
-            is_evaluate = false;
-            Ok(TreeNodeRecursion::Stop)
-        }
-        Expr::Alias(_)
+        | Expr::Unnest(_) => Ok(true),
+        Expr::Column(_)
+        | Expr::Literal(_, _)
+        | Expr::Placeholder(_)
+        | Expr::ScalarVariable(_, _)
+        | Expr::Alias(_)
         | Expr::BinaryExpr(_)
         | Expr::Like(_)
         | Expr::SimilarTo(_)
@@ -289,15 +283,14 @@ fn can_evaluate_as_join_condition(predicate: &Expr) -> Result<bool> {
         | Expr::Cast(_)
         | Expr::TryCast(_)
         | Expr::InList { .. }
-        | Expr::ScalarFunction(_) => Ok(TreeNodeRecursion::Continue),
-        // TODO: remove the next line after `Expr::Wildcard` is removed
-        #[expect(deprecated)]
-        Expr::AggregateFunction(_)
-        | Expr::WindowFunction(_)
-        | Expr::Wildcard { .. }
-        | Expr::GroupingSet(_) => internal_err!("Unsupported predicate type"),
-    })?;
-    Ok(is_evaluate)
+        | Expr::ScalarFunction(_)
+        | Expr::HigherOrderFunction(_)
+        | Expr::Lambda(_)
+        | Expr::LambdaVariable(_) => Ok(false),
+        Expr::AggregateFunction(_) | Expr::WindowFunction(_) | Expr::GroupingSet(_) => {
+            internal_err!("Unsupported predicate type")
+        }
+    })?)
 }
 
 /// examine OR clause to see if any useful clauses can be extracted and push down.
@@ -335,10 +328,8 @@ fn can_evaluate_as_join_condition(predicate: &Expr) -> Result<bool> {
 /// * do nothing.
 fn extract_or_clauses_for_join<'a>(
     filters: &'a [Expr],
-    schema: &'a DFSchema,
+    schema_cols: &'a HashSet<ColumnReference>,
 ) -> impl Iterator<Item = Expr> + 'a {
-    let schema_columns = schema_columns(schema);
-
     // new formed OR clauses and their column references
     filters.iter().filter_map(move |expr| {
         if let Expr::BinaryExpr(BinaryExpr {
@@ -347,8 +338,8 @@ fn extract_or_clauses_for_join<'a>(
             right,
         }) = expr
         {
-            let left_expr = extract_or_clause(left.as_ref(), &schema_columns);
-            let right_expr = extract_or_clause(right.as_ref(), &schema_columns);
+            let left_expr = extract_or_clause(left.as_ref(), schema_cols);
+            let right_expr = extract_or_clause(right.as_ref(), schema_cols);
 
             // If nothing can be extracted from any sub clauses, do nothing for this OR clause.
             if let (Some(left_expr), Some(right_expr)) = (left_expr, right_expr) {
@@ -370,7 +361,10 @@ fn extract_or_clauses_for_join<'a>(
 /// Otherwise, return None.
 ///
 /// For other clause, apply the rule above to extract clause.
-fn extract_or_clause(expr: &Expr, schema_columns: &HashSet<Column>) -> Option<Expr> {
+fn extract_or_clause(
+    expr: &Expr,
+    schema_columns: &HashSet<ColumnReference>,
+) -> Option<Expr> {
     let mut predicate = None;
 
     match expr {
@@ -428,7 +422,25 @@ fn push_down_all_join(
 ) -> Result<Transformed<LogicalPlan>> {
     let is_inner_join = join.join_type == JoinType::Inner;
     // Get pushable predicates from current optimizer state
-    let (left_preserved, right_preserved) = lr_is_preserved(join.join_type);
+    let (left_preserved, mut right_preserved) = lr_is_preserved(join.join_type);
+    let (on_left_preserved, mut on_right_preserved) = on_lr_is_preserved(join.join_type);
+
+    // Null-aware joins (e.g. `NOT IN` with a nullable subquery) implement SQL
+    // three-valued logic: a NULL join key on the right/subquery side makes the
+    // predicate UNKNOWN and empties the result. Anything pushed into the right
+    // input runs before the join can observe those NULLs, so a null-rejecting
+    // predicate would drop them and silently produce wrong results.
+    // `infer_join_predicates` skips null-aware joins for the same reason.
+    //
+    // `on_right_preserved` is what actually matters here: it is what lets a
+    // right-only join filter — the shape `<constant> NOT IN (<subquery>)`
+    // produces — reach the subquery. `right_preserved` is already false for
+    // every join type that can carry `null_aware` today, so clearing it is
+    // defence in depth.
+    if join.null_aware {
+        right_preserved = false;
+        on_right_preserved = false;
+    }
 
     // The predicates can be divided to three categories:
     // 1) can push through join to its children(left or right)
@@ -436,6 +448,10 @@ fn push_down_all_join(
     // 3) should be kept as filter conditions
     let left_schema = join.left.schema();
     let right_schema = join.right.schema();
+
+    let left_schema_columns = schema_columns(left_schema.as_ref());
+    let right_schema_columns = schema_columns(right_schema.as_ref());
+
     let mut left_push = vec![];
     let mut right_push = vec![];
     let mut keep_predicates = vec![];
@@ -465,29 +481,37 @@ fn push_down_all_join(
     }
 
     let mut on_filter_join_conditions = vec![];
-    let (on_left_preserved, on_right_preserved) = on_lr_is_preserved(join.join_type);
-
-    if !on_filter.is_empty() {
-        for on in on_filter {
-            if on_left_preserved && checker.is_left_only(&on) {
-                left_push.push(on)
-            } else if on_right_preserved && checker.is_right_only(&on) {
-                right_push.push(on)
-            } else {
-                on_filter_join_conditions.push(on)
-            }
+    for on in on_filter {
+        if on_left_preserved && checker.is_left_only(&on) {
+            left_push.push(on)
+        } else if on_right_preserved && checker.is_right_only(&on) {
+            right_push.push(on)
+        } else {
+            on_filter_join_conditions.push(on)
         }
     }
 
     // Extract from OR clause, generate new predicates for both side of join if possible.
     // We only track the unpushable predicates above.
     if left_preserved {
-        left_push.extend(extract_or_clauses_for_join(&keep_predicates, left_schema));
-        left_push.extend(extract_or_clauses_for_join(&join_conditions, left_schema));
+        left_push.extend(extract_or_clauses_for_join(
+            &keep_predicates,
+            &left_schema_columns,
+        ));
+        left_push.extend(extract_or_clauses_for_join(
+            &join_conditions,
+            &left_schema_columns,
+        ));
     }
     if right_preserved {
-        right_push.extend(extract_or_clauses_for_join(&keep_predicates, right_schema));
-        right_push.extend(extract_or_clauses_for_join(&join_conditions, right_schema));
+        right_push.extend(extract_or_clauses_for_join(
+            &keep_predicates,
+            &right_schema_columns,
+        ));
+        right_push.extend(extract_or_clauses_for_join(
+            &join_conditions,
+            &right_schema_columns,
+        ));
     }
 
     // For predicates from join filter, we should check with if a join side is preserved
@@ -495,55 +519,71 @@ fn push_down_all_join(
     if on_left_preserved {
         left_push.extend(extract_or_clauses_for_join(
             &on_filter_join_conditions,
-            left_schema,
+            &left_schema_columns,
         ));
     }
     if on_right_preserved {
         right_push.extend(extract_or_clauses_for_join(
             &on_filter_join_conditions,
-            right_schema,
+            &right_schema_columns,
         ));
     }
 
-    if let Some(predicate) = conjunction(left_push) {
-        join.left = Arc::new(LogicalPlan::Filter(Filter::try_new(predicate, join.left)?));
-    }
-    if let Some(predicate) = conjunction(right_push) {
-        join.right =
-            Arc::new(LogicalPlan::Filter(Filter::try_new(predicate, join.right)?));
-    }
-
     // Add any new join conditions as the non join predicates
+    let join_conditions_empty = join_conditions.is_empty();
     join_conditions.extend(on_filter_join_conditions);
     join.filter = conjunction(join_conditions);
 
+    if join_conditions_empty && left_push.is_empty() && right_push.is_empty() {
+        // wrap the join on the filter whose predicates must be kept, if any
+        return Ok(Transformed::no(with_filters(
+            keep_predicates,
+            LogicalPlan::Join(join),
+        )));
+    }
+
+    if let Some(predicate) = conjunction(left_push) {
+        join.left = Arc::new(LogicalPlan::Filter(Filter::new(predicate, join.left)));
+    }
+
+    if let Some(predicate) = conjunction(right_push) {
+        join.right = Arc::new(LogicalPlan::Filter(Filter::new(predicate, join.right)));
+    }
+
     // wrap the join on the filter whose predicates must be kept, if any
-    let plan = LogicalPlan::Join(join);
-    let plan = if let Some(predicate) = conjunction(keep_predicates) {
-        LogicalPlan::Filter(Filter::try_new(predicate, Arc::new(plan))?)
-    } else {
-        plan
-    };
-    Ok(Transformed::yes(plan))
+    Ok(Transformed::yes(with_filters(
+        keep_predicates,
+        LogicalPlan::Join(join),
+    )))
 }
 
 fn push_down_join(
-    join: Join,
-    parent_predicate: Option<&Expr>,
+    mut join: Join,
+    parent_predicate: Option<Expr>,
 ) -> Result<Transformed<LogicalPlan>> {
     // Split the parent predicate into individual conjunctive parts.
-    let predicates = parent_predicate
-        .map_or_else(Vec::new, |pred| split_conjunction_owned(pred.clone()));
+    let predicates = parent_predicate.map_or_else(Vec::new, split_conjunction_owned);
 
     // Extract conjunctions from the JOIN's ON filter, if present.
     let on_filters = join
         .filter
-        .as_ref()
-        .map_or_else(Vec::new, |filter| split_conjunction_owned(filter.clone()));
+        .take()
+        .map_or_else(Vec::new, split_conjunction_owned);
 
     // Are there any new join predicates that can be inferred from the filter expressions?
-    let inferred_join_predicates =
-        infer_join_predicates(&join, &predicates, &on_filters)?;
+    let inferred_join_predicates = with_debug_timing("infer_join_predicates", || {
+        infer_join_predicates(&join, &predicates, &on_filters)
+    })?;
+
+    if log_enabled!(Level::Debug) {
+        debug!(
+            "push_down_filter: join_type={:?}, parent_predicates={}, on_filters={}, inferred_join_predicates={}",
+            join.join_type,
+            predicates.len(),
+            on_filters.len(),
+            inferred_join_predicates.len()
+        );
+    }
 
     if on_filters.is_empty()
         && predicates.is_empty()
@@ -569,6 +609,17 @@ fn infer_join_predicates(
     predicates: &[Expr],
     on_filters: &[Expr],
 ) -> Result<Vec<Expr>> {
+    // Null-aware joins (e.g. `NOT IN` with a nullable subquery) rely on SQL
+    // three-valued logic: a NULL join key on the right/subquery side makes the
+    // predicate UNKNOWN and empties the result, so those NULLs must reach the
+    // join. Inferring an equi-key predicate here would rewrite a left-side
+    // predicate onto the right side and, because the inferred predicate must be
+    // null-rejecting, drop the subquery's NULL rows and produce wrong results.
+    // Skip inference entirely for null-aware joins.
+    if join.null_aware {
+        return Ok(vec![]);
+    }
+
     // Only allow both side key is column.
     let join_col_keys = join
         .on
@@ -617,7 +668,7 @@ impl InferredPredicates {
     fn new(join_type: JoinType) -> Self {
         Self {
             predicates: vec![],
-            is_inner_join: matches!(join_type, JoinType::Inner),
+            is_inner_join: join_type == JoinType::Inner,
         }
     }
 
@@ -630,7 +681,7 @@ impl InferredPredicates {
             || matches!(
                 is_restrict_null_predicate(
                     predicate.clone(),
-                    replace_map.keys().cloned()
+                    replace_map.keys().copied()
                 ),
                 Ok(true)
             )
@@ -726,8 +777,9 @@ fn infer_join_predicates_impl<
     input_predicates: &[Expr],
     inferred_predicates: &mut InferredPredicates,
 ) -> Result<()> {
+    let mut join_cols_to_replace = HashMap::new();
     for predicate in input_predicates {
-        let mut join_cols_to_replace = HashMap::new();
+        join_cols_to_replace.clear();
 
         for &col in &predicate.column_refs() {
             for (l, r) in join_col_keys.iter() {
@@ -751,6 +803,45 @@ fn infer_join_predicates_impl<
     Ok(())
 }
 
+/// Whether `expr` depends on any of the columns named in `names`.
+///
+/// This is the columns `Expr::column_refs` would collect plus the outer columns
+/// that any subquery inside `expr` correlates on. A subquery records those in
+/// `Subquery::outer_ref_columns` rather than as an `Expr::Column` in the
+/// predicate, and `Expr`'s own traversal does not descend into that field, so
+/// looking only at `column_refs` would report such a predicate as depending on
+/// nothing and let it be pushed past a node that asked to keep those columns.
+fn references_any_column(expr: &Expr, names: &HashSet<String>) -> bool {
+    let mut found = false;
+    expr.apply(|e| {
+        let outer_refs = match e {
+            Expr::Column(col) => {
+                if names.contains(&col.name) {
+                    found = true;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                return Ok(TreeNodeRecursion::Continue);
+            }
+            Expr::Exists(exists) => &exists.subquery.outer_ref_columns,
+            Expr::InSubquery(in_subquery) => &in_subquery.subquery.outer_ref_columns,
+            Expr::ScalarSubquery(subquery) => &subquery.outer_ref_columns,
+            Expr::SetComparison(set_comparison) => {
+                &set_comparison.subquery.outer_ref_columns
+            }
+            _ => return Ok(TreeNodeRecursion::Continue),
+        };
+        if outer_refs.iter().any(|outer_ref| {
+            matches!(outer_ref, Expr::OuterReferenceColumn(_, c) if names.contains(&c.name))
+        }) {
+            found = true;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .expect("traversal is infallible");
+    found
+}
+
 impl OptimizerRule for PushDownFilter {
     fn name(&self) -> &str {
         "push_down_filter"
@@ -760,21 +851,15 @@ impl OptimizerRule for PushDownFilter {
         Some(ApplyOrder::TopDown)
     }
 
-    fn supports_rewrite(&self) -> bool {
-        true
-    }
-
     fn rewrite(
         &self,
         plan: LogicalPlan,
         config: &dyn OptimizerConfig,
     ) -> Result<Transformed<LogicalPlan>> {
-        let _ = config.options();
+        let _ = config;
         if let LogicalPlan::Join(join) = plan {
             return push_down_join(join, None);
-        };
-
-        let plan_schema = Arc::clone(plan.schema());
+        }
 
         let LogicalPlan::Filter(mut filter) = plan else {
             return Ok(Transformed::no(plan));
@@ -782,8 +867,41 @@ impl OptimizerRule for PushDownFilter {
 
         let predicate = split_conjunction_owned(filter.predicate.clone());
         let old_predicate_len = predicate.len();
-        let new_predicates = simplify_predicates(predicate)?;
-        if old_predicate_len != new_predicates.len() {
+        let new_predicates =
+            with_debug_timing("simplify_predicates", || simplify_predicates(predicate))?;
+
+        if log_enabled!(Level::Debug) {
+            debug!(
+                "push_down_filter: simplify_predicates old_count={}, new_count={}",
+                old_predicate_len,
+                new_predicates.len()
+            );
+        }
+
+        // Place cheap predicates before expensive ones, so the `AND`
+        // evaluator's right-side short-circuit can skip evaluating expensive
+        // predicates on rows that have already been filtered out.
+        let (new_predicates, reorder_changed) = reorder_predicates(new_predicates);
+
+        // An OR branch can change without changing the number of conjuncts.
+        // Ignore permutations from grouping comparisons by column: the cost
+        // reordering above decides when to change predicate evaluation order.
+        let predicates_changed = if old_predicate_len != new_predicates.len() {
+            true
+        } else {
+            let old_predicates = split_conjunction(&filter.predicate);
+            new_predicates
+                .iter()
+                .zip(&old_predicates)
+                .any(|(new, old)| new != *old)
+                && {
+                    let new_predicates: IndexSet<_> = new_predicates.iter().collect();
+                    old_predicates
+                        .iter()
+                        .any(|old| !new_predicates.contains(old))
+                }
+        };
+        if predicates_changed || reorder_changed {
             let Some(new_predicate) = conjunction(new_predicates) else {
                 // new_predicates is empty - remove the filter entirely
                 // Return the child plan without the filter
@@ -792,49 +910,76 @@ impl OptimizerRule for PushDownFilter {
             filter.predicate = new_predicate;
         }
 
-        match Arc::unwrap_or_clone(filter.input) {
-            LogicalPlan::Filter(child_filter) => {
-                let parents_predicates = split_conjunction_owned(filter.predicate);
+        // A provider accepting Exact pushdown would absorb FALSE into its scan,
+        // hiding the contradiction from EliminateFilter and still invoking scan().
+        if matches!(
+            filter.predicate,
+            Expr::Literal(ScalarValue::Boolean(Some(false)), _)
+        ) {
+            return Ok(Transformed::yes(LogicalPlan::EmptyRelation(
+                EmptyRelation {
+                    produce_one_row: false,
+                    schema: Arc::clone(filter.input.schema()),
+                },
+            )));
+        }
 
-                // remove duplicated filters
-                let child_predicates = split_conjunction_owned(child_filter.predicate);
-                let new_predicates = parents_predicates
-                    .into_iter()
-                    .chain(child_predicates)
-                    // use IndexSet to remove dupes while preserving predicate order
-                    .collect::<IndexSet<_>>()
-                    .into_iter()
-                    .collect::<Vec<_>>();
+        // If the child has a fetch (limit) or skip (offset), pushing a filter
+        // below it would change semantics: the limit/offset should apply before
+        // the filter, not after.
+        if filter.input.fetch()?.is_some() || filter.input.skip()?.is_some() {
+            return Ok(Transformed::new(
+                LogicalPlan::Filter(filter),
+                predicates_changed || reorder_changed,
+                TreeNodeRecursion::Continue,
+            ));
+        }
+
+        let result = match Arc::unwrap_or_clone(filter.input) {
+            LogicalPlan::Filter(mut child_filter) => {
+                // Child filters first to preserve execution order.
+                // Use IndexSet to remove duplicates while preserving predicate order.
+                let new_predicates: IndexSet<Expr> =
+                    split_conjunction_owned(child_filter.predicate)
+                        .into_iter()
+                        .chain(split_conjunction_owned(filter.predicate))
+                        .collect();
 
                 let Some(new_predicate) = conjunction(new_predicates) else {
                     return plan_err!("at least one expression exists");
                 };
-                let new_filter = LogicalPlan::Filter(Filter::try_new(
-                    new_predicate,
-                    child_filter.input,
-                )?);
-                self.rewrite(new_filter, config)
+
+                child_filter.predicate = new_predicate;
+                self.rewrite(LogicalPlan::Filter(child_filter), config)
             }
-            LogicalPlan::Repartition(repartition) => {
-                let new_filter =
-                    Filter::try_new(filter.predicate, Arc::clone(&repartition.input))
-                        .map(LogicalPlan::Filter)?;
-                insert_below(LogicalPlan::Repartition(repartition), new_filter)
+            LogicalPlan::Repartition(mut repartition) => {
+                filter.input = repartition.input;
+                repartition.input = Arc::new(LogicalPlan::Filter(filter));
+                Ok(Transformed::yes(LogicalPlan::Repartition(repartition)))
             }
             LogicalPlan::Distinct(distinct) => {
-                let new_filter =
-                    Filter::try_new(filter.predicate, Arc::clone(distinct.input()))
-                        .map(LogicalPlan::Filter)?;
-                insert_below(LogicalPlan::Distinct(distinct), new_filter)
+                let distinct = match distinct {
+                    Distinct::All(input) => {
+                        filter.input = input;
+                        Distinct::All(Arc::new(LogicalPlan::Filter(filter)))
+                    }
+                    Distinct::On(mut distinct) => {
+                        filter.input = distinct.input;
+                        distinct.input = Arc::new(LogicalPlan::Filter(filter));
+                        Distinct::On(distinct)
+                    }
+                };
+
+                Ok(Transformed::yes(LogicalPlan::Distinct(distinct)))
             }
-            LogicalPlan::Sort(sort) => {
-                let new_filter =
-                    Filter::try_new(filter.predicate, Arc::clone(&sort.input))
-                        .map(LogicalPlan::Filter)?;
-                insert_below(LogicalPlan::Sort(sort), new_filter)
+            LogicalPlan::Sort(mut sort) => {
+                filter.input = sort.input;
+                sort.input = Arc::new(LogicalPlan::Filter(filter));
+                Ok(Transformed::yes(LogicalPlan::Sort(sort)))
             }
-            LogicalPlan::SubqueryAlias(subquery_alias) => {
-                let mut replace_map = HashMap::new();
+            LogicalPlan::SubqueryAlias(mut subquery_alias) => {
+                let mut replace_map =
+                    HashMap::with_capacity(subquery_alias.input.schema().fields().len());
                 for (i, (qualifier, field)) in
                     subquery_alias.input.schema().iter().enumerate()
                 {
@@ -845,30 +990,24 @@ impl OptimizerRule for PushDownFilter {
                         Expr::Column(Column::new(qualifier.cloned(), field.name())),
                     );
                 }
-                let new_predicate = replace_cols_by_name(filter.predicate, &replace_map)?;
 
-                let new_filter = LogicalPlan::Filter(Filter::try_new(
-                    new_predicate,
-                    Arc::clone(&subquery_alias.input),
-                )?);
-                insert_below(LogicalPlan::SubqueryAlias(subquery_alias), new_filter)
+                filter.predicate = replace_cols_by_name(filter.predicate, &replace_map)?;
+                filter.input = subquery_alias.input;
+                subquery_alias.input = Arc::new(LogicalPlan::Filter(filter));
+                Ok(Transformed::yes(LogicalPlan::SubqueryAlias(subquery_alias)))
             }
             LogicalPlan::Projection(projection) => {
                 let predicates = split_conjunction_owned(filter.predicate.clone());
-                let (new_projection, keep_predicate) =
+                let (mut result, keep_predicates) =
                     rewrite_projection(predicates, projection)?;
-                if new_projection.transformed {
-                    match keep_predicate {
-                        None => Ok(new_projection),
-                        Some(keep_predicate) => new_projection.map_data(|child_plan| {
-                            Filter::try_new(keep_predicate, Arc::new(child_plan))
-                                .map(LogicalPlan::Filter)
-                        }),
-                    }
+                if result.transformed {
+                    result.data = with_filters(keep_predicates, result.data)
                 } else {
-                    filter.input = Arc::new(new_projection.data);
-                    Ok(Transformed::no(LogicalPlan::Filter(filter)))
+                    filter.input = Arc::new(result.data);
+                    result.data = LogicalPlan::Filter(filter)
                 }
+
+                Ok(result)
             }
             LogicalPlan::Unnest(mut unnest) => {
                 let predicates = split_conjunction_owned(filter.predicate.clone());
@@ -879,11 +1018,10 @@ impl OptimizerRule for PushDownFilter {
                 for idx in &unnest.struct_type_columns {
                     let (sub_qualifier, field) =
                         unnest.input.schema().qualified_field(*idx);
-                    let field_name = field.name().clone();
-
                     if let DataType::Struct(children) = field.data_type() {
+                        let field_name = field.name();
                         for child in children {
-                            let child_name = child.name().clone();
+                            let child_name = child.name();
                             unnest_struct_columns.push(Column::new(
                                 sub_qualifier.cloned(),
                                 format!("{field_name}.{child_name}"),
@@ -892,9 +1030,10 @@ impl OptimizerRule for PushDownFilter {
                     }
                 }
 
+                let mut accum: HashSet<Column> = HashSet::new();
                 for predicate in predicates {
                     // collect all the Expr::Column in predicate recursively
-                    let mut accum: HashSet<Column> = HashSet::new();
+                    accum.clear();
                     expr_to_columns(&predicate, &mut accum)?;
 
                     let contains_list_columns =
@@ -915,7 +1054,11 @@ impl OptimizerRule for PushDownFilter {
                 // If no non-unnest predicates exist, early return
                 if non_unnest_predicates.is_empty() {
                     filter.input = Arc::new(LogicalPlan::Unnest(unnest));
-                    return Ok(Transformed::no(LogicalPlan::Filter(filter)));
+                    return Ok(Transformed::new(
+                        LogicalPlan::Filter(filter),
+                        predicates_changed || reorder_changed,
+                        TreeNodeRecursion::Continue,
+                    ));
                 }
 
                 // Push down non-unnest filter predicate
@@ -926,30 +1069,23 @@ impl OptimizerRule for PushDownFilter {
                 //   Filter
                 //     Unnest Input (Projection)
 
-                let unnest_input = std::mem::take(&mut unnest.input);
-
-                let filter_with_unnest_input = LogicalPlan::Filter(Filter::try_new(
-                    conjunction(non_unnest_predicates).unwrap(), // Safe to unwrap since non_unnest_predicates is not empty.
-                    unnest_input,
-                )?);
-
+                // Safe to unwrap since non_unnest_predicates is not empty.
+                filter.predicate = conjunction(non_unnest_predicates).unwrap();
+                filter.input = unnest.input;
                 // Directly assign new filter plan as the new unnest's input.
                 // The new filter plan will go through another rewrite pass since the rule itself
                 // is applied recursively to all the child from top to down
-                let unnest_plan =
-                    insert_below(LogicalPlan::Unnest(unnest), filter_with_unnest_input)?;
-
-                match conjunction(unnest_predicates) {
-                    None => Ok(unnest_plan),
-                    Some(predicate) => Ok(Transformed::yes(LogicalPlan::Filter(
-                        Filter::try_new(predicate, Arc::new(unnest_plan.data))?,
-                    ))),
-                }
+                unnest.input = Arc::new(LogicalPlan::Filter(filter));
+                Ok(Transformed::yes(with_filters(
+                    unnest_predicates,
+                    LogicalPlan::Unnest(unnest),
+                )))
             }
-            LogicalPlan::Union(ref union) => {
+            LogicalPlan::Union(mut union) => {
                 let mut inputs = Vec::with_capacity(union.inputs.len());
-                for input in &union.inputs {
-                    let mut replace_map = HashMap::new();
+                let mut replace_map = HashMap::with_capacity(union.schema.fields().len());
+                for input in union.inputs {
+                    replace_map.clear();
                     for (i, (qualifier, field)) in input.schema().iter().enumerate() {
                         let (union_qualifier, union_field) =
                             union.schema.qualified_field(i);
@@ -961,72 +1097,71 @@ impl OptimizerRule for PushDownFilter {
 
                     let push_predicate =
                         replace_cols_by_name(filter.predicate.clone(), &replace_map)?;
-                    inputs.push(Arc::new(LogicalPlan::Filter(Filter::try_new(
+                    inputs.push(Arc::new(LogicalPlan::Filter(Filter::new(
                         push_predicate,
-                        Arc::clone(input),
-                    )?)))
+                        input,
+                    ))))
                 }
-                Ok(Transformed::yes(LogicalPlan::Union(Union {
-                    inputs,
-                    schema: Arc::clone(&plan_schema),
-                })))
+
+                union.inputs = inputs;
+                Ok(Transformed::yes(LogicalPlan::Union(union)))
             }
-            LogicalPlan::Aggregate(agg) => {
+            LogicalPlan::Aggregate(mut agg) => {
                 // We can push down Predicate which in groupby_expr.
-                let group_expr_columns = agg
+                // Volatile group keys are excluded: below the aggregate, the
+                // predicate would evaluate the key again and see a different
+                // value than the one used for grouping.
+                let non_volatile_group_exprs: Vec<Expr> = agg
                     .group_expr
                     .iter()
-                    .map(|e| {
-                        let (relation, name) = e.qualified_name();
-                        Column::new(relation, name)
-                    })
-                    .collect::<HashSet<_>>();
+                    .filter(|expr| !expr.is_volatile())
+                    .cloned()
+                    .collect();
+                let group_expr_columns = expr_columns(&non_volatile_group_exprs);
+                let emits_on_empty = aggregate_emits_on_empty_input(&agg.group_expr);
+
+                // As for plan Filter: Column(a+b) > 0 -- Agg: groupby:[Column(a)+Column(b)]
+                // After push, we need to replace `a+b` with Column(a)+Column(b)
+                // So we need create a replace_map, add {`a+b` --> Expr(Column(a)+Column(b))}
+                //
+                // Keyed by the output column, the same key `group_expr_columns`
+                // is built from, so a predicate admitted below cannot miss its
+                // replacement. See `replace_cols_by_column` for why the flat
+                // name is not enough.
+                let mut replace_map = HashMap::with_capacity(agg.group_expr.len());
+                for expr in &agg.group_expr {
+                    let (relation, name) = expr.qualified_name();
+                    replace_map.insert(Column::new(relation, name), unalias(expr));
+                }
 
                 let predicates = split_conjunction_owned(filter.predicate);
-
                 let mut keep_predicates = vec![];
                 let mut push_predicates = vec![];
                 for expr in predicates {
                     let cols = expr.column_refs();
-                    if cols.iter().all(|c| group_expr_columns.contains(c)) {
-                        push_predicates.push(expr);
+                    // A grand total emits a row even when the predicate empties its input.
+                    if !expr.is_volatile()
+                        && !emits_on_empty
+                        && cols.iter().all(|c| group_expr_columns.contains(c))
+                    {
+                        push_predicates.push(replace_cols_by_column(expr, &replace_map)?);
                     } else {
                         keep_predicates.push(expr);
                     }
                 }
 
-                // As for plan Filter: Column(a+b) > 0 -- Agg: groupby:[Column(a)+Column(b)]
-                // After push, we need to replace `a+b` with Column(a)+Column(b)
-                // So we need create a replace_map, add {`a+b` --> Expr(Column(a)+Column(b))}
-                let mut replace_map = HashMap::new();
-                for expr in &agg.group_expr {
-                    replace_map.insert(expr.schema_name().to_string(), expr.clone());
-                }
-                let replaced_push_predicates = push_predicates
-                    .into_iter()
-                    .map(|expr| replace_cols_by_name(expr, &replace_map))
-                    .collect::<Result<Vec<_>>>()?;
+                // If we have a filter to push, we push it down to the input of the aggregate
+                let result = if let Some(predicate) = conjunction(push_predicates) {
+                    filter.predicate = predicate;
+                    filter.input = agg.input;
+                    agg.input = Arc::new(LogicalPlan::Filter(filter));
+                    Transformed::yes(LogicalPlan::Aggregate(agg))
+                } else {
+                    Transformed::no(LogicalPlan::Aggregate(agg))
+                };
 
-                let agg_input = Arc::clone(&agg.input);
-                Transformed::yes(LogicalPlan::Aggregate(agg))
-                    .transform_data(|new_plan| {
-                        // If we have a filter to push, we push it down to the input of the aggregate
-                        if let Some(predicate) = conjunction(replaced_push_predicates) {
-                            let new_filter = make_filter(predicate, agg_input)?;
-                            insert_below(new_plan, new_filter)
-                        } else {
-                            Ok(Transformed::no(new_plan))
-                        }
-                    })?
-                    .map_data(|child_plan| {
-                        // if there are any remaining predicates we can't push, add them
-                        // back as a filter
-                        if let Some(predicate) = conjunction(keep_predicates) {
-                            make_filter(predicate, Arc::new(child_plan))
-                        } else {
-                            Ok(child_plan)
-                        }
-                    })
+                // If there are any remaining predicates we can't push, add them back as a filter
+                result.map_data(|plan| Ok(with_filters(keep_predicates, plan)))
             }
             // Tries to push filters based on the partition key(s) of the window function(s) used.
             // Example:
@@ -1038,22 +1173,18 @@ impl OptimizerRule for PushDownFilter {
             //     Filter: (b > 1) and (c > 1)
             //      Window: func() PARTITION BY [a] ...
             //        Filter: (a > 1)
-            LogicalPlan::Window(window) => {
+            LogicalPlan::Window(mut window) => {
                 // Retrieve the set of potential partition keys where we can push filters by.
                 // Unlike aggregations, where there is only one statement per SELECT, there can be
                 // multiple window functions, each with potentially different partition keys.
                 // Therefore, we need to ensure that any potential partition key returned is used in
                 // ALL window functions. Otherwise, filters cannot be pushed by through that column.
-                let extract_partition_keys = |func: &WindowFunction| {
-                    func.params
-                        .partition_by
-                        .iter()
-                        .map(|c| {
-                            let (relation, name) = c.qualified_name();
-                            Column::new(relation, name)
-                        })
-                        .collect::<HashSet<_>>()
-                };
+                // Arrow buffer memory accounting does not affect expression hashing.
+                fn extract_partition_keys(func: &WindowFunction) -> HashSet<&Expr> {
+                    func.params.partition_by.iter().collect()
+                }
+
+                // Arrow buffer memory accounting does not affect expression hashing.
                 let potential_partition_keys = window
                     .window_expr
                     .iter()
@@ -1087,8 +1218,11 @@ impl OptimizerRule for PushDownFilter {
                 let mut keep_predicates = vec![];
                 let mut push_predicates = vec![];
                 for expr in predicates {
-                    let cols = expr.column_refs();
-                    if cols.iter().all(|c| potential_partition_keys.contains(c)) {
+                    // A volatile predicate has to stay above the window: pushing it
+                    // changes which rows the window function sees.
+                    if !expr.is_volatile()
+                        && reads_only_partition_keys(&expr, &potential_partition_keys)?
+                    {
                         push_predicates.push(expr);
                     } else {
                         keep_predicates.push(expr);
@@ -1096,99 +1230,142 @@ impl OptimizerRule for PushDownFilter {
                 }
 
                 // Unlike with aggregations, there are no cases where we have to replace, e.g.,
-                // `a+b` with Column(a)+Column(b). This is because partition expressions are not
-                // available as standalone columns to the user. For example, while an aggregation on
-                // `a+b` becomes Column(a + b), in a window partition it becomes
-                // `func() PARTITION BY [a + b] ...`. Thus, filters on expressions always remain in
-                // place, so we can use `push_predicates` directly. This is consistent with other
-                // optimizers, such as the one used by Postgres.
+                // `a+b` with Column(a+b). This is because partition expressions are not available
+                // as standalone columns to the user: while an aggregation on `a+b` becomes
+                // Column(a + b), in a window partition it stays `func() PARTITION BY [a + b] ...`.
+                // That is why the predicate is matched against the key expressions themselves and
+                // can be pushed unchanged.
 
-                let window_input = Arc::clone(&window.input);
-                Transformed::yes(LogicalPlan::Window(window))
-                    .transform_data(|new_plan| {
-                        // If we have a filter to push, we push it down to the input of the window
-                        if let Some(predicate) = conjunction(push_predicates) {
-                            let new_filter = make_filter(predicate, window_input)?;
-                            insert_below(new_plan, new_filter)
-                        } else {
-                            Ok(Transformed::no(new_plan))
-                        }
-                    })?
-                    .map_data(|child_plan| {
-                        // if there are any remaining predicates we can't push, add them
-                        // back as a filter
-                        if let Some(predicate) = conjunction(keep_predicates) {
-                            make_filter(predicate, Arc::new(child_plan))
-                        } else {
-                            Ok(child_plan)
-                        }
-                    })
+                // If we have a filter to push, we push it down to the input of the aggregate
+                let result = if let Some(predicate) = conjunction(push_predicates) {
+                    filter.predicate = predicate;
+                    filter.input = window.input;
+                    window.input = Arc::new(LogicalPlan::Filter(filter));
+                    Transformed::yes(LogicalPlan::Window(window))
+                } else {
+                    Transformed::no(LogicalPlan::Window(window))
+                };
+
+                // If there are any remaining predicates we can't push, add them back as a filter
+                result.map_data(|plan| Ok(with_filters(keep_predicates, plan)))
             }
-            LogicalPlan::Join(join) => push_down_join(join, Some(&filter.predicate)),
-            LogicalPlan::TableScan(scan) => {
-                let filter_predicates = split_conjunction(&filter.predicate);
-
-                let (volatile_filters, non_volatile_filters): (Vec<&Expr>, Vec<&Expr>) =
-                    filter_predicates
+            LogicalPlan::Join(join) => push_down_join(join, Some(filter.predicate)),
+            // Pushes deterministic left-only predicates below the ASOF join and
+            // mirrors eligible equality-key predicates to the right input.
+            // Example:
+            //   Before:
+            //     Filter: l.key = 42
+            //       AsOfJoin: on=[l.key = r.key]
+            //         Left
+            //         Right
+            //   ---
+            //   After:
+            //     AsOfJoin: on=[l.key = r.key]
+            //       Filter: l.key = 42
+            //         Left
+            //       Filter: r.key = 42
+            //         Right
+            LogicalPlan::AsOfJoin(mut join) => {
+                // ASOF emits exactly one output row per left row without
+                // changing left values, so deterministic left-only predicates
+                // can run before matching. Right or mixed predicates must stay
+                // above the join because unmatched right fields are NULL-padded.
+                let (push_predicates, keep_predicates): (Vec<_>, Vec<_>) =
+                    split_conjunction_owned(filter.predicate)
                         .into_iter()
-                        .partition(|pred| pred.is_volatile());
+                        .partition(|predicate| {
+                            !predicate.is_volatile()
+                                && predicate.column_refs().iter().all(|column| {
+                                    join.left.schema().is_column_from_schema(column)
+                                })
+                        });
 
-                // Check which non-volatile filters are supported by source
-                let supported_filters = scan
-                    .source
-                    .supports_filters_pushdown(non_volatile_filters.as_slice())?;
-                assert_eq_or_internal_err!(
-                    non_volatile_filters.len(),
-                    supported_filters.len(),
-                    "Vec returned length: {} from supports_filters_pushdown is not the same size as the filters passed, which length is: {}",
-                    supported_filters.len(),
-                    non_volatile_filters.len()
-                );
-
-                // Compose scan filters from non-volatile filters of `Exact` or `Inexact` pushdown type
-                let zip = non_volatile_filters.into_iter().zip(supported_filters);
-
-                let new_scan_filters = zip
-                    .clone()
-                    .filter(|(_, res)| res != &TableProviderFilterPushDown::Unsupported)
-                    .map(|(pred, _)| pred);
-
-                // Add new scan filters
-                let new_scan_filters: Vec<Expr> = scan
-                    .filters
+                // Every matching pair has equal key values, so a deterministic
+                // predicate that refers only to left keys also holds for the
+                // corresponding right keys. Expression-based join keys are not
+                // mirrored because they cannot be replaced column-for-column.
+                let key_replacements = join
+                    .on
                     .iter()
-                    .chain(new_scan_filters)
-                    .unique()
-                    .cloned()
-                    .collect();
-
-                // Compose predicates to be of `Unsupported` or `Inexact` pushdown type, and also include volatile filters
-                let new_predicate: Vec<Expr> = zip
-                    .filter(|(_, res)| res != &TableProviderFilterPushDown::Exact)
-                    .map(|(pred, _)| pred)
-                    .chain(volatile_filters)
-                    .cloned()
-                    .collect();
-
-                let new_scan = LogicalPlan::TableScan(TableScan {
-                    filters: new_scan_filters,
-                    ..scan
-                });
-
-                Transformed::yes(new_scan).transform_data(|new_scan| {
-                    if let Some(predicate) = conjunction(new_predicate) {
-                        make_filter(predicate, Arc::new(new_scan)).map(Transformed::yes)
-                    } else {
-                        Ok(Transformed::no(new_scan))
+                    .filter_map(|(left, right)| {
+                        Some((left.try_as_col()?, right.try_as_col()?))
+                    })
+                    .collect::<HashMap<_, _>>();
+                let mut right_predicates = Vec::new();
+                for predicate in &push_predicates {
+                    let columns = predicate.column_refs();
+                    if !columns.is_empty()
+                        && columns
+                            .iter()
+                            .all(|column| key_replacements.contains_key(column))
+                    {
+                        right_predicates
+                            .push(replace_col(predicate.clone(), &key_replacements)?);
                     }
-                })
+                }
+                if let Some(predicate) = conjunction(right_predicates) {
+                    join.right =
+                        Arc::new(LogicalPlan::Filter(Filter::new(predicate, join.right)));
+                }
+
+                let result = if let Some(predicate) = conjunction(push_predicates) {
+                    filter.predicate = predicate;
+                    filter.input = join.left;
+                    join.left = Arc::new(LogicalPlan::Filter(filter));
+                    Transformed::yes(LogicalPlan::AsOfJoin(join))
+                } else {
+                    Transformed::no(LogicalPlan::AsOfJoin(join))
+                };
+
+                result.map_data(|plan| Ok(with_filters(keep_predicates, plan)))
+            }
+            LogicalPlan::TableScan(scan) => {
+                let pushed = push_down_into_table_scan(
+                    &scan,
+                    split_conjunction(&filter.predicate).into_iter().enumerate(),
+                )?;
+                match pushed {
+                    Some((scan, exact)) => Ok(Transformed::yes(with_filters(
+                        without_exact(split_conjunction_owned(filter.predicate), &exact),
+                        LogicalPlan::TableScan(scan),
+                    ))),
+                    // The filter keeps its predicate as it is. A predicate
+                    // rebuilt from its conjuncts can associate differently.
+                    None => {
+                        filter.input = Arc::new(LogicalPlan::TableScan(scan));
+                        Ok(Transformed::new(
+                            LogicalPlan::Filter(filter),
+                            predicates_changed || reorder_changed,
+                            TreeNodeRecursion::Continue,
+                        ))
+                    }
+                }
+            }
+            LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
+                // The output is the output of the continuation, so the filter
+                // moves onto the continuation. The body is shared by every scan
+                // of the CTE and is never filtered for one of them.
+                let cte = cte.map_continuation(|continuation| {
+                    Filter::try_new(filter.predicate, Arc::new(continuation))
+                        .map(|filter| Transformed::yes(LogicalPlan::Filter(filter)))
+                })?;
+                Ok(Transformed::yes(cte.data.into()))
+            }
+            // A scan reads the shared body, so the filter stays above it.
+            scan @ LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(_)) => {
+                filter.input = Arc::new(scan);
+                Ok(Transformed::no(LogicalPlan::Filter(filter)))
             }
             LogicalPlan::Extension(extension_plan) => {
                 // This check prevents the Filter from being removed when the extension node has no children,
                 // so we return the original Filter unchanged.
                 if extension_plan.node.inputs().is_empty() {
                     filter.input = Arc::new(LogicalPlan::Extension(extension_plan));
-                    return Ok(Transformed::no(LogicalPlan::Filter(filter)));
+                    return Ok(Transformed::new(
+                        LogicalPlan::Filter(filter),
+                        predicates_changed || reorder_changed,
+                        TreeNodeRecursion::Continue,
+                    ));
                 }
                 let prevent_cols =
                     extension_plan.node.prevent_predicate_push_down_columns();
@@ -1196,22 +1373,20 @@ impl OptimizerRule for PushDownFilter {
                 // determine if we can push any predicates down past the extension node
 
                 // each element is true for push, false to keep
-                let predicate_push_or_keep = split_conjunction(&filter.predicate)
-                    .iter()
-                    .map(|expr| {
-                        let cols = expr.column_refs();
-                        if cols.iter().any(|c| prevent_cols.contains(&c.name)) {
-                            Ok(false) // No push (keep)
-                        } else {
-                            Ok(true) // push
-                        }
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                let predicate_push_or_keep: Vec<bool> =
+                    split_conjunction(&filter.predicate)
+                        .iter()
+                        .map(|expr| !references_any_column(expr, &prevent_cols))
+                        .collect();
 
                 // all predicates are kept, no changes needed
                 if predicate_push_or_keep.iter().all(|&x| !x) {
                     filter.input = Arc::new(LogicalPlan::Extension(extension_plan));
-                    return Ok(Transformed::no(LogicalPlan::Filter(filter)));
+                    return Ok(Transformed::new(
+                        LogicalPlan::Filter(filter),
+                        predicates_changed || reorder_changed,
+                        TreeNodeRecursion::Continue,
+                    ));
                 }
 
                 // going to push some predicates down, so split the predicates
@@ -1219,7 +1394,7 @@ impl OptimizerRule for PushDownFilter {
                 let mut push_predicates = vec![];
                 for (push, expr) in predicate_push_or_keep
                     .into_iter()
-                    .zip(split_conjunction_owned(filter.predicate).into_iter())
+                    .zip(split_conjunction_owned(filter.predicate))
                 {
                     if !push {
                         keep_predicates.push(expr);
@@ -1228,39 +1403,35 @@ impl OptimizerRule for PushDownFilter {
                     }
                 }
 
-                let new_children = match conjunction(push_predicates) {
-                    Some(predicate) => extension_plan
-                        .node
-                        .inputs()
-                        .into_iter()
-                        .map(|child| {
-                            Ok(LogicalPlan::Filter(Filter::try_new(
-                                predicate.clone(),
-                                Arc::new(child.clone()),
-                            )?))
-                        })
-                        .collect::<Result<Vec<_>>>()?,
-                    None => extension_plan.node.inputs().into_iter().cloned().collect(),
-                };
-                // extension with new inputs.
-                let child_plan = LogicalPlan::Extension(extension_plan);
-                let new_extension =
-                    child_plan.with_new_exprs(child_plan.expressions(), new_children)?;
+                // Unwrap - push_predicates is not empty, predicate_push_or_keep checked.
+                let predicate = conjunction(push_predicates).unwrap();
+                let new_children = extension_plan
+                    .node
+                    .inputs()
+                    .into_iter()
+                    .map(|child| {
+                        LogicalPlan::Filter(Filter::new(
+                            predicate.clone(),
+                            Arc::new(child.clone()),
+                        ))
+                    })
+                    .collect();
 
-                let new_plan = match conjunction(keep_predicates) {
-                    Some(predicate) => LogicalPlan::Filter(Filter::try_new(
-                        predicate,
-                        Arc::new(new_extension),
-                    )?),
-                    None => new_extension,
-                };
-                Ok(Transformed::yes(new_plan))
+                // extension with new inputs.
+                let extension = LogicalPlan::Extension(extension_plan);
+                let new_plan =
+                    extension.with_new_exprs(extension.expressions(), new_children)?;
+                Ok(Transformed::yes(with_filters(keep_predicates, new_plan)))
             }
             child => {
                 filter.input = Arc::new(child);
                 Ok(Transformed::no(LogicalPlan::Filter(filter)))
             }
-        }
+        };
+        result.map(|mut result| {
+            result.transformed |= predicates_changed || reorder_changed;
+            result
+        })
     }
 }
 
@@ -1294,88 +1465,225 @@ impl OptimizerRule for PushDownFilter {
 fn rewrite_projection(
     predicates: Vec<Expr>,
     mut projection: Projection,
-) -> Result<(Transformed<LogicalPlan>, Option<Expr>)> {
-    // A projection is filter-commutable if it do not contain volatile predicates or contain volatile
-    // predicates that are not used in the filter. However, we should re-writes all predicate expressions.
-    // collect projection.
-    let (volatile_map, non_volatile_map): (HashMap<_, _>, HashMap<_, _>) = projection
+) -> Result<(Transformed<LogicalPlan>, Vec<Expr>)> {
+    // Precedence rule: a filter never moves below a pure extraction projection.
+    //
+    // `PushDownLeafProjections` moves such a projection below an adjacent
+    // filter, so a filter that moved below it is put back above it in the same
+    // optimizer pass. The two rules then undo each other on every pass until
+    // the pass limit stops them, and the surviving plan is decided by rule
+    // order alone. `PushDownFilter` yields here, because the extraction
+    // projection is the node the source absorbs: leaving it at the bottom keeps
+    // Parquet struct field pruning.
+    //
+    // See the module documentation of `extract_leaf_expressions` for the
+    // full statement of the invariant.
+    //
+    // The filter node stays above, but a predicate that reads only
+    // pass-through columns is still offered to a scan directly below. The
+    // filter can reach this position after the pass that created the
+    // extraction projection, for example when a rewrite puts a filter on an
+    // optimized subtree and optimizes the result again. Without this step the
+    // source would never see the predicate.
+    if is_pure_extraction_projection(&projection.expr) {
+        return push_down_through_extraction_projection_into_scan(predicates, projection);
+    }
+
+    // Partition projection expressions into non-pushable vs pushable.
+    // Non-pushable expressions are volatile (must not be duplicated) or
+    // MoveTowardsLeafNodes (cheap expressions like get_field where re-inlining
+    // into a filter causes optimizer instability — ExtractLeafExpressions will
+    // undo the push-down, creating an infinite loop that runs until the
+    // iteration limit is hit).
+    //
+    // Keyed by the output column rather than its flat name, for the reason
+    // given on `replace_cols_by_column`. `EliminateGroupByConstant` can leave a
+    // projection that outputs both `t.a` and `CAST(t.a AS ...)` under that one
+    // name.
+    let (non_pushable_map, pushable_map): (HashMap<_, _>, HashMap<_, _>) = projection
         .schema
         .iter()
         .zip(projection.expr.iter())
         .map(|((qualifier, field), expr)| {
-            // strip alias, as they should not be part of filters
-            let expr = expr.clone().unalias();
-
-            (qualified_name(qualifier, field.name()), expr)
+            (Column::new(qualifier.cloned(), field.name()), unalias(expr))
         })
-        .partition(|(_, value)| value.is_volatile());
+        .partition(|(_, value)| {
+            value.is_volatile()
+                || value.placement() == ExpressionPlacement::MoveTowardsLeafNodes
+        });
 
     let mut push_predicates = vec![];
     let mut keep_predicates = vec![];
     for expr in predicates {
-        if contain(&expr, &volatile_map) {
+        if contains_column(&expr, &non_pushable_map) {
             keep_predicates.push(expr);
         } else {
             push_predicates.push(expr);
         }
     }
 
-    match conjunction(push_predicates) {
-        Some(expr) => {
-            // re-write all filters based on this projection
-            // E.g. in `Filter: b\n  Projection: a > 1 as b`, we can swap them, but the filter must be "a > 1"
-            let new_filter = LogicalPlan::Filter(Filter::try_new(
-                replace_cols_by_name(expr, &non_volatile_map)?,
-                std::mem::take(&mut projection.input),
-            )?);
+    let projection = if let Some(expr) = conjunction(push_predicates) {
+        // re-write all filters based on this projection
+        // E.g. in `Filter: b\n  Projection: a > 1 as b`, we can swap them, but the filter must be "a > 1"
+        projection.input = Arc::new(LogicalPlan::Filter(Filter::new(
+            replace_cols_by_column(expr, &pushable_map)?,
+            projection.input,
+        )));
 
-            projection.input = Arc::new(new_filter);
+        Transformed::yes(LogicalPlan::Projection(projection))
+    } else {
+        Transformed::no(LogicalPlan::Projection(projection))
+    };
 
-            Ok((
-                Transformed::yes(LogicalPlan::Projection(projection)),
-                conjunction(keep_predicates),
-            ))
-        }
-        None => Ok((Transformed::no(LogicalPlan::Projection(projection)), None)),
+    Ok((projection, keep_predicates))
+}
+
+/// Offers the indexed `candidates` to the source of `scan`.
+///
+/// Returns the scan with every accepted predicate recorded, and the positions
+/// of the predicates the source applies exactly. Returns `None` when nothing
+/// changes: the scan has a fetch or a positive skip (both apply after the scan
+/// filters), no candidate is eligible, the source accepts no candidate, or no
+/// predicate is applied exactly and the scan already records every accepted
+/// predicate. The source is not asked in the first two cases.
+fn push_down_into_table_scan<'a>(
+    scan: &TableScan,
+    candidates: impl IntoIterator<Item = (usize, &'a Expr)>,
+) -> Result<Option<(TableScan, HashSet<usize>)>> {
+    if scan.fetch.is_some() || scan.skip.is_some_and(|n| n > 0) {
+        return Ok(None);
     }
+
+    // The result of a scalar subquery is not available until execution, and a
+    // volatile predicate must run once per row of the filter.
+    let (positions, predicates): (Vec<usize>, Vec<&Expr>) = candidates
+        .into_iter()
+        .filter(|(_, p)| !p.contains_scalar_subquery() && !p.is_volatile())
+        .unzip();
+    if predicates.is_empty() {
+        return Ok(None);
+    }
+
+    let supported = scan.source.supports_filters_pushdown(&predicates)?;
+    assert_eq_or_internal_err!(
+        predicates.len(),
+        supported.len(),
+        "Vec returned length: {} from supports_filters_pushdown is not the same size as the filters passed, which length is: {}",
+        supported.len(),
+        predicates.len()
+    );
+
+    let mut exact = HashSet::new();
+    let mut accepted = vec![];
+    for ((position, predicate), support) in
+        positions.into_iter().zip(predicates).zip(supported)
+    {
+        match support {
+            TableProviderFilterPushDown::Exact => {
+                exact.insert(position);
+                accepted.push(predicate);
+            }
+            TableProviderFilterPushDown::Inexact => accepted.push(predicate),
+            TableProviderFilterPushDown::Unsupported => {}
+        }
+    }
+
+    if accepted.is_empty() {
+        return Ok(None);
+    }
+
+    let new_scan_filters: Vec<Expr> = scan
+        .filters
+        .iter()
+        .chain(accepted)
+        .unique()
+        .cloned()
+        .collect();
+    if exact.is_empty() && scan.filters == new_scan_filters {
+        return Ok(None);
+    }
+
+    // The bounds check above makes this succeed. It stays as a backstop.
+    Ok(scan
+        .clone()
+        .try_with_filters(new_scan_filters)
+        .ok()
+        .map(|scan| (scan, exact)))
+}
+
+/// Returns the predicates whose position is not in `exact`, in their order.
+fn without_exact(predicates: Vec<Expr>, exact: &HashSet<usize>) -> Vec<Expr> {
+    predicates
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| !exact.contains(i))
+        .map(|(_, p)| p)
+        .collect()
+}
+
+/// Offers the predicates that read only pass-through columns of a pure
+/// extraction projection to the scan directly below it.
+///
+/// The projection and the filter keep their order, so `PushDownLeafProjections`
+/// has nothing to undo. The scan records each predicate its source accepts. A
+/// predicate the source applies exactly is removed from the returned
+/// predicates, which the caller keeps above the projection. A second call adds
+/// no scan filter that is already present, so the plan is a fixed point.
+fn push_down_through_extraction_projection_into_scan(
+    predicates: Vec<Expr>,
+    mut projection: Projection,
+) -> Result<(Transformed<LogicalPlan>, Vec<Expr>)> {
+    let LogicalPlan::TableScan(scan) = projection.input.as_ref() else {
+        return Ok((
+            Transformed::no(LogicalPlan::Projection(projection)),
+            predicates,
+        ));
+    };
+
+    // A pass-through column has the same name above and below the projection,
+    // so a predicate that reads only such columns needs no rewrite.
+    let pass_through: HashSet<&Column> = projection
+        .expr
+        .iter()
+        .filter_map(Expr::try_as_col)
+        .collect();
+    let reads_only_pass_through = |predicate: &Expr| {
+        predicate
+            .column_refs()
+            .iter()
+            .all(|column| pass_through.contains(column))
+    };
+
+    let Some((scan, exact)) = push_down_into_table_scan(
+        scan,
+        predicates
+            .iter()
+            .enumerate()
+            .filter(|(_, predicate)| reads_only_pass_through(predicate)),
+    )?
+    else {
+        return Ok((
+            Transformed::no(LogicalPlan::Projection(projection)),
+            predicates,
+        ));
+    };
+
+    // The predicates the scan does not apply exactly stay above the
+    // projection, in the order that `reorder_predicates` chose by cost.
+    let keep_predicates = without_exact(predicates, &exact);
+    projection.input = Arc::new(LogicalPlan::TableScan(scan));
+    Ok((
+        Transformed::yes(LogicalPlan::Projection(projection)),
+        keep_predicates,
+    ))
 }
 
 /// Creates a new LogicalPlan::Filter node.
+///
+/// Deprecated: use [`Filter::try_new`] directly.
+#[deprecated(since = "55.0.0", note = "Use `Filter::try_new` instead")]
 pub fn make_filter(predicate: Expr, input: Arc<LogicalPlan>) -> Result<LogicalPlan> {
     Filter::try_new(predicate, input).map(LogicalPlan::Filter)
-}
-
-/// Replace the existing child of the single input node with `new_child`.
-///
-/// Starting:
-/// ```text
-/// plan
-///   child
-/// ```
-///
-/// Ending:
-/// ```text
-/// plan
-///   new_child
-/// ```
-fn insert_below(
-    plan: LogicalPlan,
-    new_child: LogicalPlan,
-) -> Result<Transformed<LogicalPlan>> {
-    let mut new_child = Some(new_child);
-    let transformed_plan = plan.map_children(|_child| {
-        if let Some(new_child) = new_child.take() {
-            Ok(Transformed::yes(new_child))
-        } else {
-            // already took the new child
-            internal_err!("node had more than one input")
-        }
-    })?;
-
-    // make sure we did the actual replacement
-    assert_or_internal_err!(new_child.is_none(), "node had no inputs");
-
-    Ok(transformed_plan)
 }
 
 impl PushDownFilter {
@@ -1385,69 +1693,168 @@ impl PushDownFilter {
     }
 }
 
+fn with_debug_timing<T, F>(label: &'static str, f: F) -> Result<T>
+where
+    F: FnOnce() -> Result<T>,
+{
+    if !log_enabled!(Level::Debug) {
+        return f();
+    }
+    let start = Instant::now();
+    let result = f();
+    debug!(
+        "push_down_filter_timing: section={label}, elapsed_us={}",
+        start.elapsed().as_micros()
+    );
+    result
+}
+
 /// replaces columns by its name on the projection.
 pub fn replace_cols_by_name(
     e: Expr,
-    replace_map: &HashMap<String, Expr>,
+    replace_map: &HashMap<String, impl AsRef<Expr>>,
 ) -> Result<Expr> {
     e.transform_up(|expr| {
-        Ok(if let Expr::Column(c) = &expr {
-            match replace_map.get(&c.flat_name()) {
-                Some(new_c) => Transformed::yes(new_c.clone()),
-                None => Transformed::no(expr),
-            }
+        if let Expr::Column(c) = &expr
+            && let Some(new_expr) = replace_map.get(&c.flat_name())
+        {
+            Ok(Transformed::yes(new_expr.as_ref().clone()))
         } else {
-            Transformed::no(expr)
-        })
+            Ok(Transformed::no(expr))
+        }
     })
     .data()
 }
 
+/// Replaces column references by the expression the node below computes for
+/// that column.
+///
+/// Keyed by [`Column`] rather than by its flat name, because a qualified column
+/// `t.a` and an unqualified field named `t.a` are different columns that share a
+/// flat name, and a node can output both.
+fn replace_cols_by_column(
+    e: Expr,
+    replace_map: &HashMap<Column, impl AsRef<Expr>>,
+) -> Result<Expr> {
+    e.transform_up(|expr| {
+        if let Expr::Column(c) = &expr
+            && let Some(new_expr) = replace_map.get(c)
+        {
+            Ok(Transformed::yes(new_expr.as_ref().clone()))
+        } else {
+            Ok(Transformed::no(expr))
+        }
+    })
+    .data()
+}
+
+/// Unalias expression reference.
+fn unalias(expr: &Expr) -> &Expr {
+    if let Expr::Alias(alias) = expr {
+        unalias(&alias.expr)
+    } else {
+        expr
+    }
+}
+
 /// check whether the expression uses the columns in `check_map`.
-fn contain(e: &Expr, check_map: &HashMap<String, Expr>) -> bool {
-    let mut is_contain = false;
-    e.apply(|expr| {
-        Ok(if let Expr::Column(c) = &expr {
-            match check_map.get(&c.flat_name()) {
-                Some(_) => {
-                    is_contain = true;
-                    TreeNodeRecursion::Stop
-                }
-                None => TreeNodeRecursion::Continue,
-            }
+fn contains_column<T>(e: &Expr, check_map: &HashMap<Column, T>) -> bool {
+    e.exists(|expr| Ok(matches!(expr, Expr::Column(c) if check_map.contains_key(c))))
+        .unwrap()
+}
+
+fn with_filters(predicates: Vec<Expr>, plan: LogicalPlan) -> LogicalPlan {
+    if let Some(predicate) = conjunction(predicates) {
+        LogicalPlan::Filter(Filter::new(predicate, Arc::new(plan)))
+    } else {
+        plan
+    }
+}
+
+/// Can `expr` be evaluated below a window with these `PARTITION BY` keys?
+///
+/// A predicate that reads only the partition keys is constant within each
+/// partition, so filtering before the window drops whole partitions and leaves
+/// the surviving rows' window values unchanged. "Reads only the keys" is checked
+/// structurally: every column reference must sit inside a subtree that is equal
+/// to one of the keys. Given `PARTITION BY a, b + c`:
+///
+/// * `a < 5`, `b + c = 4` and `(b + c) + 1 > 10` can be pushed down
+/// * `d < 5` and `b < 5` cannot (`b` on its own is not a key), and neither can
+///   `c + b = 4` (the match is structural, `c + b` is not `b + c`)
+///
+/// A predicate containing a subquery is never pushed: what the subquery reads is
+/// not visible from the expression tree.
+fn reads_only_partition_keys(
+    expr: &Expr,
+    partition_keys: &HashSet<&Expr>,
+) -> Result<bool> {
+    let mut reads_something_else = false;
+    expr.apply(|node| {
+        Ok(if partition_keys.contains(&node) {
+            // the whole key was matched, so whatever it reads is accounted for
+            TreeNodeRecursion::Jump
+        } else if reads_beyond_this_node(node) {
+            reads_something_else = true;
+            TreeNodeRecursion::Stop
         } else {
             TreeNodeRecursion::Continue
         })
-    })
-    .unwrap();
-    is_contain
+    })?;
+    Ok(!reads_something_else)
+}
+
+/// Does this node read data that walking its children cannot account for? A
+/// column reads itself; a subquery reads whatever its plan reads, which
+/// `Expr::apply` does not visit.
+fn reads_beyond_this_node(node: &Expr) -> bool {
+    matches!(
+        node,
+        Expr::Column(_)
+            | Expr::OuterReferenceColumn(..)
+            | Expr::ScalarSubquery(_)
+            | Expr::Exists(_)
+            | Expr::InSubquery(_)
+            | Expr::SetComparison(_)
+    )
+}
+
+fn expr_columns(exprs: &[Expr]) -> HashSet<Column> {
+    exprs
+        .iter()
+        .map(|expr| {
+            let (relation, name) = expr.qualified_name();
+            Column::new(relation, name)
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use std::any::Any;
     use std::cmp::Ordering;
     use std::fmt::{Debug, Formatter};
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
-    use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+    use arrow::datatypes::{Field, Metadata, Schema, SchemaRef};
     use async_trait::async_trait;
 
-    use datafusion_common::{DFSchemaRef, DataFusionError, ScalarValue};
-    use datafusion_expr::expr::{ScalarFunction, WindowFunction};
+    use datafusion_common::{DFSchemaRef, DataFusionError, ScalarValue, Spans};
+    use datafusion_expr::expr::{ScalarFunction, SetComparison, SetQuantifier};
     use datafusion_expr::logical_plan::table_scan;
     use datafusion_expr::{
         ColumnarValue, ExprFunctionExt, Extension, LogicalPlanBuilder,
-        ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TableSource, TableType,
-        UserDefinedLogicalNodeCore, Volatility, WindowFunctionDefinition, col, in_list,
-        in_subquery, lit,
+        ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Subquery, TableScan,
+        TableSource, TableType, UserDefinedLogicalNodeCore, Volatility,
+        WindowFunctionDefinition, col, exists, in_list, in_subquery, lit, out_ref_col,
     };
 
     use crate::OptimizerContext;
     use crate::assert_optimized_plan_eq_snapshot;
     use crate::optimizer::Optimizer;
     use crate::simplify_expressions::SimplifyExpressions;
+    use crate::test::udfs::leaf_udf_expr;
     use crate::test::*;
-    use datafusion_expr::test::function_stub::sum;
+    use datafusion_expr::test::function_stub::{count, sum};
     use insta::assert_snapshot;
 
     use super::*;
@@ -1482,6 +1889,17 @@ mod tests {
             let optimized_plan = optimizer.optimize($plan, &OptimizerContext::new(), observe)?;
             assert_snapshot!(optimized_plan, @ $expected);
             Ok::<(), DataFusionError>(())
+        }};
+    }
+
+    /// For testing that we don't return [Transformed::yes] when not necessary,
+    /// as it triggers rebuilding parent plan nodes.
+    macro_rules! assert_plan_not_transformed {
+        ($plan:expr) => {{
+            let transformed = PushDownFilter::new()
+                .rewrite($plan, &OptimizerContext::new())
+                .expect("failed to optimize plan");
+            assert!(!transformed.transformed);
         }};
     }
 
@@ -1633,6 +2051,8 @@ mod tests {
             .aggregate(vec![col("a")], vec![sum(col("b")).alias("b")])?
             .filter(col("b").gt(lit(10i64)))?
             .build()?;
+        assert_plan_not_transformed!(plan.clone());
+
         // filter of aggregate is after aggregation since they are non-commutative
         assert_optimized_plan_equal!(
             plan,
@@ -1771,10 +2191,12 @@ mod tests {
         )
     }
 
-    /// verifies that filters on partition expressions are not pushed, as the single expression
-    /// column is not available to the user, unlike with aggregations
+    /// verifies that a filter on an expression partition key is pushed; the
+    /// remaining shapes (mixed keys, operand order, subqueries, volatile
+    /// predicates, several windows) are covered in
+    /// `push_down_filter_regression.slt`
     #[test]
-    fn filter_expression_keep_window() -> Result<()> {
+    fn filter_expression_move_window() -> Result<()> {
         let table_scan = test_table_scan()?;
 
         let window = Expr::from(WindowFunction::new(
@@ -1790,48 +2212,14 @@ mod tests {
 
         let plan = LogicalPlanBuilder::from(table_scan)
             .window(vec![window])?
-            // unlike with aggregations, single partition column "test.a + test.b" is not available
-            // to the plan, so we use multiple columns when filtering
-            .filter(add(col("a"), col("b")).gt(lit(10i64)))?
+            .filter(add(col("a"), col("b")).gt(lit(10i64)))? // a + b > 10
             .build()?;
 
         assert_optimized_plan_equal!(
             plan,
             @r"
-        Filter: test.a + test.b > Int64(10)
-          WindowAggr: windowExpr=[[rank() PARTITION BY [test.a + test.b] ORDER BY [test.c ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
-            TableScan: test
-        "
-        )
-    }
-
-    /// verifies that filters are not pushed on order by columns (that are not used in partitioning)
-    #[test]
-    fn filter_order_keep_window() -> Result<()> {
-        let table_scan = test_table_scan()?;
-
-        let window = Expr::from(WindowFunction::new(
-            WindowFunctionDefinition::WindowUDF(
-                datafusion_functions_window::rank::rank_udwf(),
-            ),
-            vec![],
-        ))
-        .partition_by(vec![col("a")])
-        .order_by(vec![col("c").sort(true, true)])
-        .build()
-        .unwrap();
-
-        let plan = LogicalPlanBuilder::from(table_scan)
-            .window(vec![window])?
-            .filter(col("c").gt(lit(10i64)))?
-            .build()?;
-
-        assert_optimized_plan_equal!(
-            plan,
-            @r"
-        Filter: test.c > Int64(10)
-          WindowAggr: windowExpr=[[rank() PARTITION BY [test.a] ORDER BY [test.c ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
-            TableScan: test
+        WindowAggr: windowExpr=[[rank() PARTITION BY [test.a + test.b] ORDER BY [test.c ASC NULLS FIRST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW]]
+          TableScan: test, full_filters=[test.a + test.b > Int64(10)]
         "
         )
     }
@@ -2077,6 +2465,90 @@ mod tests {
         fn supports_limit_pushdown(&self) -> bool {
             false // Disallow limit push-down by default
         }
+    }
+
+    #[test]
+    fn user_defined_plan_outer_referenced_column() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        // A subquery correlated on `test.c` — the column `NoopPlan` refuses to
+        // have predicates pushed past. The correlation is carried by the
+        // subquery's `outer_ref_columns`, not by an `Expr::Column` in the
+        // predicate itself.
+        let subquery = LogicalPlanBuilder::from(test_table_scan_with_name("sq")?)
+            .filter(out_ref_col(DataType::UInt32, "test.c").eq(col("sq.a")))?
+            .project(vec![col("sq.a")])?
+            .build()?;
+
+        let custom_plan = LogicalPlan::Extension(Extension {
+            node: Arc::new(NoopPlan {
+                input: vec![table_scan.clone()],
+                schema: Arc::clone(table_scan.schema()),
+            }),
+        });
+        let plan = LogicalPlanBuilder::from(custom_plan)
+            .filter(exists(Arc::new(subquery)))?
+            .build()?;
+
+        // The predicate depends on `test.c`, so it must stay above NoopPlan.
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Filter: EXISTS (<subquery>)
+          Subquery:
+            Projection: sq.a
+              TableScan: sq, full_filters=[outer_ref(test.c) = sq.a]
+          NoopPlan
+            TableScan: test
+        "
+        )
+    }
+
+    #[test]
+    fn user_defined_plan_outer_referenced_column_set_comparison() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        // `test.a > ANY (SELECT sq.a FROM sq WHERE test.c = sq.a)`: the
+        // comparison expression names only `test.a`, so the dependency on
+        // `test.c` exists solely in the subquery's `outer_ref_columns`.
+        let subquery = LogicalPlanBuilder::from(test_table_scan_with_name("sq")?)
+            .filter(out_ref_col(DataType::UInt32, "test.c").eq(col("sq.a")))?
+            .project(vec![col("sq.a")])?
+            .build()?;
+        let outer_ref_columns = subquery.all_out_ref_exprs();
+        let set_comparison = Expr::SetComparison(SetComparison::new(
+            Box::new(col("test.a")),
+            Subquery {
+                subquery: Arc::new(subquery),
+                outer_ref_columns,
+                spans: Spans::new(),
+            },
+            Operator::Gt,
+            SetQuantifier::Any,
+        ));
+
+        let custom_plan = LogicalPlan::Extension(Extension {
+            node: Arc::new(NoopPlan {
+                input: vec![table_scan.clone()],
+                schema: Arc::clone(table_scan.schema()),
+            }),
+        });
+        let plan = LogicalPlanBuilder::from(custom_plan)
+            .filter(set_comparison)?
+            .build()?;
+
+        // The predicate depends on `test.c`, so it must stay above NoopPlan.
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Filter: test.a > ANY (<subquery>)
+          Subquery:
+            Projection: sq.a
+              TableScan: sq, full_filters=[outer_ref(test.c) = sq.a]
+          NoopPlan
+            TableScan: test
+        "
+        )
     }
 
     #[test]
@@ -2432,7 +2904,7 @@ mod tests {
             plan,
             @r"
         Projection: test.a
-          Filter: test.a >= Int64(1) AND test.a <= Int64(1)
+          Filter: test.a <= Int64(1) AND test.a >= Int64(1)
             Limit: skip=0, fetch=1
               TableScan: test
         "
@@ -3050,6 +3522,7 @@ mod tests {
                 Some(filter),
             )?
             .build()?;
+        assert_plan_not_transformed!(plan.clone());
 
         // not part of the test, just good to know:
         assert_snapshot!(plan,
@@ -3098,10 +3571,6 @@ mod tests {
                 .map(|_| self.filter_support.clone())
                 .collect())
         }
-
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
     }
 
     fn table_scan_with_pushdown_provider_builder(
@@ -3118,6 +3587,8 @@ mod tests {
             projection,
             source: Arc::new(test_provider),
             fetch: None,
+            skip: None,
+            statistics_requests: Box::default(),
         });
 
         Ok(LogicalPlanBuilder::from(table_scan))
@@ -3141,6 +3612,124 @@ mod tests {
         )
     }
 
+    /// Answers per predicate by the literal it compares with: `1` is exact,
+    /// `2` is inexact, and any other value is unsupported.
+    #[derive(Debug)]
+    struct PerPredicatePushDownProvider;
+
+    impl TableSource for PerPredicatePushDownProvider {
+        fn schema(&self) -> SchemaRef {
+            Arc::new(Schema::new(vec![
+                Field::new("a", DataType::Int32, true),
+                Field::new("b", DataType::Int32, true),
+            ]))
+        }
+
+        fn table_type(&self) -> TableType {
+            TableType::Base
+        }
+
+        fn supports_filters_pushdown(
+            &self,
+            filters: &[&Expr],
+        ) -> Result<Vec<TableProviderFilterPushDown>> {
+            Ok(filters
+                .iter()
+                .map(|f| match f {
+                    Expr::BinaryExpr(BinaryExpr { right, .. })
+                        if **right == lit(1i64) =>
+                    {
+                        TableProviderFilterPushDown::Exact
+                    }
+                    Expr::BinaryExpr(BinaryExpr { right, .. })
+                        if **right == lit(2i64) =>
+                    {
+                        TableProviderFilterPushDown::Inexact
+                    }
+                    _ => TableProviderFilterPushDown::Unsupported,
+                })
+                .collect())
+        }
+    }
+
+    /// A second rewrite of a filter over a scan that records an inexact
+    /// predicate and rejects another one changes nothing.
+    #[test]
+    fn direct_scan_pushdown_with_inexact_and_unsupported_is_a_fixed_point() -> Result<()>
+    {
+        let plan = || -> Result<LogicalPlan> {
+            let source = PerPredicatePushDownProvider;
+            LogicalPlanBuilder::from(LogicalPlan::TableScan(TableScan {
+                table_name: "test".into(),
+                filters: vec![],
+                projected_schema: Arc::new(DFSchema::try_from(source.schema())?),
+                projection: None,
+                source: Arc::new(source),
+                fetch: None,
+                skip: None,
+                statistics_requests: Box::default(),
+            }))
+            .filter(col("a").gt(lit(2i64)).and(col("b").is_not_null()))?
+            .build()
+        };
+        assert_optimized_plan_equal!(plan()?, @"
+        Filter: a > Int64(2) AND b IS NOT NULL
+          TableScan: test, partial_filters=[a > Int64(2)]
+        ")?;
+
+        let rule = PushDownFilter::new();
+        let config = OptimizerContext::new();
+        let once = rule.rewrite(plan()?, &config)?;
+        assert!(once.transformed);
+        let twice = rule.rewrite(once.data.clone(), &config)?;
+        assert!(!twice.transformed);
+        assert_eq!(twice.data, once.data);
+        Ok(())
+    }
+
+    /// A rewrite that pushes nothing down returns the filter as it is, with
+    /// the association of its conjuncts.
+    #[test]
+    fn direct_scan_without_pushdown_keeps_right_associated_predicate() -> Result<()> {
+        let plan = table_scan_with_pushdown_provider_builder(
+            TableProviderFilterPushDown::Unsupported,
+            vec![],
+            None,
+        )?
+        .filter(
+            col("a")
+                .eq(lit(1i64))
+                .and(col("b").eq(lit(2i64)).and(col("a").is_not_null())),
+        )?
+        .build()?;
+
+        let rewritten =
+            PushDownFilter::new().rewrite(plan.clone(), &OptimizerContext::new())?;
+        assert!(!rewritten.transformed);
+        assert_eq!(rewritten.data, plan);
+        Ok(())
+    }
+
+    /// A source that accepts no predicate leaves the scan as it is, with the
+    /// filters it already records.
+    #[test]
+    fn direct_scan_without_pushdown_keeps_scan_filters() -> Result<()> {
+        let recorded = col("b").eq(lit(2i64));
+        let plan = table_scan_with_pushdown_provider_builder(
+            TableProviderFilterPushDown::Unsupported,
+            vec![recorded.clone(), recorded],
+            None,
+        )?
+        .filter(col("a").eq(lit(1i64)))?
+        .build()?;
+
+        let rewritten =
+            PushDownFilter::new().rewrite(plan.clone(), &OptimizerContext::new())?;
+        assert!(!rewritten.transformed);
+        assert_eq!(rewritten.data, plan);
+        Ok(())
+    }
+
     #[test]
     fn filter_with_table_provider_inexact() -> Result<()> {
         let plan =
@@ -3160,15 +3749,16 @@ mod tests {
         let plan =
             table_scan_with_pushdown_provider(TableProviderFilterPushDown::Inexact)?;
 
-        let optimized_plan = PushDownFilter::new()
+        let optimized = PushDownFilter::new()
             .rewrite(plan, &OptimizerContext::new())
-            .expect("failed to optimize plan")
-            .data;
+            .expect("failed to optimize plan");
+        assert!(optimized.transformed);
+        assert_plan_not_transformed!(optimized.data.clone());
 
         // Optimizing the same plan multiple times should produce the same plan
         // each time.
         assert_optimized_plan_equal!(
-            optimized_plan,
+            optimized.data,
             @r"
         Filter: a = Int64(1)
           TableScan: test, partial_filters=[a = Int64(1)]
@@ -3180,6 +3770,7 @@ mod tests {
     fn filter_with_table_provider_unsupported() -> Result<()> {
         let plan =
             table_scan_with_pushdown_provider(TableProviderFilterPushDown::Unsupported)?;
+        assert_plan_not_transformed!(plan.clone());
 
         assert_optimized_plan_equal!(
             plan,
@@ -3212,6 +3803,28 @@ mod tests {
     }
 
     #[test]
+    fn multi_combined_two_filters() -> Result<()> {
+        let plan = table_scan_with_pushdown_provider_builder(
+            TableProviderFilterPushDown::Inexact,
+            vec![col("a").eq(lit(10i64)), col("b").gt(lit(11i64))],
+            Some(vec![0]),
+        )?
+        .filter(col("a").eq(lit(10i64)))?
+        .filter(col("b").gt(lit(11i64)))?
+        .project(vec![col("a"), col("b")])?
+        .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: a, b
+          Filter: a = Int64(10) AND b > Int64(11)
+            TableScan: test projection=[a], partial_filters=[a = Int64(10), b > Int64(11)]
+        "
+        )
+    }
+
+    #[test]
     fn multi_combined_filter_exact() -> Result<()> {
         let plan = table_scan_with_pushdown_provider_builder(
             TableProviderFilterPushDown::Exact,
@@ -3219,6 +3832,27 @@ mod tests {
             Some(vec![0]),
         )?
         .filter(and(col("a").eq(lit(10i64)), col("b").gt(lit(11i64))))?
+        .project(vec![col("a"), col("b")])?
+        .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: a, b
+          TableScan: test projection=[a], full_filters=[a = Int64(10), b > Int64(11)]
+        "
+        )
+    }
+
+    #[test]
+    fn multi_combined_two_filters_exact() -> Result<()> {
+        let plan = table_scan_with_pushdown_provider_builder(
+            TableProviderFilterPushDown::Exact,
+            vec![],
+            Some(vec![0]),
+        )?
+        .filter(col("a").eq(lit(10i64)))?
+        .filter(col("b").gt(lit(11i64)))?
         .project(vec![col("a"), col("b")])?
         .build()?;
 
@@ -3771,6 +4405,91 @@ mod tests {
         )
     }
 
+    /// Regression test: for a null-aware LeftAnti join (the shape produced by
+    /// `NOT IN` with a nullable subquery), a right-side predicate must NOT be
+    /// inferred onto the join. Inference would push a null-rejecting predicate
+    /// to the subquery side, dropping its NULL rows and breaking the
+    /// three-valued `NOT IN` semantics.
+    #[test]
+    fn null_aware_left_anti_join_no_inferred_pushdown() -> Result<()> {
+        let table_scan = test_table_scan_with_name("test1")?;
+        let left = LogicalPlanBuilder::from(table_scan)
+            .project(vec![col("a"), col("b")])?
+            .build()?;
+        let right_table_scan = test_table_scan_with_name("test2")?;
+        let right = LogicalPlanBuilder::from(right_table_scan)
+            .project(vec![col("a"), col("b")])?
+            .build()?;
+        let plan = LogicalPlanBuilder::from(left)
+            .join_detailed_with_options(
+                right,
+                JoinType::LeftAnti,
+                (
+                    vec![Column::from_qualified_name("test1.a")],
+                    vec![Column::from_qualified_name("test2.a")],
+                ),
+                None,
+                datafusion_common::NullEquality::NullEqualsNothing,
+                true,
+            )?
+            .filter(col("test1.a").gt(lit(2u32)))?
+            .build()?;
+
+        // The left-side filter is pushed to the left input, but — unlike the
+        // non-null-aware `left_anti_join` test — no `test2.a > 2` predicate is
+        // inferred onto the right/subquery side.
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        LeftAnti Join: test1.a = test2.a null_aware
+          Projection: test1.a, test1.b
+            TableScan: test1, full_filters=[test1.a > UInt32(2)]
+          Projection: test2.a, test2.b
+            TableScan: test2
+        "
+        )
+    }
+
+    /// Regression test for a null-aware LeftAnti join whose join filter only
+    /// references the subquery side, the shape produced by
+    /// `<constant> NOT IN (<subquery>)`. Pushing that filter into the right
+    /// input would drop the subquery's NULL rows before the join can observe
+    /// them, so `NOT IN` would wrongly evaluate to TRUE instead of UNKNOWN.
+    #[test]
+    fn null_aware_left_anti_join_keeps_right_only_join_filter() -> Result<()> {
+        let table_scan = test_table_scan_with_name("test1")?;
+        let left = LogicalPlanBuilder::from(table_scan)
+            .project(vec![col("a"), col("b")])?
+            .build()?;
+        let right_table_scan = test_table_scan_with_name("test2")?;
+        let right = LogicalPlanBuilder::from(right_table_scan)
+            .project(vec![col("a"), col("b")])?
+            .build()?;
+        let plan = LogicalPlanBuilder::from(left)
+            .join_detailed_with_options(
+                right,
+                JoinType::LeftAnti,
+                (Vec::<Column>::new(), Vec::<Column>::new()),
+                Some(lit(3u32).eq(col("test2.a"))),
+                datafusion_common::NullEquality::NullEqualsNothing,
+                true,
+            )?
+            .build()?;
+
+        // `UInt32(3) = test2.a` stays on the join: it must not become a
+        // `TableScan: test2, full_filters=[...]`.
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        LeftAnti Join:  Filter: UInt32(3) = test2.a null_aware
+          Projection: test1.a, test1.b
+            TableScan: test1
+          Projection: test2.a, test2.b
+            TableScan: test2
+        "
+        )
+    }
+
     #[test]
     fn left_anti_join_with_filters() -> Result<()> {
         let table_scan = test_table_scan_with_name("test1")?;
@@ -3923,9 +4642,6 @@ mod tests {
     }
 
     impl ScalarUDFImpl for TestScalarUDF {
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
         fn name(&self) -> &str {
             "TestScalarUDF"
         }
@@ -3979,6 +4695,34 @@ mod tests {
               Projection: test1.a, sum(test1.b), TestScalarUDF() + Int32(1) AS r
                 Aggregate: groupBy=[[test1.a]], aggr=[[sum(test1.b)]]
                   TableScan: test1, full_filters=[test1.a > Int32(5)]
+        "
+        )
+    }
+
+    #[test]
+    fn test_filter_on_volatile_group_key_not_pushed_below_aggregate() -> Result<()> {
+        // SELECT r, sum(b) FROM test1 GROUP BY a, TestScalarUDF() + 1 AS r HAVING a > 5 AND r > 0.5
+        let table_scan = test_table_scan_with_name("test1")?;
+        let fun = ScalarUDF::new_from_impl(TestScalarUDF {
+            signature: Signature::exact(vec![], Volatility::Volatile),
+        });
+        let expr = Expr::ScalarFunction(ScalarFunction::new_udf(Arc::new(fun), vec![]));
+
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .aggregate(
+                vec![col("a"), add(expr, lit(1)).alias("r")],
+                vec![sum(col("b"))],
+            )?
+            .filter(col("a").gt(lit(5)).and(col("r").gt(lit(0.5))))?
+            .build()?;
+
+        // `a > 5` is pushed below the aggregate, `r > 0.5` must stay above it
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Filter: r > Float64(0.5)
+          Aggregate: groupBy=[[test1.a, TestScalarUDF() + Int32(1) AS r]], aggr=[[sum(test1.b)]]
+            TableScan: test1, full_filters=[test1.a > Int32(5)]
         "
         )
     }
@@ -4130,7 +4874,7 @@ mod tests {
             plan,
             @r"
         Projection: a, b
-          Filter: t.a > Int32(5) AND t.b > Int32(10) AND TestScalarUDF() > Float64(0.1)
+          Filter: TestScalarUDF() > Float64(0.1) AND t.a > Int32(5) AND t.b > Int32(10)
             TableScan: test
         "
         )
@@ -4155,7 +4899,7 @@ mod tests {
                 let schema = Arc::new(
                     DFSchema::new_with_metadata(
                         vec![(None, Field::new("a", DataType::Int64, false).into())],
-                        Default::default(),
+                        Metadata::new(),
                     )
                     .unwrap(),
                 );
@@ -4212,12 +4956,538 @@ mod tests {
           TestUserNode
         ",
         );
-        // Check that the filter is pushed down to the user-defined node
+        // An impossible filter eliminates even a leaf extension before pushdown.
+        assert_optimized_plan_equal!(plan, @"EmptyRelation: rows=0")
+    }
+
+    /// Test that filters are NOT pushed through MoveTowardsLeafNodes projections.
+    /// These are cheap expressions (like get_field) where re-inlining into a filter
+    /// has no benefit and causes optimizer instability — ExtractLeafExpressions will
+    /// undo the push-down, creating an infinite loop that runs until the iteration
+    /// limit is hit.
+    #[test]
+    fn filter_not_pushed_through_move_towards_leaves_projection() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        // Create a projection with a MoveTowardsLeafNodes expression
+        let proj = LogicalPlanBuilder::from(table_scan)
+            .project(vec![
+                leaf_udf_expr(col("a")).alias("val"),
+                col("b"),
+                col("c"),
+            ])?
+            .build()?;
+
+        // Put a filter on the MoveTowardsLeafNodes column
+        let plan = LogicalPlanBuilder::from(proj)
+            .filter(col("val").gt(lit(150i64)))?
+            .build()?;
+
+        // Filter should NOT be pushed through — val maps to a MoveTowardsLeafNodes expr
         assert_optimized_plan_equal!(
             plan,
             @r"
-        Filter: Boolean(false)
-          TestUserNode
+        Filter: val > Int64(150)
+          Projection: leaf_udf(test.a) AS val, test.b, test.c
+            TableScan: test
+        "
+        )
+    }
+
+    /// Test mixed predicates: Column predicate pushed, MoveTowardsLeafNodes kept.
+    #[test]
+    fn filter_mixed_predicates_partial_push() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        // Create a projection with both MoveTowardsLeafNodes and Column expressions
+        let proj = LogicalPlanBuilder::from(table_scan)
+            .project(vec![
+                leaf_udf_expr(col("a")).alias("val"),
+                col("b"),
+                col("c"),
+            ])?
+            .build()?;
+
+        // Filter with both: val > 150 (MoveTowardsLeafNodes) AND b > 5 (Column)
+        let plan = LogicalPlanBuilder::from(proj)
+            .filter(col("val").gt(lit(150i64)).and(col("b").gt(lit(5i64))))?
+            .build()?;
+
+        // val > 150 should be kept above, b > 5 should be pushed through
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Filter: val > Int64(150)
+          Projection: leaf_udf(test.a) AS val, test.b, test.c
+            TableScan: test, full_filters=[test.b > Int64(5)]
+        "
+        )
+    }
+
+    /// A predicate above a pure extraction projection that reads only
+    /// pass-through columns reaches the scan, and the projection stays next to
+    /// the scan.
+    ///
+    /// The filter node itself does not move below the projection, because
+    /// `PushDownLeafProjections` would move the projection back below it on
+    /// every optimizer pass. See
+    /// <https://github.com/apache/datafusion/issues/14540> and the module
+    /// documentation.
+    #[test]
+    fn filter_above_pure_extraction_projection_reaches_the_scan() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        // The shape `ExtractLeafExpressions` produces: one extraction alias
+        // plus pass-through columns.
+        let proj = LogicalPlanBuilder::from(table_scan)
+            .project(vec![
+                leaf_udf_expr(col("a")).alias("__datafusion_extracted_1"),
+                col("b"),
+                col("c"),
+            ])?
+            .build()?;
+
+        // The filter does not move below the projection, but `b` is a
+        // pass-through column, so the predicate reaches the scan. The source
+        // applies it exactly, so no filter node is left.
+        let plan = LogicalPlanBuilder::from(proj)
+            .filter(col("b").gt(lit(5i64)))?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: leaf_udf(test.a) AS __datafusion_extracted_1, test.b, test.c
+          TableScan: test, full_filters=[test.b > Int64(5)]
+        "
+        )
+    }
+
+    /// A filter above a pure extraction projection over a source that applies
+    /// predicates inexactly.
+    fn filter_above_extraction_projection_over_inexact_source() -> Result<LogicalPlan> {
+        let proj = table_scan_with_pushdown_provider_builder(
+            TableProviderFilterPushDown::Inexact,
+            vec![],
+            None,
+        )?
+        .project(vec![
+            leaf_udf_expr(col("a")).alias("__datafusion_extracted_1"),
+            col("b"),
+        ])?
+        .build()?;
+        LogicalPlanBuilder::from(proj)
+            .filter(
+                col("b")
+                    .gt(lit(5i64))
+                    .and(col("__datafusion_extracted_1").eq(lit(1i64))),
+            )?
+            .build()
+    }
+
+    #[test]
+    fn inexact_predicate_above_pure_extraction_projection_reaches_the_scan() -> Result<()>
+    {
+        // The scan records the pass-through predicate. Both predicates stay in
+        // the filter above the projection: one because the source applies it
+        // inexactly, the other because it reads an extracted alias. They keep
+        // their order.
+        assert_optimized_plan_equal!(
+            filter_above_extraction_projection_over_inexact_source()?,
+            @r"
+        Filter: b > Int64(5) AND __datafusion_extracted_1 = Int64(1)
+          Projection: leaf_udf(a) AS __datafusion_extracted_1, b
+            TableScan: test, partial_filters=[b > Int64(5)]
+        "
+        )
+    }
+
+    fn filter_above_extraction_projection_over_mixed_source() -> Result<LogicalPlan> {
+        let source = PerPredicatePushDownProvider;
+        let scan = LogicalPlan::TableScan(TableScan {
+            table_name: "test".into(),
+            filters: vec![],
+            projected_schema: Arc::new(DFSchema::try_from(source.schema())?),
+            projection: None,
+            source: Arc::new(source),
+            fetch: None,
+            skip: None,
+            statistics_requests: Box::default(),
+        });
+        let proj = LogicalPlanBuilder::from(scan)
+            .project(vec![
+                leaf_udf_expr(col("a")).alias("__datafusion_extracted_1"),
+                col("a"),
+                col("b"),
+            ])?
+            .build()?;
+        LogicalPlanBuilder::from(proj)
+            .filter(
+                col("b")
+                    .is_not_null()
+                    .and(col("__datafusion_extracted_1").eq(lit(1i64)))
+                    .and(col("a").gt(lit(2i64)))
+                    .and(col("b").eq(lit(1i64))),
+            )?
+            .build()
+    }
+
+    #[test]
+    fn mixed_acceptance_above_pure_extraction_projection() -> Result<()> {
+        // `b = 1` is exact and leaves the filter. `a > 2` is inexact, so the
+        // scan records it and the filter keeps it. `b IS NOT NULL` is
+        // unsupported and stays in the filter only. The predicate on the
+        // extracted alias is never offered to the scan. The residual
+        // predicates keep their order.
+        let plan = filter_above_extraction_projection_over_mixed_source()?;
+        assert_optimized_plan_equal!(plan, @"
+        Filter: b IS NOT NULL AND __datafusion_extracted_1 = Int64(1) AND a > Int64(2)
+          Projection: leaf_udf(a) AS __datafusion_extracted_1, a, b
+            TableScan: test, full_filters=[b = Int64(1)], partial_filters=[a > Int64(2)]
+        ")?;
+
+        let rule = PushDownFilter::new();
+        let config = OptimizerContext::new();
+        let once = rule.rewrite(
+            filter_above_extraction_projection_over_mixed_source()?,
+            &config,
+        )?;
+        assert!(once.transformed);
+        let twice = rule.rewrite(once.data.clone(), &config)?;
+        assert!(!twice.transformed);
+        assert_eq!(twice.data, once.data);
+        Ok(())
+    }
+
+    #[test]
+    fn pushdown_into_scan_below_extraction_projection_is_a_fixed_point() -> Result<()> {
+        let rule = PushDownFilter::new();
+        let config = OptimizerContext::new();
+        let once = rule.rewrite(
+            filter_above_extraction_projection_over_inexact_source()?,
+            &config,
+        )?;
+        assert!(once.transformed);
+        let twice = rule.rewrite(once.data.clone(), &config)?;
+        assert!(!twice.transformed);
+        assert_eq!(twice.data, once.data);
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_predicate_stays_above_pure_extraction_projection() -> Result<()> {
+        let proj = table_scan_with_pushdown_provider_builder(
+            TableProviderFilterPushDown::Unsupported,
+            vec![],
+            None,
+        )?
+        .project(vec![
+            leaf_udf_expr(col("a")).alias("__datafusion_extracted_1"),
+            col("b"),
+        ])?
+        .build()?;
+        let plan = LogicalPlanBuilder::from(proj)
+            .filter(col("b").gt(lit(5i64)))?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Filter: b > Int64(5)
+          Projection: leaf_udf(a) AS __datafusion_extracted_1, b
+            TableScan: test
+        "
+        )
+    }
+
+    /// Applies every predicate exactly, advertises skip pushdown, and counts
+    /// the calls to `supports_filters_pushdown`.
+    #[derive(Debug, Default)]
+    struct CountingExactProvider {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl TableSource for CountingExactProvider {
+        fn schema(&self) -> SchemaRef {
+            Arc::new(Schema::new(vec![
+                Field::new("a", DataType::Int64, true),
+                Field::new("b", DataType::Int64, true),
+            ]))
+        }
+
+        fn supports_filters_pushdown(
+            &self,
+            filters: &[&Expr],
+        ) -> Result<Vec<TableProviderFilterPushDown>> {
+            self.calls.fetch_add(1, AtomicOrdering::Relaxed);
+            Ok(vec![TableProviderFilterPushDown::Exact; filters.len()])
+        }
+
+        fn supports_skip_pushdown(&self) -> bool {
+            true
+        }
+    }
+
+    /// A filter on a pass-through column above a pure extraction projection
+    /// over a scan of `source` with the given bounds.
+    fn filter_above_extraction_projection_over_bounded_scan(
+        source: &Arc<CountingExactProvider>,
+        fetch: Option<usize>,
+        skip: Option<usize>,
+    ) -> Result<LogicalPlan> {
+        let scan = LogicalPlan::TableScan(TableScan {
+            table_name: "test".into(),
+            filters: vec![],
+            projected_schema: Arc::new(DFSchema::try_from(source.schema())?),
+            projection: None,
+            source: Arc::clone(source) as _,
+            fetch,
+            skip,
+            statistics_requests: Box::default(),
+        });
+        LogicalPlanBuilder::from(scan)
+            .project(vec![
+                leaf_udf_expr(col("a")).alias("__datafusion_extracted_1"),
+                col("b"),
+            ])?
+            .filter(col("b").gt(lit(5i64)))?
+            .build()
+    }
+
+    /// The fetch of a scan applies after its filters, so a predicate above a
+    /// pure extraction projection must not reach a scan with a fetch. The
+    /// source would apply the predicate exactly, and the rule does not ask it.
+    #[test]
+    fn predicate_above_pure_extraction_projection_skips_scan_with_fetch() -> Result<()> {
+        let source = Arc::new(CountingExactProvider::default());
+        let plan = filter_above_extraction_projection_over_bounded_scan(
+            &source,
+            Some(10),
+            None,
+        )?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Filter: b > Int64(5)
+          Projection: leaf_udf(a) AS __datafusion_extracted_1, b
+            TableScan: test, fetch=10
+        "
+        )?;
+        assert_eq!(source.calls.load(AtomicOrdering::Relaxed), 0);
+        Ok(())
+    }
+
+    /// The skip of a scan applies after its filters, so a predicate above a
+    /// pure extraction projection must not reach a scan with a skip. The
+    /// source would apply the predicate exactly, and the rule does not ask it.
+    #[test]
+    fn predicate_above_pure_extraction_projection_skips_scan_with_skip() -> Result<()> {
+        let source = Arc::new(CountingExactProvider::default());
+        let plan =
+            filter_above_extraction_projection_over_bounded_scan(&source, None, Some(1))?;
+
+        assert_optimized_plan_equal!(plan, @"
+        Filter: b > Int64(5)
+          Projection: leaf_udf(a) AS __datafusion_extracted_1, b
+            TableScan: test, skip=1
+        ")?;
+        assert_eq!(source.calls.load(AtomicOrdering::Relaxed), 0);
+        Ok(())
+    }
+
+    /// A skip of zero drops no rows, so the predicate reaches the scan.
+    #[test]
+    fn predicate_above_pure_extraction_projection_reaches_scan_with_zero_skip()
+    -> Result<()> {
+        let source = Arc::new(CountingExactProvider::default());
+        let plan =
+            filter_above_extraction_projection_over_bounded_scan(&source, None, Some(0))?;
+
+        assert_optimized_plan_equal!(plan, @"
+        Projection: leaf_udf(a) AS __datafusion_extracted_1, b
+          TableScan: test, full_filters=[b > Int64(5)], skip=0
+        ")
+    }
+
+    /// Runs the default optimizer and returns, for each pass, the names of the
+    /// rules that changed the plan in that pass.
+    fn rules_that_changed_plan_per_pass(plan: LogicalPlan) -> Result<Vec<Vec<String>>> {
+        let optimizer = Optimizer::new();
+        let rules_per_pass = optimizer.rules.len();
+        let mut previous = plan.display_indent().to_string();
+        let mut calls = 0;
+        let mut passes: Vec<Vec<String>> = vec![];
+        optimizer.optimize(plan, &OptimizerContext::new(), |plan, rule| {
+            if calls % rules_per_pass == 0 {
+                passes.push(vec![]);
+            }
+            calls += 1;
+            let current = plan.display_indent().to_string();
+            if current != previous {
+                passes.last_mut().unwrap().push(rule.name().to_string());
+                previous = current;
+            }
+        })?;
+        Ok(passes)
+    }
+
+    /// `PushDownFilter` and `PushDownLeafProjections` must not undo each other
+    /// for a filter next to a pure extraction projection
+    /// (<https://github.com/apache/datafusion/issues/14540>). The source does
+    /// not absorb filters, so the `Filter` node stays in the plan. Also,
+    /// `PushDownLeafProjections` must not split a projection that
+    /// `OptimizeProjections` merges back. No rule may change the plan in the
+    /// last optimizer pass.
+    #[test]
+    fn filter_and_extraction_projection_reach_fixed_point() -> Result<()> {
+        let scan = || {
+            table_scan_with_pushdown_provider_builder(
+                TableProviderFilterPushDown::Unsupported,
+                vec![],
+                None,
+            )
+        };
+        let simple = scan()?
+            .filter(col("b").gt(lit(5)))?
+            .project(vec![leaf_udf_expr(col("a"))])?
+            .build()?;
+        // Two filters, one of them on an extracted leaf.
+        let two_filters = scan()?
+            .filter(col("b").gt(lit(5)))?
+            .filter(leaf_udf_expr(col("a")).eq(lit(1)))?
+            .project(vec![leaf_udf_expr(col("a")), col("b")])?
+            .build()?;
+
+        // No filter: the extraction projection cannot move below the scan.
+        let no_filter = LogicalPlanBuilder::from(test_table_scan()?)
+            .project(vec![leaf_udf_expr(col("a"))])?
+            .build()?;
+
+        // Leaf expression above an Aggregate: the Aggregate blocks movement.
+        let above_aggregate = LogicalPlanBuilder::from(test_table_scan_with_struct()?)
+            .aggregate(vec![col("user")], vec![count(lit(1))])?
+            .project(vec![
+                leaf_udf_expr(col("user")).is_not_null().alias("has_name"),
+                col("count(Int32(1))"),
+            ])?
+            .build()?;
+
+        for plan in [simple, two_filters, no_filter, above_aggregate] {
+            let passes = rules_that_changed_plan_per_pass(plan)?;
+            let last = passes.last().unwrap();
+            assert!(
+                last.is_empty(),
+                "rules changed the plan in the last pass: {passes:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A projection that mixes an extraction alias with a computed expression is
+    /// not a pure extraction projection, so the filter still moves below it.
+    #[test]
+    fn filter_pushed_through_mixed_extraction_projection() -> Result<()> {
+        let table_scan = test_table_scan()?;
+
+        let proj = LogicalPlanBuilder::from(table_scan)
+            .project(vec![
+                leaf_udf_expr(col("a")).alias("__datafusion_extracted_1"),
+                (col("b") + lit(1i64)).alias("b_plus"),
+                col("c"),
+            ])?
+            .build()?;
+
+        let plan = LogicalPlanBuilder::from(proj)
+            .filter(col("c").gt(lit(5i64)))?
+            .build()?;
+
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Projection: leaf_udf(test.a) AS __datafusion_extracted_1, test.b + Int64(1) AS b_plus, test.c
+          TableScan: test, full_filters=[test.c > Int64(5)]
+        "
+        )
+    }
+
+    #[test]
+    fn filter_not_pushed_down_through_table_scan_with_fetch() -> Result<()> {
+        let scan = test_table_scan()?;
+        let scan_with_fetch = match scan {
+            LogicalPlan::TableScan(scan) => LogicalPlan::TableScan(TableScan {
+                fetch: Some(10),
+                ..scan
+            }),
+            _ => unreachable!(),
+        };
+        let plan = LogicalPlanBuilder::from(scan_with_fetch)
+            .filter(col("a").gt(lit(10i64)))?
+            .build()?;
+        // Filter must NOT be pushed into the table scan when it has a fetch (limit)
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Filter: test.a > Int64(10)
+          TableScan: test, fetch=10
+        "
+        )
+    }
+
+    #[test]
+    fn filter_not_pushed_down_through_table_scan_with_skip() -> Result<()> {
+        let LogicalPlan::TableScan(scan) = test_table_scan()? else {
+            unreachable!()
+        };
+        let scan_with_skip = LogicalPlan::TableScan(TableScan {
+            skip: Some(3),
+            ..scan
+        });
+        let plan = LogicalPlanBuilder::from(scan_with_skip)
+            .filter(col("a").gt(lit(10i64)))?
+            .build()?;
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Filter: test.a > Int64(10)
+          TableScan: test, skip=3
+        "
+        )
+    }
+
+    #[test]
+    fn filter_push_down_through_sort_without_fetch() -> Result<()> {
+        let table_scan = test_table_scan()?;
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .sort(vec![col("a").sort(true, true)])?
+            .filter(col("a").gt(lit(10i64)))?
+            .build()?;
+        // Filter should be pushed below the sort
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Sort: test.a ASC NULLS FIRST
+          TableScan: test, full_filters=[test.a > Int64(10)]
+        "
+        )
+    }
+
+    #[test]
+    fn filter_not_pushed_down_through_sort_with_fetch() -> Result<()> {
+        let table_scan = test_table_scan()?;
+        let plan = LogicalPlanBuilder::from(table_scan)
+            .sort_with_limit(vec![col("a").sort(true, true)], Some(5))?
+            .filter(col("a").gt(lit(10i64)))?
+            .build()?;
+        // Filter must NOT be pushed below the sort when it has a fetch (limit),
+        // because the limit should apply before the filter.
+        assert_optimized_plan_equal!(
+            plan,
+            @r"
+        Filter: test.a > Int64(10)
+          Sort: test.a ASC NULLS FIRST, fetch=5
+            TableScan: test
         "
         )
     }

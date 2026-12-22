@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::sync::LazyLock;
 
@@ -154,7 +141,7 @@ static DOCUMENTATION_ASINH: LazyLock<Documentation> = LazyLock::new(|| {
     )
     .with_standard_argument("numeric_expression", Some("Numeric"))
     .with_sql_example(
-        r#" ```sql 
+        r#" ```sql
 > SELECT asinh(1);
 +------------+
 | asinh(1)   |
@@ -184,7 +171,7 @@ static DOCUMENTATION_ATAN: LazyLock<Documentation> = LazyLock::new(|| {
     .with_standard_argument("numeric_expression", Some("Numeric"))
     .with_sql_example(
         r#"```sql
-    > SELECT atan(1);
+> SELECT atan(1);
 +-----------+
 | atan(1)   |
 +-----------+
@@ -223,7 +210,7 @@ static DOCUMENTATION_ATANH: LazyLock<Documentation> =
     )
     .with_standard_argument("numeric_expression", Some("Numeric"))
     .with_sql_example(r#"```sql
-    > SELECT atanh(0.5);
+> SELECT atanh(0.5);
 +-------------+
 | atanh(0.5)  |
 +-------------+
@@ -262,11 +249,11 @@ Can be a constant, column, or function, and any combination of arithmetic operat
     )
     .with_sql_example(r#"```sql
 > SELECT atan2(1, 1);
-+------------+
-| atan2(1,1) |
-+------------+
-| 0.7853982  |
-+------------+
++--------------------+
+| atan2(1,1)         |
++--------------------+
+| 0.7853981633974483 |
++--------------------+
 ```"#)
     .build()
     });
@@ -394,7 +381,7 @@ static DOCUMENTATION_DEGREES: LazyLock<Documentation> = LazyLock::new(|| {
     .with_standard_argument("numeric_expression", Some("Numeric"))
     .with_sql_example(
         r#"```sql
-    > SELECT degrees(pi());
+> SELECT degrees(pi());
 +------------+
 | degrees(0) |
 +------------+
@@ -719,12 +706,12 @@ static DOCUMENTATION_TANH: LazyLock<Documentation> = LazyLock::new(|| {
     .with_standard_argument("numeric_expression", Some("Numeric"))
     .with_sql_example(
         r#"```sql
-  > SELECT tanh(20);
-  +----------+
-  | tanh(20) |
-  +----------+
-  | 1.0      |
-  +----------+
+> SELECT tanh(20);
++----------+
+| tanh(20) |
++----------+
+| 1.0      |
++----------+
   ```"#,
     )
     .build()
@@ -737,7 +724,6 @@ pub fn get_tanh_doc() -> &'static Documentation {
 #[cfg(test)]
 mod tests {
     use arrow::compute::SortOptions;
-    use datafusion_common::Result;
 
     use super::*;
 
@@ -762,6 +748,7 @@ mod tests {
                 .unwrap(),
                 sort_properties: sp,
                 preserves_lex_ordering: false,
+                strictly_order_preserving: false,
             }
         }
 

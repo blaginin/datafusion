@@ -1,28 +1,16 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use super::*;
 use insta::assert_snapshot;
 use rstest::rstest;
 
+use datafusion::catalog::MemTable;
 use datafusion::config::ConfigOptions;
 use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use datafusion::physical_plan::metrics::Timestamp;
-use datafusion_common::format::ExplainAnalyzeLevel;
+use datafusion_common::format::{ExplainAnalyzeCategories, MetricCategory, MetricType};
 use object_store::path::Path;
 
 #[tokio::test]
@@ -69,7 +57,7 @@ async fn explain_analyze_baseline_metrics() {
     assert_metrics!(
         &formatted,
         "AggregateExec: mode=Partial, gby=[c1@0 as c1]",
-        "reduction_factor=5.1% (5/99)"
+        "reduction_factor=5.05% (5/99)"
     );
 
     {
@@ -139,14 +127,14 @@ async fn explain_analyze_baseline_metrics() {
         use datafusion::physical_plan;
         use datafusion::physical_plan::sorts;
 
-        plan.as_any().downcast_ref::<sorts::sort::SortExec>().is_some()
-            || plan.as_any().downcast_ref::<physical_plan::aggregates::AggregateExec>().is_some()
-            || plan.as_any().downcast_ref::<physical_plan::filter::FilterExec>().is_some()
-            || plan.as_any().downcast_ref::<physical_plan::limit::LocalLimitExec>().is_some()
-            || plan.as_any().downcast_ref::<physical_plan::projection::ProjectionExec>().is_some()
-            || plan.as_any().downcast_ref::<physical_plan::coalesce_partitions::CoalescePartitionsExec>().is_some()
-            || plan.as_any().downcast_ref::<physical_plan::union::UnionExec>().is_some()
-            || plan.as_any().downcast_ref::<physical_plan::windows::WindowAggExec>().is_some()
+        plan.is::<sorts::sort::SortExec>()
+            || plan.is::<physical_plan::aggregates::AggregateExec>()
+            || plan.is::<physical_plan::filter::FilterExec>()
+            || plan.is::<physical_plan::limit::LocalLimitExec>()
+            || plan.is::<physical_plan::projection::ProjectionExec>()
+            || plan.is::<physical_plan::coalesce_partitions::CoalescePartitionsExec>()
+            || plan.is::<physical_plan::union::UnionExec>()
+            || plan.is::<physical_plan::windows::WindowAggExec>()
     }
 
     // Validate that the recorded elapsed compute time was more than
@@ -205,7 +193,7 @@ fn nanos_from_timestamp(ts: &Timestamp) -> i64 {
 async fn collect_plan_with_context(
     sql_str: &str,
     ctx: &SessionContext,
-    level: ExplainAnalyzeLevel,
+    level: MetricType,
 ) -> String {
     {
         let state = ctx.state_ref();
@@ -219,7 +207,24 @@ async fn collect_plan_with_context(
         .to_string()
 }
 
-async fn collect_plan(sql_str: &str, level: ExplainAnalyzeLevel) -> String {
+async fn collect_plan_with_categories(
+    sql_str: &str,
+    categories: ExplainAnalyzeCategories,
+) -> String {
+    let ctx = SessionContext::new();
+    {
+        let state = ctx.state_ref();
+        let mut state = state.write();
+        state.config_mut().options_mut().explain.analyze_categories = categories;
+    }
+    let dataframe = ctx.sql(sql_str).await.unwrap();
+    let batches = dataframe.collect().await.unwrap();
+    arrow::util::pretty::pretty_format_batches(&batches)
+        .unwrap()
+        .to_string()
+}
+
+async fn collect_plan(sql_str: &str, level: MetricType) -> String {
     let ctx = SessionContext::new();
     collect_plan_with_context(sql_str, &ctx, level).await
 }
@@ -232,14 +237,14 @@ async fn explain_analyze_level() {
             ORDER BY v1 DESC";
 
     for (level, needle, should_contain) in [
-        (ExplainAnalyzeLevel::Summary, "spill_count", false),
-        (ExplainAnalyzeLevel::Summary, "output_batches", false),
-        (ExplainAnalyzeLevel::Summary, "output_rows", true),
-        (ExplainAnalyzeLevel::Summary, "output_bytes", true),
-        (ExplainAnalyzeLevel::Dev, "spill_count", true),
-        (ExplainAnalyzeLevel::Dev, "output_rows", true),
-        (ExplainAnalyzeLevel::Dev, "output_bytes", true),
-        (ExplainAnalyzeLevel::Dev, "output_batches", true),
+        (MetricType::Summary, "spill_count", false),
+        (MetricType::Summary, "output_batches", false),
+        (MetricType::Summary, "output_rows", true),
+        (MetricType::Summary, "output_bytes", true),
+        (MetricType::Dev, "spill_count", true),
+        (MetricType::Dev, "output_rows", true),
+        (MetricType::Dev, "output_bytes", true),
+        (MetricType::Dev, "output_batches", true),
     ] {
         let plan = collect_plan(sql, level).await;
         assert_eq!(
@@ -263,10 +268,10 @@ async fn explain_analyze_level_datasource_parquet() {
         .expect("register parquet table for explain analyze test");
 
     for (level, needle, should_contain) in [
-        (ExplainAnalyzeLevel::Summary, "metadata_load_time", true),
-        (ExplainAnalyzeLevel::Summary, "page_index_eval_time", false),
-        (ExplainAnalyzeLevel::Dev, "metadata_load_time", true),
-        (ExplainAnalyzeLevel::Dev, "page_index_eval_time", true),
+        (MetricType::Summary, "metadata_load_time", true),
+        (MetricType::Summary, "page_index_eval_time", false),
+        (MetricType::Dev, "metadata_load_time", true),
+        (MetricType::Dev, "page_index_eval_time", true),
     ] {
         let plan = collect_plan_with_context(&sql, &ctx, level).await;
 
@@ -299,13 +304,17 @@ async fn explain_analyze_parquet_pruning_metrics() {
             "explain analyze select * from {table_name} where l_orderkey = {l_orderkey};"
         );
 
-        let plan =
-            collect_plan_with_context(&sql, &ctx, ExplainAnalyzeLevel::Summary).await;
+        let plan = collect_plan_with_context(&sql, &ctx, MetricType::Summary).await;
 
         let expected_metrics =
             format!("files_ranges_pruned_statistics={expected_pruning_metrics}");
 
-        assert_metrics!(&plan, "DataSourceExec", &expected_metrics);
+        if l_orderkey == 10 {
+            assert!(plan.contains("EmptyExec"), "{plan}");
+            assert!(!plan.contains("DataSourceExec"), "{plan}");
+        } else {
+            assert_metrics!(&plan, "DataSourceExec", &expected_metrics);
+        }
     }
 }
 
@@ -472,7 +481,7 @@ async fn csv_explain_plans() {
     let actual = result_vec(&results);
     // flatten to a single string
     let actual = actual.into_iter().map(|r| r.join("\t")).collect::<String>();
-    // Since the plan contains path that are environmentally dependant (e.g. full path of the test file), only verify important content
+    // Since the plan contains path that are environmentally dependent (e.g. full path of the test file), only verify important content
     assert_contains!(&actual, "logical_plan");
     assert_contains!(&actual, "Projection: aggregate_test_100.c1");
     assert_contains!(actual, "Filter: aggregate_test_100.c2 > Int8(10)");
@@ -690,7 +699,7 @@ async fn csv_explain_verbose_plans() {
     // flatten to a single string
     let actual = actual.into_iter().map(|r| r.join("\t")).collect::<String>();
     // Since the plan contains path that are environmentally
-    // dependant(e.g. full path of the test file), only verify
+    // dependent (e.g. full path of the test file), only verify
     // important content
     assert_contains!(&actual, "logical_plan after optimize_projections");
     assert_contains!(&actual, "physical_plan");
@@ -758,8 +767,8 @@ async fn test_physical_plan_display_indent() {
         actual,
         @r"
     SortPreservingMergeExec: [the_min@2 DESC], fetch=10
-      SortExec: TopK(fetch=10), expr=[the_min@2 DESC], preserve_partitioning=[true]
-        ProjectionExec: expr=[c1@0 as c1, max(aggregate_test_100.c12)@1 as max(aggregate_test_100.c12), min(aggregate_test_100.c12)@2 as the_min]
+      ProjectionExec: expr=[c1@0 as c1, max(aggregate_test_100.c12)@1 as max(aggregate_test_100.c12), min(aggregate_test_100.c12)@2 as the_min]
+        SortExec: TopK(fetch=10), expr=[min(aggregate_test_100.c12)@2 DESC], preserve_partitioning=[true]
           AggregateExec: mode=FinalPartitioned, gby=[c1@0 as c1], aggr=[max(aggregate_test_100.c12), min(aggregate_test_100.c12)]
             RepartitionExec: partitioning=Hash([c1@0], 9000), input_partitions=9000
               AggregateExec: mode=Partial, gby=[c1@0 as c1], aggr=[max(aggregate_test_100.c12), min(aggregate_test_100.c12)]
@@ -811,7 +820,7 @@ async fn test_physical_plan_display_indent_multi_children() {
 }
 
 #[tokio::test]
-#[cfg_attr(tarpaulin, ignore)]
+#[cfg_attr(coverage, ignore)]
 async fn csv_explain_analyze() {
     // This test uses the execute function to run an actual plan under EXPLAIN ANALYZE
     let ctx = SessionContext::new();
@@ -833,7 +842,7 @@ async fn csv_explain_analyze() {
 }
 
 #[tokio::test]
-#[cfg_attr(tarpaulin, ignore)]
+#[cfg_attr(coverage, ignore)]
 async fn csv_explain_analyze_order_by() {
     let ctx = SessionContext::new();
     register_aggregate_csv_by_sql(&ctx).await;
@@ -850,7 +859,7 @@ async fn csv_explain_analyze_order_by() {
 }
 
 #[tokio::test]
-#[cfg_attr(tarpaulin, ignore)]
+#[cfg_attr(coverage, ignore)]
 async fn parquet_explain_analyze() {
     let ctx = SessionContext::new();
     register_alltypes_parquet(&ctx).await;
@@ -863,31 +872,163 @@ async fn parquet_explain_analyze() {
 
     // should contain aggregated stats
     assert_contains!(&formatted, "output_rows=8");
-    assert_contains!(
-        &formatted,
-        "row_groups_pruned_bloom_filter=1 total \u{2192} 1 matched"
-    );
+    assert_not_contains!(&formatted, "row_groups_pruned_bloom_filter");
     assert_contains!(
         &formatted,
         "row_groups_pruned_statistics=1 total \u{2192} 1 matched"
     );
-    assert_contains!(&formatted, "scan_efficiency_ratio=14%");
+    assert_contains!(&formatted, "output_rows_skew=0%");
+    assert_contains!(&formatted, "scan_efficiency_ratio=13.99%");
+    assert_contains!(&formatted, "bytes_processed=");
 
     // The order of metrics is expected to be the same as the actual pruning order
     // (file-> row-group -> page)
     let i_file = formatted.find("files_ranges_pruned_statistics").unwrap();
     let i_rowgroup_stat = formatted.find("row_groups_pruned_statistics").unwrap();
-    let i_rowgroup_bloomfilter =
-        formatted.find("row_groups_pruned_bloom_filter").unwrap();
     let i_page_rows = formatted.find("page_index_rows_pruned").unwrap();
     let i_page_pages = formatted.find("page_index_pages_pruned").unwrap();
 
     assert!(
         (i_file < i_rowgroup_stat)
-            && (i_rowgroup_stat < i_rowgroup_bloomfilter)
-            && (i_rowgroup_bloomfilter < i_page_pages && i_page_pages < i_page_rows),
-        "The parquet pruning metrics should be displayed in an order of: file range -> row group statistics -> row group bloom filter -> page index."
+            && (i_rowgroup_stat < i_page_pages)
+            && (i_page_pages < i_page_rows),
+        "The parquet pruning metrics should be displayed in an order of: file range -> row group statistics -> page index."
     );
+}
+
+/// Operators that run once per partition report `output_rows_skew`. A single
+/// join/group/window key hashes every row to one partition, so each
+/// hash-partitioned operator must report the maximum skew.
+#[tokio::test]
+#[cfg_attr(coverage, ignore)]
+async fn explain_analyze_output_rows_skew_on_hash_partitioned_operators() {
+    let mut config = SessionConfig::new().with_target_partitions(4);
+    // Force a partitioned (hash repartitioned) join instead of `CollectLeft`
+    let options = config.options_mut();
+    options.optimizer.hash_join_single_partition_threshold = 0;
+    options.optimizer.hash_join_single_partition_threshold_rows = 0;
+    let ctx = SessionContext::new_with_config(config);
+    // Spread the rows over 4 input partitions so they get hash repartitioned
+    // (a single input partition already satisfies the hash distribution)
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let partitions = (0..4)
+        .map(|p| {
+            let v = (p * 25..(p + 1) * 25).collect::<Vec<i64>>();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(vec![1; v.len()])),
+                    Arc::new(Int64Array::from(v)),
+                ],
+            )
+            .unwrap();
+            vec![batch]
+        })
+        .collect();
+    let table = MemTable::try_new(schema, partitions).unwrap();
+    ctx.register_table("t", Arc::new(table)).unwrap();
+
+    let sql = "EXPLAIN ANALYZE \
+               SELECT a.k, count(*) FROM t a JOIN t b ON a.k = b.k GROUP BY a.k";
+    let formatted = explain_analyze_output(&ctx, sql).await;
+    for operator in [
+        "RepartitionExec: partitioning=Hash",
+        "HashJoinExec: mode=Partitioned",
+        "AggregateExec: mode=SinglePartitioned",
+    ] {
+        assert_operator_metric(&formatted, operator, "output_rows_skew=100%");
+    }
+
+    let sql = "EXPLAIN ANALYZE \
+               SELECT k, \
+                 row_number() OVER (PARTITION BY k ORDER BY v), \
+                 sum(v) OVER (PARTITION BY k) \
+               FROM t";
+    let formatted = explain_analyze_output(&ctx, sql).await;
+    for operator in ["BoundedWindowAggExec", "WindowAggExec"] {
+        assert_operator_metric(&formatted, operator, "output_rows_skew=100%");
+    }
+}
+
+async fn explain_analyze_output(ctx: &SessionContext, sql: &str) -> String {
+    let actual = execute_to_batches(ctx, sql).await;
+    arrow::util::pretty::pretty_format_batches(&actual)
+        .unwrap()
+        .to_string()
+}
+
+fn assert_operator_metric(formatted: &str, operator: &str, metric: &str) {
+    // Leading space so `WindowAggExec` does not match `BoundedWindowAggExec`
+    let needle = format!(" {operator}");
+    let line = formatted
+        .lines()
+        .find(|line| line.contains(&needle))
+        .unwrap_or_else(|| panic!("{operator} not found in plan:\n{formatted}"));
+    assert!(
+        line.contains(metric),
+        "expected {metric} on {operator}, got:\n{line}"
+    );
+}
+
+/// The Parquet scan's `elapsed_compute` must cover decoding, which dominates a
+/// full scan, and not only the projection of batches that are already decoded.
+/// See <https://github.com/apache/datafusion/issues/18195>.
+#[tokio::test]
+async fn parquet_scan_elapsed_compute_includes_decoding() -> Result<()> {
+    use datafusion::datasource::source::DataSourceExec;
+    use datafusion_common::instant::Instant;
+    use std::time::Duration;
+
+    // A single partition keeps the scan on one thread, so its compute time
+    // cannot exceed the wall time of the query.
+    let ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    let tmp_dir = TempDir::new()?;
+    let path = tmp_dir.path().join("data.parquet");
+    let path = path.to_str().unwrap();
+    ctx.sql(&format!(
+        "COPY (SELECT value AS a, value % 1000 AS b, cast(value AS varchar) AS c \
+         FROM generate_series(1, 1000000)) TO '{path}' STORED AS PARQUET"
+    ))
+    .await?
+    .collect()
+    .await?;
+    ctx.register_parquet("t", path, ParquetReadOptions::default())
+        .await?;
+
+    let plan = ctx
+        .sql("SELECT * FROM t")
+        .await?
+        .create_physical_plan()
+        .await?;
+    let start = Instant::now();
+    collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+    let wall_time = start.elapsed();
+
+    assert!(
+        plan.is::<DataSourceExec>(),
+        "expected a bare scan, got:\n{}",
+        DisplayableExecutionPlan::new(plan.as_ref()).indent(true)
+    );
+    let elapsed_compute = Duration::from_nanos(
+        plan.metrics()
+            .unwrap()
+            .aggregate_by_name()
+            .elapsed_compute()
+            .unwrap() as u64,
+    );
+
+    // Reading a local file is cheap next to decoding it, so compute should be
+    // most of the wall time. A timer that misses decoding reports well under 1%.
+    assert!(
+        elapsed_compute * 4 > wall_time,
+        "elapsed_compute {elapsed_compute:?} should be at least a quarter of the \
+         scan's wall time {wall_time:?}"
+    );
+    Ok(())
 }
 
 // This test reproduces the behavior described in
@@ -896,7 +1037,7 @@ async fn parquet_explain_analyze() {
 // (e.g. nested/recursive expansion causing full schema to be scanned).
 // Keeping this test ensures we don't regress that behavior.
 #[tokio::test]
-#[cfg_attr(tarpaulin, ignore)]
+#[cfg_attr(coverage, ignore)]
 async fn parquet_recursive_projection_pushdown() -> Result<()> {
     use parquet::arrow::arrow_writer::ArrowWriter;
     use parquet::file::properties::WriterProperties;
@@ -997,12 +1138,12 @@ async fn parquet_recursive_projection_pushdown() -> Result<()> {
     SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
       RecursiveQueryExec: name=number_series, is_distinct=false
         CoalescePartitionsExec
-          ProjectionExec: expr=[id@0 as id, 1 as level]
+          ProjectionExec: expr=[CAST(id@0 AS Int64;N) as id, CAST(1 AS Int64;N) as level]
             FilterExec: id@0 = 1
               RepartitionExec: partitioning=RoundRobinBatch(NUM_CORES), input_partitions=1
                 DataSourceExec: file_groups={1 group: [[TMP_DIR/hierarchy.parquet]]}, projection=[id], file_type=parquet, predicate=id@0 = 1, pruning_predicate=id_null_count@2 != row_count@3 AND id_min@0 <= 1 AND 1 <= id_max@1, required_guarantees=[id in (1)]
         CoalescePartitionsExec
-          ProjectionExec: expr=[id@0 + 1 as ns.id + Int64(1), level@1 + 1 as ns.level + Int64(1)]
+          ProjectionExec: expr=[id@0 + 1 as id, level@1 + 1 as level]
             FilterExec: id@0 < 10
               RepartitionExec: partitioning=RoundRobinBatch(NUM_CORES), input_partitions=1
                 WorkTableExec: name=number_series
@@ -1013,7 +1154,7 @@ async fn parquet_recursive_projection_pushdown() -> Result<()> {
 }
 
 #[tokio::test]
-#[cfg_attr(tarpaulin, ignore)]
+#[cfg_attr(coverage, ignore)]
 async fn parquet_explain_analyze_verbose() {
     let ctx = SessionContext::new();
     register_alltypes_parquet(&ctx).await;
@@ -1025,12 +1166,12 @@ async fn parquet_explain_analyze_verbose() {
         .to_string();
 
     // should contain the raw per file stats (with the label)
-    assert_contains!(&formatted, "row_groups_pruned_bloom_filter{partition=0");
+    assert_not_contains!(&formatted, "row_groups_pruned_bloom_filter");
     assert_contains!(&formatted, "row_groups_pruned_statistics{partition=0");
 }
 
 #[tokio::test]
-#[cfg_attr(tarpaulin, ignore)]
+#[cfg_attr(coverage, ignore)]
 async fn csv_explain_analyze_verbose() {
     // This test uses the execute function to run an actual plan under EXPLAIN VERBOSE ANALYZE
     let ctx = SessionContext::new();
@@ -1044,6 +1185,47 @@ async fn csv_explain_analyze_verbose() {
 
     let verbose_needle = "Output Rows";
     assert_contains!(formatted, verbose_needle);
+}
+
+#[tokio::test]
+#[cfg_attr(coverage, ignore)]
+async fn explain_analyze_aggregate_metrics_map_indices_to_expressions() {
+    let ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    register_aggregate_csv_by_sql(&ctx).await;
+
+    let query =
+        "SELECT c1, SUM(c5), SUM(c6), COUNT(c7) FROM aggregate_test_100 GROUP BY c1";
+    let normal = execute_to_batches(&ctx, &format!("EXPLAIN ANALYZE {query}")).await;
+    let normal = arrow::util::pretty::pretty_format_batches(&normal)
+        .unwrap()
+        .to_string();
+    assert_contains!(
+        normal.as_str(),
+        "aggr=[sum(aggregate_test_100.c5), sum(aggregate_test_100.c6), count(aggregate_test_100.c7)]"
+    );
+    assert_contains!(normal.as_str(), "agg_expr_0_arguments_time");
+    assert_contains!(normal.as_str(), "agg_expr_1_arguments_time");
+    assert_contains!(normal.as_str(), "agg_expr_2_arguments_time");
+    assert!(!normal.contains("aggregate="));
+
+    let verbose =
+        execute_to_batches(&ctx, &format!("EXPLAIN ANALYZE VERBOSE {query}")).await;
+    let verbose = arrow::util::pretty::pretty_format_batches(&verbose)
+        .unwrap()
+        .to_string();
+    assert_contains!(
+        verbose.as_str(),
+        "agg_expr_0_arguments_time{partition=0, aggregate=sum(aggregate_test_100.c5)}"
+    );
+    assert_contains!(
+        verbose.as_str(),
+        "agg_expr_1_arguments_time{partition=0, aggregate=sum(aggregate_test_100.c6)}"
+    );
+    assert_contains!(
+        verbose.as_str(),
+        "agg_expr_2_arguments_time{partition=0, aggregate=count(aggregate_test_100.c7)}"
+    );
 }
 
 #[tokio::test]
@@ -1149,8 +1331,8 @@ async fn explain_analyze_hash_join() {
             ON t1.a=t2.b";
 
     for (level, needle, should_contain) in [
-        (ExplainAnalyzeLevel::Summary, "probe_hit_rate", true),
-        (ExplainAnalyzeLevel::Summary, "avg_fanout", true),
+        (MetricType::Summary, "probe_hit_rate", true),
+        (MetricType::Summary, "avg_fanout", true),
     ] {
         let plan = collect_plan(sql, level).await;
         assert_eq!(
@@ -1159,4 +1341,206 @@ async fn explain_analyze_hash_join() {
             "plan for level {level:?} unexpected content: {plan}"
         );
     }
+}
+
+#[tokio::test]
+async fn explain_analyze_categories() {
+    let sql = "EXPLAIN ANALYZE \
+            SELECT * \
+            FROM generate_series(10) as t1(v1) \
+            ORDER BY v1 DESC";
+
+    for (categories, needle, should_contain) in [
+        // "rows" category: output_rows yes, elapsed_compute no, output_bytes no
+        (
+            ExplainAnalyzeCategories::Only(vec![MetricCategory::Rows]),
+            "output_rows",
+            true,
+        ),
+        (
+            ExplainAnalyzeCategories::Only(vec![MetricCategory::Rows]),
+            "elapsed_compute",
+            false,
+        ),
+        (
+            ExplainAnalyzeCategories::Only(vec![MetricCategory::Rows]),
+            "output_bytes",
+            false,
+        ),
+        // "none" — plan only, no metrics at all
+        (ExplainAnalyzeCategories::Only(vec![]), "output_rows", false),
+        (
+            ExplainAnalyzeCategories::Only(vec![]),
+            "elapsed_compute",
+            false,
+        ),
+        // "all" — everything shown
+        (ExplainAnalyzeCategories::All, "output_rows", true),
+        (ExplainAnalyzeCategories::All, "elapsed_compute", true),
+        (ExplainAnalyzeCategories::All, "output_bytes", true),
+        // "rows,bytes" — row + byte metrics, no timing
+        (
+            ExplainAnalyzeCategories::Only(vec![
+                MetricCategory::Rows,
+                MetricCategory::Bytes,
+            ]),
+            "output_rows",
+            true,
+        ),
+        (
+            ExplainAnalyzeCategories::Only(vec![
+                MetricCategory::Rows,
+                MetricCategory::Bytes,
+            ]),
+            "output_bytes",
+            true,
+        ),
+        (
+            ExplainAnalyzeCategories::Only(vec![
+                MetricCategory::Rows,
+                MetricCategory::Bytes,
+            ]),
+            "elapsed_compute",
+            false,
+        ),
+        // "rows,bytes,uncategorized" — everything except timing
+        (
+            ExplainAnalyzeCategories::Only(vec![
+                MetricCategory::Rows,
+                MetricCategory::Bytes,
+                MetricCategory::Uncategorized,
+            ]),
+            "output_rows",
+            true,
+        ),
+        (
+            ExplainAnalyzeCategories::Only(vec![
+                MetricCategory::Rows,
+                MetricCategory::Bytes,
+                MetricCategory::Uncategorized,
+            ]),
+            "elapsed_compute",
+            false,
+        ),
+    ] {
+        let plan = collect_plan_with_categories(sql, categories.clone()).await;
+        assert_eq!(
+            plan.contains(needle),
+            should_contain,
+            "plan for categories {categories:?} should{} contain '{needle}':\n{plan}",
+            if should_contain { "" } else { " NOT" }
+        );
+    }
+}
+
+/// Returns a [`SessionContext`] configured with the PostgreSQL dialect so
+/// that `EXPLAIN (option, ...)` utility-option syntax is accepted.
+fn session_ctx_with_pg_dialect() -> SessionContext {
+    use std::str::FromStr;
+    let mut config = SessionConfig::new();
+    let options = config.options_mut();
+    options.sql_parser.dialect =
+        datafusion::config::Dialect::from_str("PostgreSQL").unwrap();
+    SessionContext::new_with_config(config)
+}
+
+async fn collect_explain(ctx: &SessionContext, sql: &str) -> String {
+    let dataframe = ctx.sql(sql).await.unwrap();
+    let batches = dataframe.collect().await.unwrap();
+    arrow::util::pretty::pretty_format_batches(&batches)
+        .unwrap()
+        .to_string()
+}
+
+/// Verifies that the Postgres-style `EXPLAIN (METRICS '...')` form produces
+/// the same category filtering as `SET datafusion.explain.analyze_categories`.
+#[tokio::test]
+async fn explain_analyze_paren_metrics_filtering() {
+    let ctx = session_ctx_with_pg_dialect();
+    let sql = "EXPLAIN (ANALYZE, METRICS 'rows') \
+               SELECT * FROM generate_series(10) as t1(v1) ORDER BY v1 DESC";
+    let plan = collect_explain(&ctx, sql).await;
+    assert!(
+        plan.contains("output_rows"),
+        "rows category should include output_rows:\n{plan}"
+    );
+    assert!(
+        !plan.contains("elapsed_compute"),
+        "rows-only METRICS should exclude elapsed_compute:\n{plan}"
+    );
+    assert!(
+        !plan.contains("output_bytes"),
+        "rows-only METRICS should exclude output_bytes:\n{plan}"
+    );
+}
+
+/// Verifies that a statement-level METRICS overrides the session config.
+#[tokio::test]
+async fn explain_analyze_paren_metrics_overrides_session_config() {
+    let ctx = session_ctx_with_pg_dialect();
+    // Session default: show only `rows` via config.
+    {
+        let state = ctx.state_ref();
+        let mut state = state.write();
+        state.config_mut().options_mut().explain.analyze_categories =
+            ExplainAnalyzeCategories::Only(vec![MetricCategory::Rows]);
+    }
+    // Statement overrides with 'bytes' — we should see output_bytes but not
+    // output_rows (except row-count metrics with the `output_bytes` substring
+    // are avoided because the metric names are distinct).
+    let sql = "EXPLAIN (ANALYZE, METRICS 'bytes') \
+               SELECT * FROM generate_series(10) as t1(v1) ORDER BY v1 DESC";
+    let plan = collect_explain(&ctx, sql).await;
+    assert!(
+        plan.contains("output_bytes"),
+        "statement-level METRICS='bytes' should show output_bytes:\n{plan}"
+    );
+    assert!(
+        !plan.contains("output_rows"),
+        "statement-level METRICS='bytes' should hide output_rows:\n{plan}"
+    );
+}
+
+/// Verifies that `EXPLAIN (ANALYZE, LEVEL summary)` only shows summary metrics,
+/// overriding the session default of `dev`.
+#[tokio::test]
+async fn explain_analyze_paren_level_overrides_session_config() {
+    let ctx = session_ctx_with_pg_dialect();
+    // Session default: Dev
+    {
+        let state = ctx.state_ref();
+        let mut state = state.write();
+        state.config_mut().options_mut().explain.analyze_level = MetricType::Dev;
+    }
+    let sql = "EXPLAIN (ANALYZE, LEVEL summary) \
+               SELECT * FROM generate_series(10) as t1(v1) ORDER BY v1 DESC";
+    let plan = collect_explain(&ctx, sql).await;
+    // `spill_count` is Dev-only; `output_rows` is Summary.
+    assert!(
+        plan.contains("output_rows"),
+        "summary should still show output_rows:\n{plan}"
+    );
+    assert!(
+        !plan.contains("spill_count"),
+        "summary should hide Dev-only spill_count:\n{plan}"
+    );
+}
+
+/// Verifies that `EXPLAIN (ANALYZE, BUFFERS)` returns a helpful error.
+#[tokio::test]
+async fn explain_paren_buffers_rejected() {
+    let ctx = session_ctx_with_pg_dialect();
+    let err = ctx
+        .sql("EXPLAIN (ANALYZE, BUFFERS) SELECT 1")
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("BUFFERS"),
+        "error should mention BUFFERS: {msg}"
+    );
+    assert!(
+        msg.contains("not supported"),
+        "error should say not supported: {msg}"
+    );
 }

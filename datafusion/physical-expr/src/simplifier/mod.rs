@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Simplifier for Physical Expressions
 
@@ -24,9 +11,7 @@ use std::sync::Arc;
 use crate::{
     PhysicalExpr,
     simplifier::{
-        const_evaluator::{create_dummy_batch, simplify_const_expr_with_dummy},
-        not::simplify_not_expr,
-        unwrap_cast::unwrap_cast_in_comparison,
+        const_evaluator::create_dummy_batch, unwrap_cast::unwrap_cast_in_comparison,
     },
 };
 
@@ -67,10 +52,11 @@ impl<'a> PhysicalExprSimplifier<'a> {
 
                 // Apply NOT expression simplification first, then unwrap cast optimization,
                 // then constant expression evaluation
-                let rewritten = simplify_not_expr(node, schema)?
+                #[expect(deprecated, reason = "`simplify_not_expr` is marked as deprecated until it's made private.")]
+                let rewritten = not::simplify_not_expr(node, schema)?
                     .transform_data(|node| unwrap_cast_in_comparison(node, schema))?
                     .transform_data(|node| {
-                        simplify_const_expr_with_dummy(node, &batch)
+                        const_evaluator::simplify_const_expr_immediate(node, batch)
                     })?;
 
                 #[cfg(debug_assertions)]
@@ -95,12 +81,18 @@ impl<'a> PhysicalExprSimplifier<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ScalarFunctionExpr;
     use crate::expressions::{
         BinaryExpr, CastExpr, Literal, NotExpr, TryCastExpr, col, in_list, lit,
     };
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::datatypes::{DataType, Field};
     use datafusion_common::ScalarValue;
-    use datafusion_expr::Operator;
+    use datafusion_common::config::ConfigOptions;
+    use datafusion_expr::{
+        Operator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+    };
+    use datafusion_expr_common::columnar_value::ColumnarValue;
+    use datafusion_functions::regex::regexp_like;
 
     fn test_schema() -> Schema {
         Schema::new(vec![
@@ -120,15 +112,13 @@ mod tests {
 
     /// Helper function to extract a Literal from a PhysicalExpr
     fn as_literal(expr: &Arc<dyn PhysicalExpr>) -> &Literal {
-        expr.as_any()
-            .downcast_ref::<Literal>()
+        expr.downcast_ref::<Literal>()
             .unwrap_or_else(|| panic!("Expected Literal, got: {expr}"))
     }
 
     /// Helper function to extract a BinaryExpr from a PhysicalExpr
     fn as_binary(expr: &Arc<dyn PhysicalExpr>) -> &BinaryExpr {
-        expr.as_any()
-            .downcast_ref::<BinaryExpr>()
+        expr.downcast_ref::<BinaryExpr>()
             .unwrap_or_else(|| panic!("Expected BinaryExpr, got: {expr}"))
     }
 
@@ -151,6 +141,8 @@ mod tests {
         let simplifier = PhysicalExprSimplifier::new(&schema);
 
         // Create: cast(c2 as INT32) != INT32(99)
+        // c2 is Int64 → Int64→Int32 is narrowing → blocked by family gate.
+        // The cast should stay.
         let column_expr = col("c2", &schema).unwrap();
         let cast_expr = Arc::new(CastExpr::new(column_expr, DataType::Int32, None));
         let literal_expr = lit(ScalarValue::Int32(Some(99)));
@@ -160,16 +152,14 @@ mod tests {
         // Apply full simplification (uses TreeNodeRewriter)
         let optimized = simplifier.simplify(binary_expr).unwrap();
 
-        let optimized_binary = as_binary(&optimized);
-
-        // Should be optimized to: c2 != INT64(99) (c2 is INT64, literal cast to match)
-        let left_expr = optimized_binary.left();
+        // With the family gate, Int64→Int32 is blocked and the cast remains.
+        let result_binary = as_binary(&optimized);
+        let result_left = result_binary.left();
         assert!(
-            left_expr.as_any().downcast_ref::<CastExpr>().is_none()
-                && left_expr.as_any().downcast_ref::<TryCastExpr>().is_none()
+            result_left.downcast_ref::<CastExpr>().is_some()
+                || result_left.downcast_ref::<TryCastExpr>().is_some(),
+            "CAST(c2 AS Int32) should remain as Int64→Int32 is narrowing"
         );
-        let right_literal = as_literal(optimized_binary.right());
-        assert_eq!(right_literal.value(), &ScalarValue::Int64(Some(99)));
     }
 
     #[test]
@@ -195,34 +185,25 @@ mod tests {
 
         let or_binary = as_binary(&optimized);
 
-        // Verify left side: c1 > INT32(5)
+        // Verify left side: c1 > INT32(5)  (Int32→Int64 widening, unwrapped)
         let left_binary = as_binary(or_binary.left());
         let left_left_expr = left_binary.left();
         assert!(
-            left_left_expr.as_any().downcast_ref::<CastExpr>().is_none()
-                && left_left_expr
-                    .as_any()
-                    .downcast_ref::<TryCastExpr>()
-                    .is_none()
+            left_left_expr.downcast_ref::<CastExpr>().is_none()
+                && left_left_expr.downcast_ref::<TryCastExpr>().is_none()
         );
         let left_literal = as_literal(left_binary.right());
         assert_eq!(left_literal.value(), &ScalarValue::Int32(Some(5)));
 
-        // Verify right side: c2 <= INT64(10)
+        // Verify right side: CAST(c2 AS Int32) <= 10  — Int64→Int32 is
+        // narrowing, blocked by the family gate, so the cast stays.
         let right_binary = as_binary(or_binary.right());
         let right_left_expr = right_binary.left();
         assert!(
-            right_left_expr
-                .as_any()
-                .downcast_ref::<CastExpr>()
-                .is_none()
-                && right_left_expr
-                    .as_any()
-                    .downcast_ref::<TryCastExpr>()
-                    .is_none()
+            right_left_expr.downcast_ref::<CastExpr>().is_some()
+                || right_left_expr.downcast_ref::<TryCastExpr>().is_some(),
+            "CAST(c2 AS Int32) should remain as Int64→Int32 is narrowing"
         );
-        let right_literal = as_literal(right_binary.right());
-        assert_eq!(right_literal.value(), &ScalarValue::Int64(Some(10)));
     }
 
     #[test]
@@ -477,7 +458,7 @@ mod tests {
         // If we just let `expr` go out of scope, Rust's recursive Drop will blow the stack
         // even with recursive_protection, because Drop doesn't use the #[recursive] attribute.
         // We peel off layers one by one to avoid deep recursion in Drop.
-        while let Some(not_expr) = expr.as_any().downcast_ref::<NotExpr>() {
+        while let Some(not_expr) = expr.downcast_ref::<NotExpr>() {
             // Clone the child (Arc increment).
             // Now child has 2 refs: one in parent, one in `child`.
             let child = Arc::clone(not_expr.arg());
@@ -525,6 +506,101 @@ mod tests {
         let result = simplifier.simplify(expr).unwrap();
         let literal = as_literal(&result);
         assert_eq!(literal.value(), &ScalarValue::Boolean(Some(false)));
+    }
+
+    #[test]
+    fn test_constant_regex_respects_planning_budget() {
+        let schema = Schema::empty();
+        let simplifier = PhysicalExprSimplifier::new(&schema);
+
+        let ordinary: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            lit("aaaaa"),
+            Operator::RegexMatch,
+            lit("^a+$"),
+        ));
+        let result = simplifier.simplify(ordinary).unwrap();
+        assert_eq!(
+            as_literal(&result).value(),
+            &ScalarValue::Boolean(Some(true))
+        );
+
+        // This pattern is valid under the runtime limit, but is deliberately
+        // too large for constant evaluation during physical simplification.
+        let pattern = "a{5}{5}{5}{5}{5}{5}";
+        let binary: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            lit("aaaaa"),
+            Operator::RegexMatch,
+            lit(pattern),
+        ));
+        let result = simplifier.simplify(Arc::clone(&binary)).unwrap();
+        assert_eq!(&result, &binary);
+
+        // A regexp_like call with non-operator flags exercises the physical
+        // scalar-UDF path used after literal substitution.
+        let function = Arc::new(
+            ScalarFunctionExpr::try_new(
+                regexp_like(),
+                vec![lit("aaaaa"), lit(pattern), lit("m")],
+                &schema,
+                Arc::new(ConfigOptions::default()),
+            )
+            .unwrap(),
+        ) as Arc<dyn PhysicalExpr>;
+        let result = simplifier.simplify(Arc::clone(&function)).unwrap();
+        assert_eq!(&result, &function);
+
+        #[derive(Debug, PartialEq, Eq, Hash)]
+        struct PanickingConstHook {
+            signature: Signature,
+        }
+
+        impl ScalarUDFImpl for PanickingConstHook {
+            fn name(&self) -> &str {
+                "panicking_const_hook"
+            }
+
+            fn signature(&self) -> &Signature {
+                &self.signature
+            }
+
+            fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
+                Ok(DataType::Boolean)
+            }
+
+            fn invoke_with_args(
+                &self,
+                _args: ScalarFunctionArgs,
+            ) -> Result<ColumnarValue> {
+                panic!("non-constant UDF must not be evaluated during planning")
+            }
+
+            fn should_evaluate_const(&self, _args: &[&ScalarValue]) -> bool {
+                panic!("constant-evaluation hook must only inspect literal arguments")
+            }
+        }
+
+        // Non-constant expressions must skip the UDF hook entirely. In
+        // particular, regexp_like(column, pattern) must not compile its
+        // pattern just to discover that the expression cannot be folded.
+        let input_schema = test_schema();
+        let non_constant = Arc::new(
+            ScalarFunctionExpr::try_new(
+                Arc::new(ScalarUDF::new_from_impl(PanickingConstHook {
+                    signature: Signature::exact(
+                        vec![DataType::Utf8, DataType::Utf8],
+                        Volatility::Immutable,
+                    ),
+                })),
+                vec![col("c3", &input_schema).unwrap(), lit(pattern)],
+                &input_schema,
+                Arc::new(ConfigOptions::default()),
+            )
+            .unwrap(),
+        ) as Arc<dyn PhysicalExpr>;
+        let result = PhysicalExprSimplifier::new(&input_schema)
+            .simplify(Arc::clone(&non_constant))
+            .unwrap();
+        assert_eq!(&result, &non_constant);
     }
 
     #[test]
@@ -578,7 +654,7 @@ mod tests {
         ));
         let result = simplifier.simplify(expr).unwrap();
         // Should remain a BinaryExpr, not become a Literal
-        assert!(result.as_any().downcast_ref::<BinaryExpr>().is_some());
+        assert!(result.downcast_ref::<BinaryExpr>().is_some());
     }
 
     #[test]
@@ -600,6 +676,75 @@ mod tests {
         let binary = as_binary(&result);
         let left_literal = as_literal(binary.left());
         assert_eq!(left_literal.value(), &ScalarValue::Int32(Some(3)));
+    }
+
+    /// Regression test for https://github.com/apache/datafusion/issues/22367.
+    ///
+    /// A leaf `PhysicalExpr` that is neither a `Literal` nor a `Column`
+    /// (nor volatile) must not be const-folded: it has no children to
+    /// derive constness from, and evaluating it against the dummy batch
+    /// produces a value unrelated to its real runtime semantics. Without
+    /// the zero-children guard, `all(empty)` would vacuously hold and the
+    /// node would be replaced with whatever scalar fell out of the dummy
+    /// evaluation. Verify the node is left untouched.
+    #[test]
+    fn test_no_simplify_opaque_leaf_expr() {
+        use arrow::array::ArrayRef;
+        use arrow::array::Int32Array;
+        use arrow::record_batch::RecordBatch;
+        use datafusion_expr_common::columnar_value::ColumnarValue;
+        use datafusion_physical_expr_common::physical_expr::PhysicalExpr as PhysicalExprTrait;
+        use std::fmt;
+
+        #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+        struct OpaqueLeaf;
+
+        impl fmt::Display for OpaqueLeaf {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "OpaqueLeaf")
+            }
+        }
+
+        impl PhysicalExprTrait for OpaqueLeaf {
+            fn data_type(&self, _input_schema: &Schema) -> Result<DataType> {
+                Ok(DataType::Int32)
+            }
+            fn nullable(&self, _input_schema: &Schema) -> Result<bool> {
+                Ok(true)
+            }
+            fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+                // Simulate the broken FFI Column path: when handed a dummy
+                // batch, return whatever scalar happens to materialize. If
+                // the simplifier ever reaches this branch for a leaf node,
+                // the predicate has already been silently corrupted.
+                let arr: ArrayRef = Arc::new(Int32Array::from(vec![0; batch.num_rows()]));
+                Ok(ColumnarValue::Array(arr))
+            }
+            fn children(&self) -> Vec<&Arc<dyn PhysicalExprTrait>> {
+                vec![]
+            }
+            fn with_new_children(
+                self: Arc<Self>,
+                _children: Vec<Arc<dyn PhysicalExprTrait>>,
+            ) -> Result<Arc<dyn PhysicalExprTrait>> {
+                Ok(self)
+            }
+            fn fmt_sql(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "OpaqueLeaf")
+            }
+        }
+
+        let schema = Schema::empty();
+        let simplifier = PhysicalExprSimplifier::new(&schema);
+
+        let opaque: Arc<dyn PhysicalExpr> = Arc::new(OpaqueLeaf);
+        let result = simplifier.simplify(Arc::clone(&opaque)).unwrap();
+
+        assert!(
+            result.downcast_ref::<Literal>().is_none(),
+            "opaque leaf must not be rewritten to a Literal, got: {result}"
+        );
+        assert_eq!(&result, &opaque);
     }
 
     #[test]

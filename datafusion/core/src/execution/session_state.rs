@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`SessionState`]: information required to run queries in a session
 
@@ -23,14 +10,18 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use crate::catalog::{CatalogProviderList, SchemaProvider, TableProviderFactory};
+use crate::catalog::{
+    CatalogProviderFactory, CatalogProviderList, SchemaProvider, TableProviderFactory,
+};
 use crate::datasource::file_format::FileFormatFactory;
 #[cfg(feature = "sql")]
 use crate::datasource::provider_as_source;
 use crate::execution::SessionStateDefaults;
 use crate::execution::context::{EmptySerializerRegistry, FunctionFactory, QueryPlanner};
 use crate::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
-use arrow_schema::{DataType, FieldRef};
+#[cfg(feature = "sql")]
+use arrow_schema::DataType;
+use arrow_schema::FieldRef;
 use datafusion_catalog::MemoryCatalogProviderList;
 use datafusion_catalog::information_schema::{
     INFORMATION_SCHEMA, InformationSchemaProvider,
@@ -53,22 +44,30 @@ use datafusion_execution::runtime_env::RuntimeEnv;
 use datafusion_expr::TableSource;
 use datafusion_expr::execution_props::ExecutionProps;
 use datafusion_expr::expr_rewriter::FunctionRewrite;
+use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::planner::ExprPlanner;
 #[cfg(feature = "sql")]
 use datafusion_expr::planner::{RelationPlanner, TypePlanner};
-use datafusion_expr::registry::{FunctionRegistry, SerializerRegistry};
+use datafusion_expr::registry::{
+    ExtensionTypeRegistryRef, FunctionRegistry, MemoryExtensionTypeRegistry,
+    SerializerRegistry,
+};
 use datafusion_expr::simplify::SimplifyContext;
-use datafusion_expr::{AggregateUDF, Explain, Expr, LogicalPlan, ScalarUDF, WindowUDF};
+use datafusion_expr::{
+    AggregateUDF, Explain, Expr, HigherOrderUDF, LogicalPlan, ScalarUDF, WindowUDF,
+};
 use datafusion_optimizer::simplify_expressions::ExprSimplifier;
 use datafusion_optimizer::{
     Analyzer, AnalyzerRule, Optimizer, OptimizerConfig, OptimizerRule,
 };
 use datafusion_physical_expr::create_physical_expr;
 use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
-use datafusion_physical_optimizer::PhysicalOptimizerRule;
 use datafusion_physical_optimizer::optimizer::PhysicalOptimizer;
 use datafusion_physical_plan::ExecutionPlan;
-use datafusion_session::Session;
+use datafusion_physical_plan::operator_statistics::StatisticsRegistry;
+use datafusion_session::{
+    CatalogProvider, PhysicalOptimizerContext, PhysicalOptimizerRule, Session,
+};
 #[cfg(feature = "sql")]
 use datafusion_sql::{
     parser::{DFParserBuilder, Statement},
@@ -77,13 +76,14 @@ use datafusion_sql::{
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures::future::BoxFuture;
 use itertools::Itertools;
 use log::{debug, info};
 use object_store::ObjectStore;
 #[cfg(feature = "sql")]
 use sqlparser::{
     ast::{Expr as SQLExpr, ExprWithAlias as SQLExprWithAlias},
-    dialect::dialect_from_str,
+    dialect::{Dialect as SqlParserDialect, dialect_from_str},
 };
 use url::Url;
 use uuid::Uuid;
@@ -131,6 +131,19 @@ use uuid::Uuid;
 /// [`SessionContext`]: crate::execution::context::SessionContext
 #[derive(Clone)]
 pub struct SessionState {
+    /// The actual content of the session state. This makes copying [`SessionState`] cheap.
+    inner: Arc<SessionStateInner>,
+    /// Execution properties. This is not part of the content as it changes for every call to
+    /// [`SessionContext::state`].
+    ///
+    /// [`SessionContext::state`]: crate::execution::context::SessionContext::state
+    execution_props: ExecutionProps,
+}
+
+/// The part of the [`SessionState`] that tends to be relatively stable (i.e., doesn't change across
+/// queries). As this is a relatively large struct, we should avoid deep copies, if possible.
+#[derive(Clone)]
+struct SessionStateInner {
     /// A unique UUID that identifies the session
     session_id: String,
     /// Responsible for analyzing and rewrite a logical plan before optimization
@@ -142,6 +155,10 @@ pub struct SessionState {
     /// Provides support for customizing the SQL type planning
     #[cfg(feature = "sql")]
     type_planner: Option<Arc<dyn TypePlanner>>,
+    /// Optional [`sqlparser`] dialect object used to parse SQL. When set, it
+    /// takes precedence over the dialect name in the session config.
+    #[cfg(feature = "sql")]
+    sql_dialect: Option<Arc<dyn SqlParserDialect + Send + Sync>>,
     /// Responsible for optimizing a logical plan
     optimizer: Optimizer,
     /// Responsible for optimizing a physical execution plan
@@ -154,10 +171,14 @@ pub struct SessionState {
     table_functions: HashMap<String, Arc<TableFunction>>,
     /// Scalar functions that are registered with the context
     scalar_functions: HashMap<String, Arc<ScalarUDF>>,
+    /// Higher order functions that are registered with the context
+    higher_order_functions: HashMap<String, Arc<HigherOrderUDF>>,
     /// Aggregate functions registered in the context
     aggregate_functions: HashMap<String, Arc<AggregateUDF>>,
     /// Window functions registered in the context
     window_functions: HashMap<String, Arc<WindowUDF>>,
+    /// Extension types registry for extensions.
+    extension_types: ExtensionTypeRegistryRef,
     /// Deserializer registry for extensions.
     serializer_registry: Arc<dyn SerializerRegistry>,
     /// Holds registered external FileFormat implementations
@@ -166,8 +187,6 @@ pub struct SessionState {
     config: SessionConfig,
     /// Table options
     table_options: TableOptions,
-    /// Execution properties
-    execution_props: ExecutionProps,
     /// TableProviderFactories for different file formats.
     ///
     /// Maps strings like "JSON" to an instance of  [`TableProviderFactory`]
@@ -178,6 +197,16 @@ pub struct SessionState {
     ///
     /// [`TableProvider`]: crate::catalog::TableProvider
     table_factories: HashMap<String, Arc<dyn TableProviderFactory>>,
+    /// CatalogProviderFactories for different catalog implementations.
+    ///
+    /// Maps strings like "ICEBERG" to an instance of [`CatalogProviderFactory`]
+    ///
+    /// This is used to create [`CatalogProvider`] instances for the
+    /// `CREATE EXTERNAL CATALOG ... STORED AS <TYPE>` statement, for catalogs
+    /// backed by an external implementation.
+    ///
+    /// [`CatalogProvider`]: crate::catalog::CatalogProvider
+    catalog_factories: HashMap<String, Arc<dyn CatalogProviderFactory>>,
     /// Runtime environment
     runtime_env: Arc<RuntimeEnv>,
     /// [FunctionFactory] to support pluggable user defined function handler.
@@ -186,9 +215,25 @@ pub struct SessionState {
     /// thus, changing dialect o PostgreSql is required
     function_factory: Option<Arc<dyn FunctionFactory>>,
     cache_factory: Option<Arc<dyn CacheFactory>>,
+    /// Optional statistics registry for pluggable statistics providers.
+    ///
+    /// When set, physical optimizer rules can use this registry to obtain
+    /// enhanced statistics (e.g., NDV overrides, histograms) beyond what
+    /// is available from `ExecutionPlan::partition_statistics()`.
+    statistics_registry: Option<StatisticsRegistry>,
     /// Cache logical plans of prepared statements for later execution.
     /// Key is the prepared statement name.
     prepared_plans: HashMap<String, Arc<PreparedPlan>>,
+}
+
+impl PhysicalOptimizerContext for SessionState {
+    fn config_options(&self) -> &ConfigOptions {
+        self.config_options()
+    }
+
+    fn statistics_registry(&self) -> Option<&StatisticsRegistry> {
+        self.statistics_registry()
+    }
 }
 
 impl Debug for SessionState {
@@ -197,34 +242,38 @@ impl Debug for SessionState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut debug_struct = f.debug_struct("SessionState");
         let ret = debug_struct
-            .field("session_id", &self.session_id)
-            .field("config", &self.config)
-            .field("runtime_env", &self.runtime_env)
-            .field("catalog_list", &self.catalog_list)
-            .field("serializer_registry", &self.serializer_registry)
-            .field("file_formats", &self.file_formats)
+            .field("session_id", &self.inner.session_id)
+            .field("config", &self.inner.config)
+            .field("runtime_env", &self.inner.runtime_env)
+            .field("catalog_list", &self.inner.catalog_list)
+            .field("serializer_registry", &self.inner.serializer_registry)
+            .field("file_formats", &self.inner.file_formats)
             .field("execution_props", &self.execution_props)
-            .field("table_options", &self.table_options)
-            .field("table_factories", &self.table_factories)
-            .field("function_factory", &self.function_factory)
-            .field("cache_factory", &self.cache_factory)
-            .field("expr_planners", &self.expr_planners);
+            .field("table_options", &self.inner.table_options)
+            .field("table_factories", &self.inner.table_factories)
+            .field("catalog_factories", &self.inner.catalog_factories)
+            .field("function_factory", &self.inner.function_factory)
+            .field("cache_factory", &self.inner.cache_factory)
+            .field("expr_planners", &self.inner.expr_planners);
 
         #[cfg(feature = "sql")]
-        let ret = ret.field("relation_planners", &self.relation_planners);
+        let ret = ret.field("relation_planners", &self.inner.relation_planners);
 
         #[cfg(feature = "sql")]
-        let ret = ret.field("type_planner", &self.type_planner);
+        let ret = ret.field("type_planner", &self.inner.type_planner);
+        #[cfg(feature = "sql")]
+        let ret = ret.field("sql_dialect", &self.inner.sql_dialect);
 
-        ret.field("query_planners", &self.query_planner)
-            .field("analyzer", &self.analyzer)
-            .field("optimizer", &self.optimizer)
-            .field("physical_optimizers", &self.physical_optimizers)
-            .field("table_functions", &self.table_functions)
-            .field("scalar_functions", &self.scalar_functions)
-            .field("aggregate_functions", &self.aggregate_functions)
-            .field("window_functions", &self.window_functions)
-            .field("prepared_plans", &self.prepared_plans)
+        ret.field("query_planners", &self.inner.query_planner)
+            .field("analyzer", &self.inner.analyzer)
+            .field("optimizer", &self.inner.optimizer)
+            .field("physical_optimizers", &self.inner.physical_optimizers)
+            .field("table_functions", &self.inner.table_functions)
+            .field("scalar_functions", &self.inner.scalar_functions)
+            .field("higher_order_functions", &self.inner.higher_order_functions)
+            .field("aggregate_functions", &self.inner.aggregate_functions)
+            .field("window_functions", &self.inner.window_functions)
+            .field("prepared_plans", &self.inner.prepared_plans)
             .finish()
     }
 }
@@ -239,11 +288,41 @@ impl Session for SessionState {
         self.config()
     }
 
-    async fn create_physical_plan(
-        &self,
-        logical_plan: &LogicalPlan,
-    ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
-        self.create_physical_plan(logical_plan).await
+    fn catalog_list(&self) -> Arc<dyn CatalogProviderList> {
+        Arc::clone(self.catalog_list())
+    }
+
+    fn query_planner(&self) -> Arc<dyn QueryPlanner + Send + Sync> {
+        // Disambiguate: `SessionState` has an inherent `query_planner` (returning
+        // `&Arc<...>`) with the same name as this trait method. The qualified path
+        // calls the inherent one; a bare `self.query_planner()` would recurse.
+        Arc::clone(SessionState::query_planner(self))
+    }
+
+    fn optimize(&self, plan: &LogicalPlan) -> datafusion_common::Result<LogicalPlan> {
+        SessionState::optimize(self, plan)
+    }
+
+    fn physical_optimizers(&self) -> &[Arc<dyn PhysicalOptimizerRule + Send + Sync>] {
+        SessionState::physical_optimizers(self)
+    }
+
+    fn statistics_registry(&self) -> Option<&StatisticsRegistry> {
+        SessionState::statistics_registry(self)
+    }
+
+    // Hand-written `#[async_trait]` expansion to reduce compile time. See
+    // <https://github.com/apache/datafusion/issues/13814#issuecomment-5292709677>
+    fn create_physical_plan<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        logical_plan: &'life1 LogicalPlan,
+    ) -> BoxFuture<'async_trait, datafusion_common::Result<Arc<dyn ExecutionPlan>>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.create_physical_plan_boxed(logical_plan)
     }
 
     fn create_physical_expr(
@@ -255,15 +334,23 @@ impl Session for SessionState {
     }
 
     fn scalar_functions(&self) -> &HashMap<String, Arc<ScalarUDF>> {
-        &self.scalar_functions
+        &self.inner.scalar_functions
+    }
+
+    fn higher_order_functions(&self) -> &HashMap<String, Arc<HigherOrderUDF>> {
+        &self.inner.higher_order_functions
     }
 
     fn aggregate_functions(&self) -> &HashMap<String, Arc<AggregateUDF>> {
-        &self.aggregate_functions
+        &self.inner.aggregate_functions
     }
 
     fn window_functions(&self) -> &HashMap<String, Arc<WindowUDF>> {
-        &self.window_functions
+        &self.inner.window_functions
+    }
+
+    fn extension_type_registry(&self) -> &ExtensionTypeRegistryRef {
+        &self.inner.extension_types
     }
 
     fn runtime_env(&self) -> &Arc<RuntimeEnv> {
@@ -292,6 +379,22 @@ impl Session for SessionState {
 }
 
 impl SessionState {
+    fn create_physical_plan_boxed<'a>(
+        &'a self,
+        logical_plan: &'a LogicalPlan,
+    ) -> BoxFuture<'a, datafusion_common::Result<Arc<dyn ExecutionPlan>>> {
+        Box::pin(self.create_physical_plan_inner(logical_plan))
+    }
+
+    async fn create_physical_plan_inner(
+        &self,
+        logical_plan: &LogicalPlan,
+    ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+        self.create_physical_plan(logical_plan).await
+    }
+}
+
+impl SessionState {
     pub(crate) fn resolve_table_ref(
         &self,
         table_ref: impl Into<TableReference>,
@@ -304,30 +407,81 @@ impl SessionState {
 
     /// Retrieve the [`SchemaProvider`] for a specific [`TableReference`], if it
     /// exists.
+    ///
+    /// Returns an error if the catalog or schema does not exist, or if the
+    /// catalog provider fails to look up the schema.
     pub fn schema_for_ref(
         &self,
         table_ref: impl Into<TableReference>,
     ) -> datafusion_common::Result<Arc<dyn SchemaProvider>> {
         let resolved_ref = self.resolve_table_ref(table_ref);
-        if self.config.information_schema() && *resolved_ref.schema == *INFORMATION_SCHEMA
-        {
-            return Ok(Arc::new(InformationSchemaProvider::new(Arc::clone(
-                &self.catalog_list,
-            ))));
-        }
-
-        self.catalog_list
-            .catalog(&resolved_ref.catalog)
-            .ok_or_else(|| {
-                plan_datafusion_err!(
-                    "failed to resolve catalog: {}",
-                    resolved_ref.catalog
-                )
-            })?
-            .schema(&resolved_ref.schema)
+        let catalog = self.resolve_catalog(resolved_ref.catalog.as_ref())?;
+        self.schema_in_catalog(&catalog, &resolved_ref)?
             .ok_or_else(|| {
                 plan_datafusion_err!("failed to resolve schema: {}", resolved_ref.schema)
             })
+    }
+
+    /// Like [`Self::schema_for_ref`], but returns `Ok(None)` when the catalog
+    /// or schema does not exist. An `Err` means a provider failed to answer.
+    fn try_schema_for_ref(
+        &self,
+        resolved_ref: &ResolvedTableReference,
+    ) -> datafusion_common::Result<Option<Arc<dyn SchemaProvider>>> {
+        match self.inner.catalog_list.catalog(&resolved_ref.catalog) {
+            Some(catalog) => self.schema_in_catalog(&catalog, resolved_ref),
+            None => Ok(None),
+        }
+    }
+
+    /// Look up `resolved_ref.schema` in `catalog`, handling the special
+    /// `information_schema` schema.
+    fn schema_in_catalog(
+        &self,
+        catalog: &Arc<dyn CatalogProvider>,
+        resolved_ref: &ResolvedTableReference,
+    ) -> datafusion_common::Result<Option<Arc<dyn SchemaProvider>>> {
+        // Special case handling for `information_schema`.
+        if *resolved_ref.schema == *INFORMATION_SCHEMA
+            && self.inner.config.information_schema()
+        {
+            // Create the global information schema
+            let information_schema_provider =
+                InformationSchemaProvider::new(Arc::clone(self.catalog_list()))
+                    .with_information_schema_enabled(true)
+                    .with_table_functions(self.inner.table_functions.clone())
+                    .with_extension_type_registry(Arc::clone(
+                        &self.inner.extension_types,
+                    ));
+
+            // If partitioned information schema is enabled, restrict the information schema to
+            // the containing catalog
+            let information_schema_provider =
+                if self.config().partition_information_schema() {
+                    information_schema_provider
+                        .with_catalog_filter(Some(resolved_ref.catalog.to_string()))
+                } else {
+                    information_schema_provider
+                };
+
+            return Ok(Some(Arc::new(information_schema_provider)));
+        }
+
+        catalog.schema(&resolved_ref.schema)
+    }
+
+    fn resolve_catalog(
+        &self,
+        catalog_name: &str,
+    ) -> Result<Arc<dyn CatalogProvider>, DataFusionError> {
+        let catalog = self
+            .inner
+            .catalog_list
+            .catalog(catalog_name)
+            .ok_or_else(|| {
+                plan_datafusion_err!("failed to resolve catalog: {catalog_name}")
+            })?;
+        Ok(catalog)
     }
 
     /// Add `analyzer_rule` to the end of the list of
@@ -336,7 +490,10 @@ impl SessionState {
         &mut self,
         analyzer_rule: Arc<dyn AnalyzerRule + Send + Sync>,
     ) -> &Self {
-        self.analyzer.rules.push(analyzer_rule);
+        Arc::make_mut(&mut self.inner)
+            .analyzer
+            .rules
+            .push(analyzer_rule);
         self
     }
 
@@ -347,50 +504,102 @@ impl SessionState {
         &mut self,
         optimizer_rule: Arc<dyn OptimizerRule + Send + Sync>,
     ) {
-        self.optimizer.rules.push(optimizer_rule);
+        Arc::make_mut(&mut self.inner)
+            .optimizer
+            .rules
+            .push(optimizer_rule);
     }
 
     /// Removes an optimizer rule by name, returning `true` if it existed.
     pub(crate) fn remove_optimizer_rule(&mut self, name: &str) -> bool {
-        let original_len = self.optimizer.rules.len();
-        self.optimizer.rules.retain(|r| r.name() != name);
-        self.optimizer.rules.len() < original_len
+        let optimizer = &mut Arc::make_mut(&mut self.inner).optimizer;
+        let original_len = optimizer.rules.len();
+        optimizer.rules.retain(|r| r.name() != name);
+        optimizer.rules.len() < original_len
     }
 
     /// Registers a [`FunctionFactory`] to handle `CREATE FUNCTION` statements
     pub fn set_function_factory(&mut self, function_factory: Arc<dyn FunctionFactory>) {
-        self.function_factory = Some(function_factory);
+        Arc::make_mut(&mut self.inner).function_factory = Some(function_factory);
     }
 
     /// Get the function factory
     pub fn function_factory(&self) -> Option<&Arc<dyn FunctionFactory>> {
-        self.function_factory.as_ref()
+        self.inner.function_factory.as_ref()
     }
 
     /// Register a [`CacheFactory`] for custom caching strategy
     pub fn set_cache_factory(&mut self, cache_factory: Arc<dyn CacheFactory>) {
-        self.cache_factory = Some(cache_factory);
+        Arc::make_mut(&mut self.inner).cache_factory = Some(cache_factory);
     }
 
     /// Get the cache factory
     pub fn cache_factory(&self) -> Option<&Arc<dyn CacheFactory>> {
-        self.cache_factory.as_ref()
+        self.inner.cache_factory.as_ref()
     }
 
     /// Get the table factories
     pub fn table_factories(&self) -> &HashMap<String, Arc<dyn TableProviderFactory>> {
-        &self.table_factories
+        &self.inner.table_factories
     }
 
-    /// Get the table factories
+    /// Get the table factories mutably
     pub fn table_factories_mut(
         &mut self,
     ) -> &mut HashMap<String, Arc<dyn TableProviderFactory>> {
-        &mut self.table_factories
+        &mut Arc::make_mut(&mut self.inner).table_factories
+    }
+
+    /// Get the catalog factories
+    pub fn catalog_factories(&self) -> &HashMap<String, Arc<dyn CatalogProviderFactory>> {
+        &self.inner.catalog_factories
+    }
+
+    /// Get the catalog factories mutably
+    pub fn catalog_factories_mut(
+        &mut self,
+    ) -> &mut HashMap<String, Arc<dyn CatalogProviderFactory>> {
+        &mut Arc::make_mut(&mut self.inner).catalog_factories
+    }
+
+    /// Returns the [`sqlparser`] dialect object set with
+    /// [`SessionStateBuilder::with_sql_dialect`], if any.
+    ///
+    /// If this returns `Some`, every SQL parse method of this
+    /// [`SessionState`] uses this dialect, and the dialect name in
+    /// `datafusion.sql_parser.dialect` has no effect on parsing.
+    #[cfg(feature = "sql")]
+    pub fn sql_dialect(&self) -> Option<&Arc<dyn SqlParserDialect + Send + Sync>> {
+        self.inner.sql_dialect.as_ref()
+    }
+
+    /// Returns the [`sqlparser`] dialect to parse SQL with.
+    ///
+    /// The dialect object from [`Self::sql_dialect`] wins if it is set.
+    /// Otherwise the method resolves the `dialect` name.
+    #[cfg(feature = "sql")]
+    fn resolve_sql_dialect(
+        &self,
+        dialect: &Dialect,
+    ) -> datafusion_common::Result<Arc<dyn SqlParserDialect>> {
+        if let Some(sql_dialect) = &self.inner.sql_dialect {
+            return Ok(Arc::clone(sql_dialect) as Arc<dyn SqlParserDialect>);
+        }
+        let dialect = dialect_from_str(dialect).ok_or_else(|| {
+            plan_datafusion_err!(
+                "Unsupported SQL dialect: {dialect}. Available dialects: {}.",
+                Dialect::available()
+            )
+        })?;
+        Ok(Arc::from(dialect))
     }
 
     /// Parse an SQL string into an DataFusion specific AST
     /// [`Statement`]. See [`SessionContext::sql`] for running queries.
+    ///
+    /// If a dialect object is set with
+    /// [`SessionStateBuilder::with_sql_dialect`], this method uses it and
+    /// ignores `dialect`.
     ///
     /// [`SessionContext::sql`]: crate::execution::context::SessionContext::sql
     #[cfg(feature = "sql")]
@@ -399,15 +608,9 @@ impl SessionState {
         sql: &str,
         dialect: &Dialect,
     ) -> datafusion_common::Result<Statement> {
-        let dialect = dialect_from_str(dialect).ok_or_else(|| {
-            plan_datafusion_err!(
-                "Unsupported SQL dialect: {dialect}. Available dialects: \
-                     Generic, MySQL, PostgreSQL, Hive, SQLite, Snowflake, Redshift, \
-                     MsSQL, ClickHouse, BigQuery, Ansi, DuckDB, Databricks."
-            )
-        })?;
+        let dialect = self.resolve_sql_dialect(dialect)?;
 
-        let recursion_limit = self.config.options().sql_parser.recursion_limit;
+        let recursion_limit = self.config().options().sql_parser.recursion_limit.get();
 
         let mut statements = DFParserBuilder::new(sql)
             .with_dialect(dialect.as_ref())
@@ -442,21 +645,19 @@ impl SessionState {
     /// parse a sql string into a sqlparser-rs AST [`SQLExprWithAlias`].
     ///
     /// See [`Self::create_logical_expr`] for parsing sql to [`Expr`].
+    ///
+    /// If a dialect object is set with
+    /// [`SessionStateBuilder::with_sql_dialect`], this method uses it and
+    /// ignores `dialect`.
     #[cfg(feature = "sql")]
     pub fn sql_to_expr_with_alias(
         &self,
         sql: &str,
         dialect: &Dialect,
     ) -> datafusion_common::Result<SQLExprWithAlias> {
-        let dialect = dialect_from_str(dialect).ok_or_else(|| {
-            plan_datafusion_err!(
-                "Unsupported SQL dialect: {dialect}. Available dialects: \
-                         Generic, MySQL, PostgreSQL, Hive, SQLite, Snowflake, Redshift, \
-                         MsSQL, ClickHouse, BigQuery, Ansi, DuckDB, Databricks."
-            )
-        })?;
+        let dialect = self.resolve_sql_dialect(dialect)?;
 
-        let recursion_limit = self.config.options().sql_parser.recursion_limit;
+        let recursion_limit = self.config().options().sql_parser.recursion_limit.get();
         let expr = DFParserBuilder::new(sql)
             .with_dialect(dialect.as_ref())
             .with_recursion_limit(recursion_limit)
@@ -476,8 +677,11 @@ impl SessionState {
         &self,
         statement: &Statement,
     ) -> datafusion_common::Result<Vec<TableReference>> {
-        let enable_ident_normalization =
-            self.config.options().sql_parser.enable_ident_normalization;
+        let enable_ident_normalization = self
+            .config()
+            .options()
+            .sql_parser
+            .enable_ident_normalization;
         let (table_refs, _) = datafusion_sql::resolve::resolve_table_references(
             statement,
             enable_ident_normalization,
@@ -502,7 +706,7 @@ impl SessionState {
             let resolved = self.resolve_table_ref(reference);
             if let Entry::Vacant(v) = provider.tables.entry(resolved) {
                 let resolved = v.key();
-                if let Ok(schema) = self.schema_for_ref(resolved.clone())
+                if let Some(schema) = self.try_schema_for_ref(resolved)?
                     && let Some(table) = schema.table(&resolved.table).await?
                 {
                     v.insert(provider_as_source(table));
@@ -516,7 +720,7 @@ impl SessionState {
 
     #[cfg(feature = "sql")]
     fn get_parser_options(&self) -> ParserOptions {
-        let sql_parser_options = &self.config.options().sql_parser;
+        let sql_parser_options = &self.config().options().sql_parser;
 
         ParserOptions {
             parse_float_as_decimal: sql_parser_options.parse_float_as_decimal,
@@ -550,7 +754,7 @@ impl SessionState {
         &self,
         sql: &str,
     ) -> datafusion_common::Result<LogicalPlan> {
-        let dialect = self.config.options().sql_parser.dialect;
+        let dialect = self.config().options().sql_parser.dialect;
         let statement = self.sql_to_statement(sql, &dialect)?;
         let plan = self.statement_to_plan(statement).await?;
         Ok(plan)
@@ -565,7 +769,7 @@ impl SessionState {
         sql: &str,
         df_schema: &DFSchema,
     ) -> datafusion_common::Result<Expr> {
-        let dialect = self.config.options().sql_parser.dialect;
+        let dialect = self.config().options().sql_parser.dialect;
 
         let sql_expr = self.sql_to_expr_with_alias(sql, &dialect)?;
 
@@ -590,23 +794,23 @@ impl SessionState {
 
     /// Returns the [`Analyzer`] for this session
     pub fn analyzer(&self) -> &Analyzer {
-        &self.analyzer
+        &self.inner.analyzer
     }
 
     /// Returns the [`Optimizer`] for this session
     pub fn optimizer(&self) -> &Optimizer {
-        &self.optimizer
+        &self.inner.optimizer
     }
 
     /// Returns the [`ExprPlanner`]s for this session
     pub fn expr_planners(&self) -> &[Arc<dyn ExprPlanner>] {
-        &self.expr_planners
+        &self.inner.expr_planners
     }
 
     #[cfg(feature = "sql")]
     /// Returns the registered relation planners in priority order.
     pub fn relation_planners(&self) -> &[Arc<dyn RelationPlanner>] {
-        &self.relation_planners
+        &self.inner.relation_planners
     }
 
     #[cfg(feature = "sql")]
@@ -617,13 +821,15 @@ impl SessionState {
         &mut self,
         planner: Arc<dyn RelationPlanner>,
     ) -> datafusion_common::Result<()> {
-        self.relation_planners.insert(0, planner);
+        Arc::make_mut(&mut self.inner)
+            .relation_planners
+            .insert(0, planner);
         Ok(())
     }
 
     /// Returns the [`QueryPlanner`] for this session
     pub fn query_planner(&self) -> &Arc<dyn QueryPlanner + Send + Sync> {
-        &self.query_planner
+        &self.inner.query_planner
     }
 
     /// Optimizes the logical plan by applying optimizer rules.
@@ -632,7 +838,7 @@ impl SessionState {
             let mut stringified_plans = e.stringified_plans.clone();
 
             // analyze & capture output of each rule
-            let analyzer_result = self.analyzer.execute_and_check(
+            let analyzer_result = self.inner.analyzer.execute_and_check(
                 e.plan.as_ref().clone(),
                 &self.options(),
                 |analyzed_plan, analyzer| {
@@ -655,6 +861,7 @@ impl SessionState {
                         stringified_plans,
                         schema: Arc::clone(&e.schema),
                         logical_optimization_succeeded: false,
+                        show_statistics: e.show_statistics,
                     }));
                 }
                 Err(e) => return Err(e),
@@ -665,7 +872,7 @@ impl SessionState {
                 .push(analyzed_plan.to_stringified(PlanType::FinalAnalyzedLogicalPlan));
 
             // optimize the child plan, capturing the output of each optimizer
-            let optimized_plan = self.optimizer.optimize(
+            let optimized_plan = self.inner.optimizer.optimize(
                 analyzed_plan,
                 self,
                 |optimized_plan, optimizer| {
@@ -692,14 +899,17 @@ impl SessionState {
                 stringified_plans,
                 schema: Arc::clone(&e.schema),
                 logical_optimization_succeeded,
+                show_statistics: e.show_statistics,
             }))
         } else {
-            let analyzed_plan = self.analyzer.execute_and_check(
+            let analyzed_plan = self.inner.analyzer.execute_and_check(
                 plan.clone(),
                 &self.options(),
                 |_, _| {},
             )?;
-            self.optimizer.optimize(analyzed_plan, self, |_, _| {})
+            self.inner
+                .optimizer
+                .optimize(analyzed_plan, self, |_, _| {})
         }
     }
 
@@ -718,7 +928,8 @@ impl SessionState {
         logical_plan: &LogicalPlan,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
         let logical_plan = self.optimize(logical_plan)?;
-        self.query_planner
+        self.inner
+            .query_planner
             .create_physical_plan(&logical_plan, self)
             .await
     }
@@ -743,33 +954,39 @@ impl SessionState {
         df_schema: &DFSchema,
     ) -> datafusion_common::Result<Arc<dyn PhysicalExpr>> {
         let config_options = self.config_options();
-        let simplify_context = SimplifyContext::default()
+        let simplify_context = SimplifyContext::builder()
             .with_schema(Arc::new(df_schema.clone()))
             .with_config_options(Arc::clone(config_options))
             .with_query_execution_start_time(
                 self.execution_props().query_execution_start_time,
-            );
+            )
+            .build();
         let simplifier = ExprSimplifier::new(simplify_context);
         // apply type coercion here to ensure types match
         let mut expr = simplifier.coerce(expr, df_schema)?;
 
         // rewrite Exprs to functions if necessary
-        for rewrite in self.analyzer.function_rewrites() {
+        for rewrite in self.inner.analyzer.function_rewrites() {
             expr = expr
                 .transform_up(|expr| rewrite.rewrite(expr, df_schema, config_options))?
                 .data;
         }
-        create_physical_expr(&expr, df_schema, self.execution_props())
+        create_physical_expr(
+            &expr,
+            df_schema,
+            self.execution_props(),
+            &PhysicalPlanningContext::default(),
+        )
     }
 
     /// Return the session ID
     pub fn session_id(&self) -> &str {
-        &self.session_id
+        &self.inner.session_id
     }
 
     /// Return the runtime env
     pub fn runtime_env(&self) -> &Arc<RuntimeEnv> {
-        &self.runtime_env
+        &self.inner.runtime_env
     }
 
     /// Return the execution properties
@@ -784,38 +1001,46 @@ impl SessionState {
 
     /// Return the [`SessionConfig`]
     pub fn config(&self) -> &SessionConfig {
-        &self.config
+        &self.inner.config
     }
 
     /// Return the mutable [`SessionConfig`].
     pub fn config_mut(&mut self) -> &mut SessionConfig {
-        &mut self.config
+        &mut Arc::make_mut(&mut self.inner).config
     }
 
     /// Return the logical optimizers
     pub fn optimizers(&self) -> &[Arc<dyn OptimizerRule + Send + Sync>] {
-        &self.optimizer.rules
+        &self.inner.optimizer.rules
     }
 
     /// Return the physical optimizers
     pub fn physical_optimizers(&self) -> &[Arc<dyn PhysicalOptimizerRule + Send + Sync>] {
-        &self.physical_optimizers.rules
+        &self.inner.physical_optimizers.rules
     }
 
     /// return the configuration options
     pub fn config_options(&self) -> &Arc<ConfigOptions> {
-        self.config.options()
+        self.inner.config.options()
+    }
+
+    /// Returns the statistics registry if one is configured.
+    ///
+    /// The registry provides pluggable statistics providers for enhanced
+    /// cardinality estimation (e.g., NDV overrides, histograms).
+    pub fn statistics_registry(&self) -> Option<&StatisticsRegistry> {
+        self.inner.statistics_registry.as_ref()
     }
 
     /// Mark the start of the execution
     pub fn mark_start_execution(&mut self) {
-        let config = Arc::clone(self.config.options());
+        let config = Arc::clone(self.config().options());
         self.execution_props.mark_start_execution(config);
     }
 
     /// Return the table options
     pub fn table_options(&self) -> &TableOptions {
-        &self.table_options
+        &self.inner.table_options
     }
 
     /// return the TableOptions options with its extensions
@@ -825,13 +1050,16 @@ impl SessionState {
 
     /// Returns a mutable reference to [`TableOptions`]
     pub fn table_options_mut(&mut self) -> &mut TableOptions {
-        &mut self.table_options
+        &mut Arc::make_mut(&mut self.inner).table_options
     }
 
     /// Registers a [`ConfigExtension`] as a table option extension that can be
     /// referenced from SQL statements executed against this context.
     pub fn register_table_options_extension<T: ConfigExtension>(&mut self, extension: T) {
-        self.table_options.extensions.insert(extension)
+        Arc::make_mut(&mut self.inner)
+            .table_options
+            .extensions
+            .insert(extension);
     }
 
     /// Adds or updates a [FileFormatFactory] which can be used with COPY TO or
@@ -843,7 +1071,12 @@ impl SessionState {
         overwrite: bool,
     ) -> Result<(), DataFusionError> {
         let ext = file_format.get_ext().to_lowercase();
-        match (self.file_formats.entry(ext.clone()), overwrite) {
+        match (
+            Arc::make_mut(&mut self.inner)
+                .file_formats
+                .entry(ext.clone()),
+            overwrite,
+        ) {
             (Entry::Vacant(e), _) => {
                 e.insert(file_format);
             }
@@ -855,7 +1088,7 @@ impl SessionState {
                     "File type already registered for extension {ext}. Set overwrite to true to replace this extension."
                 );
             }
-        };
+        }
         Ok(())
     }
 
@@ -865,7 +1098,7 @@ impl SessionState {
         &self,
         ext: &str,
     ) -> Option<Arc<dyn FileFormatFactory>> {
-        self.file_formats.get(&ext.to_lowercase()).cloned()
+        self.inner.file_formats.get(&ext.to_lowercase()).cloned()
     }
 
     /// Get a new TaskContext to run in this session
@@ -875,37 +1108,42 @@ impl SessionState {
 
     /// Return catalog list
     pub fn catalog_list(&self) -> &Arc<dyn CatalogProviderList> {
-        &self.catalog_list
+        &self.inner.catalog_list
     }
 
     /// Set the catalog list
     pub fn register_catalog_list(&mut self, catalog_list: Arc<dyn CatalogProviderList>) {
-        self.catalog_list = catalog_list;
+        Arc::make_mut(&mut self.inner).catalog_list = catalog_list;
     }
 
     /// Return reference to scalar_functions
     pub fn scalar_functions(&self) -> &HashMap<String, Arc<ScalarUDF>> {
-        &self.scalar_functions
+        &self.inner.scalar_functions
+    }
+
+    /// Return reference to higher_order_functions
+    pub fn higher_order_functions(&self) -> &HashMap<String, Arc<HigherOrderUDF>> {
+        &self.inner.higher_order_functions
     }
 
     /// Return reference to aggregate_functions
     pub fn aggregate_functions(&self) -> &HashMap<String, Arc<AggregateUDF>> {
-        &self.aggregate_functions
+        &self.inner.aggregate_functions
     }
 
     /// Return reference to window functions
     pub fn window_functions(&self) -> &HashMap<String, Arc<WindowUDF>> {
-        &self.window_functions
+        &self.inner.window_functions
     }
 
     /// Return reference to table_functions
     pub fn table_functions(&self) -> &HashMap<String, Arc<TableFunction>> {
-        &self.table_functions
+        &self.inner.table_functions
     }
 
     /// Return [SerializerRegistry] for extensions
     pub fn serializer_registry(&self) -> &Arc<dyn SerializerRegistry> {
-        &self.serializer_registry
+        &self.inner.serializer_registry
     }
 
     /// Return version of the cargo package that produced this query
@@ -915,7 +1153,7 @@ impl SessionState {
 
     /// Register a user defined table function
     pub fn register_udtf(&mut self, name: &str, fun: Arc<dyn TableFunctionImpl>) {
-        self.table_functions.insert(
+        Arc::make_mut(&mut self.inner).table_functions.insert(
             name.to_owned(),
             Arc::new(TableFunction::new(name.to_owned(), fun)),
         );
@@ -926,7 +1164,7 @@ impl SessionState {
         &mut self,
         name: &str,
     ) -> datafusion_common::Result<Option<Arc<dyn TableFunctionImpl>>> {
-        let udtf = self.table_functions.remove(name);
+        let udtf = Arc::make_mut(&mut self.inner).table_functions.remove(name);
         Ok(udtf.map(|x| Arc::clone(x.function())))
     }
 
@@ -937,7 +1175,7 @@ impl SessionState {
         fields: Vec<FieldRef>,
         plan: Arc<LogicalPlan>,
     ) -> datafusion_common::Result<()> {
-        match self.prepared_plans.entry(name) {
+        match Arc::make_mut(&mut self.inner).prepared_plans.entry(name) {
             Entry::Vacant(e) => {
                 e.insert(Arc::new(PreparedPlan { fields, plan }));
                 Ok(())
@@ -950,7 +1188,7 @@ impl SessionState {
 
     /// Get the prepared plan with the given name.
     pub(crate) fn get_prepared(&self, name: &str) -> Option<Arc<PreparedPlan>> {
-        self.prepared_plans.get(name).map(Arc::clone)
+        self.inner.prepared_plans.get(name).map(Arc::clone)
     }
 
     /// Remove the prepared plan with the given name.
@@ -958,7 +1196,7 @@ impl SessionState {
         &mut self,
         name: &str,
     ) -> datafusion_common::Result<()> {
-        match self.prepared_plans.remove(name) {
+        match Arc::make_mut(&mut self.inner).prepared_plans.remove(name) {
             Some(_) => Ok(()),
             None => exec_err!("Prepared statement '{}' does not exist", name),
         }
@@ -978,27 +1216,51 @@ pub struct SessionStateBuilder {
     relation_planners: Option<Vec<Arc<dyn RelationPlanner>>>,
     #[cfg(feature = "sql")]
     type_planner: Option<Arc<dyn TypePlanner>>,
+    #[cfg(feature = "sql")]
+    sql_dialect: Option<Arc<dyn SqlParserDialect + Send + Sync>>,
     optimizer: Option<Optimizer>,
     physical_optimizers: Option<PhysicalOptimizer>,
     query_planner: Option<Arc<dyn QueryPlanner + Send + Sync>>,
     catalog_list: Option<Arc<dyn CatalogProviderList>>,
     table_functions: Option<HashMap<String, Arc<TableFunction>>>,
     scalar_functions: Option<Vec<Arc<ScalarUDF>>>,
+    higher_order_functions: Option<Vec<Arc<HigherOrderUDF>>>,
     aggregate_functions: Option<Vec<Arc<AggregateUDF>>>,
     window_functions: Option<Vec<Arc<WindowUDF>>>,
+    scalar_functions_snapshot: Option<HashMap<String, Arc<ScalarUDF>>>,
+    higher_order_functions_snapshot: Option<HashMap<String, Arc<HigherOrderUDF>>>,
+    aggregate_functions_snapshot: Option<HashMap<String, Arc<AggregateUDF>>>,
+    window_functions_snapshot: Option<HashMap<String, Arc<WindowUDF>>>,
+    extension_types: Option<ExtensionTypeRegistryRef>,
     serializer_registry: Option<Arc<dyn SerializerRegistry>>,
     file_formats: Option<Vec<Arc<dyn FileFormatFactory>>>,
     config: Option<SessionConfig>,
     table_options: Option<TableOptions>,
     execution_props: Option<ExecutionProps>,
     table_factories: Option<HashMap<String, Arc<dyn TableProviderFactory>>>,
+    catalog_factories: Option<HashMap<String, Arc<dyn CatalogProviderFactory>>>,
     runtime_env: Option<Arc<RuntimeEnv>>,
     function_factory: Option<Arc<dyn FunctionFactory>>,
     cache_factory: Option<Arc<dyn CacheFactory>>,
+    statistics_registry: Option<StatisticsRegistry>,
     // fields to support convenience functions
     analyzer_rules: Option<Vec<Arc<dyn AnalyzerRule + Send + Sync>>>,
     optimizer_rules: Option<Vec<Arc<dyn OptimizerRule + Send + Sync>>>,
     physical_optimizer_rules: Option<Vec<Arc<dyn PhysicalOptimizerRule + Send + Sync>>>,
+}
+
+/// Re-specialize config-dependent UDFs (e.g. `now()`) of an inherited registry, keeping every key.
+fn refresh_scalar_snapshot(
+    snapshot: HashMap<String, Arc<ScalarUDF>>,
+    config: &ConfigOptions,
+) -> HashMap<String, Arc<ScalarUDF>> {
+    snapshot
+        .into_iter()
+        .map(|(key, udf)| match udf.inner().with_updated_config(config) {
+            Some(new_udf) => (key, Arc::new(new_udf)),
+            None => (key, udf),
+        })
+        .collect()
 }
 
 impl SessionStateBuilder {
@@ -1018,23 +1280,33 @@ impl SessionStateBuilder {
             relation_planners: None,
             #[cfg(feature = "sql")]
             type_planner: None,
+            #[cfg(feature = "sql")]
+            sql_dialect: None,
             optimizer: None,
             physical_optimizers: None,
             query_planner: None,
             catalog_list: None,
             table_functions: None,
             scalar_functions: None,
+            higher_order_functions: None,
             aggregate_functions: None,
             window_functions: None,
+            scalar_functions_snapshot: None,
+            higher_order_functions_snapshot: None,
+            aggregate_functions_snapshot: None,
+            window_functions_snapshot: None,
+            extension_types: None,
             serializer_registry: None,
             file_formats: None,
             table_options: None,
             config: None,
             execution_props: None,
             table_factories: None,
+            catalog_factories: None,
             runtime_env: None,
             function_factory: None,
             cache_factory: None,
+            statistics_registry: None,
             // fields to support convenience functions
             analyzer_rules: None,
             optimizer_rules: None,
@@ -1048,18 +1320,30 @@ impl SessionStateBuilder {
     /// be cloned from `existing`. If the default
     /// catalog exists in existing session state, the new session state will not
     /// create default catalog and schema.
+    ///
+    /// The existing functions keep the names and aliases they are registered under.
+    /// [`Self::scalar_functions`], [`Self::higher_order_functions`],
+    /// [`Self::aggregate_functions`] and [`Self::window_functions`] do not return them, only
+    /// the functions added to this builder, which take precedence over the existing ones.
+    /// Setting functions, such as with [`Self::with_scalar_functions`], replaces the existing
+    /// ones of that kind.
     pub fn new_from_existing(existing: SessionState) -> Self {
         let default_catalog_exist = existing
             .catalog_list()
-            .catalog(&existing.config.options().catalog.default_catalog)
+            .catalog(&existing.config().options().catalog.default_catalog)
             .is_some();
         // The new `with_create_default_catalog_and_schema` should be false if the default catalog exists
         let create_default_catalog_and_schema = existing
-            .config
+            .config()
             .options()
             .catalog
             .create_default_catalog_and_schema
             && !default_catalog_exist;
+        let SessionState {
+            inner: content,
+            execution_props,
+        } = existing;
+        let existing = Arc::unwrap_or_clone(content);
         let new_config = existing
             .config
             .with_create_default_catalog_and_schema(create_default_catalog_and_schema);
@@ -1071,25 +1355,33 @@ impl SessionStateBuilder {
             relation_planners: Some(existing.relation_planners),
             #[cfg(feature = "sql")]
             type_planner: existing.type_planner,
+            #[cfg(feature = "sql")]
+            sql_dialect: existing.sql_dialect,
             optimizer: Some(existing.optimizer),
             physical_optimizers: Some(existing.physical_optimizers),
             query_planner: Some(existing.query_planner),
             catalog_list: Some(existing.catalog_list),
             table_functions: Some(existing.table_functions),
-            scalar_functions: Some(existing.scalar_functions.into_values().collect_vec()),
-            aggregate_functions: Some(
-                existing.aggregate_functions.into_values().collect_vec(),
-            ),
-            window_functions: Some(existing.window_functions.into_values().collect_vec()),
+            scalar_functions: None,
+            higher_order_functions: None,
+            aggregate_functions: None,
+            window_functions: None,
+            scalar_functions_snapshot: Some(existing.scalar_functions),
+            higher_order_functions_snapshot: Some(existing.higher_order_functions),
+            aggregate_functions_snapshot: Some(existing.aggregate_functions),
+            window_functions_snapshot: Some(existing.window_functions),
+            extension_types: Some(existing.extension_types),
             serializer_registry: Some(existing.serializer_registry),
             file_formats: Some(existing.file_formats.into_values().collect_vec()),
             config: Some(new_config),
             table_options: Some(existing.table_options),
-            execution_props: Some(existing.execution_props),
+            execution_props: Some(execution_props),
             table_factories: Some(existing.table_factories),
+            catalog_factories: Some(existing.catalog_factories),
             runtime_env: Some(existing.runtime_env),
             function_factory: existing.function_factory,
             cache_factory: existing.cache_factory,
+            statistics_registry: existing.statistics_registry,
             // fields to support convenience functions
             analyzer_rules: None,
             optimizer_rules: None,
@@ -1118,6 +1410,10 @@ impl SessionStateBuilder {
             .get_or_insert_with(Vec::new)
             .extend(SessionStateDefaults::default_scalar_functions());
 
+        self.higher_order_functions
+            .get_or_insert_with(Vec::new)
+            .extend(SessionStateDefaults::default_higher_order_functions());
+
         self.aggregate_functions
             .get_or_insert_with(Vec::new)
             .extend(SessionStateDefaults::default_aggregate_functions());
@@ -1125,6 +1421,11 @@ impl SessionStateBuilder {
         self.window_functions
             .get_or_insert_with(Vec::new)
             .extend(SessionStateDefaults::default_window_functions());
+
+        self.extension_types
+            .get_or_insert_with(|| Arc::new(MemoryExtensionTypeRegistry::new_empty()))
+            .extend(&SessionStateDefaults::default_extension_types())
+            .expect("MemoryExtensionTypeRegistry is not read-only.");
 
         self.table_functions
             .get_or_insert_with(HashMap::new)
@@ -1227,6 +1528,40 @@ impl SessionStateBuilder {
         self
     }
 
+    /// Set the [`sqlparser`] dialect object used to parse SQL.
+    ///
+    /// Use this method for custom dialects that `datafusion.sql_parser.dialect`
+    /// does not support.
+    ///
+    /// The dialect object takes precedence over `datafusion.sql_parser.dialect`.
+    /// A `SET datafusion.sql_parser.dialect = ...` statement then changes the
+    /// config value but not the parser.
+    ///
+    /// # Example
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use datafusion::execution::session_state::SessionStateBuilder;
+    /// # use datafusion::prelude::SessionContext;
+    /// use datafusion::sql::sqlparser::dialect::GenericDialect;
+    ///
+    /// let state = SessionStateBuilder::new()
+    ///     .with_default_features()
+    ///     .with_sql_dialect(Arc::new(GenericDialect {}))
+    ///     .build();
+    /// assert!(state.sql_dialect().is_some());
+    /// let ctx = SessionContext::new_with_state(state);
+    /// ```
+    ///
+    /// [`SessionContext::sql`]: crate::execution::context::SessionContext::sql
+    #[cfg(feature = "sql")]
+    pub fn with_sql_dialect(
+        mut self,
+        sql_dialect: Arc<dyn SqlParserDialect + Send + Sync>,
+    ) -> Self {
+        self.sql_dialect = Some(sql_dialect);
+        self
+    }
+
     /// Set the [`PhysicalOptimizerRule`]s used to optimize plans.
     pub fn with_physical_optimizer_rules(
         mut self,
@@ -1295,6 +1630,17 @@ impl SessionStateBuilder {
         scalar_functions: Vec<Arc<ScalarUDF>>,
     ) -> Self {
         self.scalar_functions = Some(scalar_functions);
+        self.scalar_functions_snapshot = None;
+        self
+    }
+
+    /// Set the map of [`HigherOrderUDF`]s
+    pub fn with_higher_order_functions(
+        mut self,
+        higher_order_functions: Vec<Arc<HigherOrderUDF>>,
+    ) -> Self {
+        self.higher_order_functions = Some(higher_order_functions);
+        self.higher_order_functions_snapshot = None;
         self
     }
 
@@ -1304,6 +1650,7 @@ impl SessionStateBuilder {
         aggregate_functions: Vec<Arc<AggregateUDF>>,
     ) -> Self {
         self.aggregate_functions = Some(aggregate_functions);
+        self.aggregate_functions_snapshot = None;
         self
     }
 
@@ -1313,6 +1660,16 @@ impl SessionStateBuilder {
         window_functions: Vec<Arc<WindowUDF>>,
     ) -> Self {
         self.window_functions = Some(window_functions);
+        self.window_functions_snapshot = None;
+        self
+    }
+
+    /// Sets the [`ExtensionTypeRegistry`](datafusion_expr::registry::ExtensionTypeRegistry).
+    pub fn with_extension_type_registry(
+        mut self,
+        registry: ExtensionTypeRegistryRef,
+    ) -> Self {
+        self.extension_types = Some(registry);
         self
     }
 
@@ -1355,11 +1712,11 @@ impl SessionStateBuilder {
     /// Add a [`TableProviderFactory`] to the map of factories
     pub fn with_table_factory(
         mut self,
-        key: String,
+        key: impl Into<String>,
         table_factory: Arc<dyn TableProviderFactory>,
     ) -> Self {
         let mut table_factories = self.table_factories.unwrap_or_default();
-        table_factories.insert(key, table_factory);
+        table_factories.insert(key.into(), table_factory);
         self.table_factories = Some(table_factories);
         self
     }
@@ -1370,6 +1727,27 @@ impl SessionStateBuilder {
         table_factories: HashMap<String, Arc<dyn TableProviderFactory>>,
     ) -> Self {
         self.table_factories = Some(table_factories);
+        self
+    }
+
+    /// Add a [`CatalogProviderFactory`] to the map of factories
+    pub fn with_catalog_factory(
+        mut self,
+        key: impl Into<String>,
+        catalog_factory: Arc<dyn CatalogProviderFactory>,
+    ) -> Self {
+        let mut catalog_factories = self.catalog_factories.unwrap_or_default();
+        catalog_factories.insert(key.into(), catalog_factory);
+        self.catalog_factories = Some(catalog_factories);
+        self
+    }
+
+    /// Set the map of [`CatalogProviderFactory`]s
+    pub fn with_catalog_factories(
+        mut self,
+        catalog_factories: HashMap<String, Arc<dyn CatalogProviderFactory>>,
+    ) -> Self {
+        self.catalog_factories = Some(catalog_factories);
         self
     }
 
@@ -1394,6 +1772,16 @@ impl SessionStateBuilder {
         cache_factory: Option<Arc<dyn CacheFactory>>,
     ) -> Self {
         self.cache_factory = cache_factory;
+        self
+    }
+
+    /// Set a [`StatisticsRegistry`] for pluggable statistics providers.
+    ///
+    /// The registry allows physical optimizer rules to access enhanced statistics
+    /// (e.g., NDV overrides, histograms) beyond what is available from
+    /// `ExecutionPlan::partition_statistics()`.
+    pub fn with_statistics_registry(mut self, registry: StatisticsRegistry) -> Self {
+        self.statistics_registry = Some(registry);
         self
     }
 
@@ -1446,23 +1834,33 @@ impl SessionStateBuilder {
             relation_planners,
             #[cfg(feature = "sql")]
             type_planner,
+            #[cfg(feature = "sql")]
+            sql_dialect,
             optimizer,
             physical_optimizers,
             query_planner,
             catalog_list,
             table_functions,
             scalar_functions,
+            higher_order_functions,
             aggregate_functions,
             window_functions,
+            scalar_functions_snapshot,
+            higher_order_functions_snapshot,
+            aggregate_functions_snapshot,
+            window_functions_snapshot,
+            extension_types,
             serializer_registry,
             file_formats,
             table_options,
             config,
             execution_props,
             table_factories,
+            catalog_factories,
             runtime_env,
             function_factory,
             cache_factory,
+            statistics_registry,
             analyzer_rules,
             optimizer_rules,
             physical_optimizer_rules,
@@ -1471,7 +1869,7 @@ impl SessionStateBuilder {
         let config = config.unwrap_or_default();
         let runtime_env = runtime_env.unwrap_or_else(|| Arc::new(RuntimeEnv::default()));
 
-        let mut state = SessionState {
+        let content = Arc::new(SessionStateInner {
             session_id: session_id.unwrap_or_else(|| Uuid::new_v4().to_string()),
             analyzer: analyzer.unwrap_or_default(),
             expr_planners: expr_planners.unwrap_or_default(),
@@ -1479,6 +1877,8 @@ impl SessionStateBuilder {
             relation_planners: relation_planners.unwrap_or_default(),
             #[cfg(feature = "sql")]
             type_planner,
+            #[cfg(feature = "sql")]
+            sql_dialect,
             optimizer: optimizer.unwrap_or_default(),
             physical_optimizers: physical_optimizers.unwrap_or_default(),
             query_planner: query_planner
@@ -1487,29 +1887,55 @@ impl SessionStateBuilder {
                 Arc::new(MemoryCatalogProviderList::new()) as Arc<dyn CatalogProviderList>
             }),
             table_functions: table_functions.unwrap_or_default(),
-            scalar_functions: HashMap::new(),
-            aggregate_functions: HashMap::new(),
-            window_functions: HashMap::new(),
+            // Install inherited registries verbatim so contested aliases keep their owner.
+            // A `with_*_functions` call clears its snapshot, so explicit functions replace it.
+            scalar_functions: scalar_functions_snapshot
+                .map(|snapshot| refresh_scalar_snapshot(snapshot, config.options()))
+                .unwrap_or_else(|| {
+                    HashMap::with_capacity(scalar_functions.as_ref().map_or(0, Vec::len))
+                }),
+            higher_order_functions: higher_order_functions_snapshot.unwrap_or_else(
+                || {
+                    HashMap::with_capacity(
+                        higher_order_functions.as_ref().map_or(0, Vec::len),
+                    )
+                },
+            ),
+            aggregate_functions: aggregate_functions_snapshot.unwrap_or_else(|| {
+                HashMap::with_capacity(aggregate_functions.as_ref().map_or(0, Vec::len))
+            }),
+            window_functions: window_functions_snapshot.unwrap_or_else(|| {
+                HashMap::with_capacity(window_functions.as_ref().map_or(0, Vec::len))
+            }),
+            extension_types: Arc::new(MemoryExtensionTypeRegistry::default()),
             serializer_registry: serializer_registry
                 .unwrap_or_else(|| Arc::new(EmptySerializerRegistry)),
-            file_formats: HashMap::new(),
+            file_formats: HashMap::with_capacity(
+                file_formats.as_ref().map_or(0, Vec::len),
+            ),
             table_options: table_options.unwrap_or_else(|| {
                 TableOptions::default_from_session_config(config.options())
             }),
             config,
-            execution_props: execution_props.unwrap_or_default(),
             table_factories: table_factories.unwrap_or_default(),
+            catalog_factories: catalog_factories.unwrap_or_default(),
             runtime_env,
             function_factory,
             cache_factory,
+            statistics_registry,
             prepared_plans: HashMap::new(),
+        });
+
+        let mut state = SessionState {
+            inner: content,
+            execution_props: execution_props.unwrap_or_default(),
         };
 
         if let Some(file_formats) = file_formats {
             for file_format in file_formats {
                 if let Err(e) = state.register_file_format(file_format, false) {
                     info!("Unable to register file format: {e}")
-                };
+                }
             }
         }
 
@@ -1541,33 +1967,60 @@ impl SessionStateBuilder {
             }
         }
 
+        if let Some(higher_order_functions) = higher_order_functions {
+            for function in higher_order_functions {
+                match state.register_higher_order_function(Arc::clone(&function)) {
+                    Ok(Some(existing)) => {
+                        debug!(
+                            "Overwrote existing higher-order function '{}'",
+                            existing.name()
+                        );
+                    }
+                    Ok(None) => {
+                        debug!("Registered higher-order function '{}'", function.name());
+                    }
+                    Err(err) => {
+                        debug!(
+                            "Failed to register higher-order function '{}': {}",
+                            function.name(),
+                            err
+                        );
+                    }
+                }
+            }
+        }
+
         if let Some(aggregate_functions) = aggregate_functions {
-            aggregate_functions.into_iter().for_each(|udaf| {
+            for udaf in aggregate_functions {
                 let existing_udf = state.register_udaf(udaf);
                 if let Ok(Some(existing_udf)) = existing_udf {
                     debug!("Overwrote an existing UDF: {}", existing_udf.name());
                 }
-            });
+            }
         }
 
         if let Some(window_functions) = window_functions {
-            window_functions.into_iter().for_each(|udwf| {
+            for udwf in window_functions {
                 let existing_udf = state.register_udwf(udwf);
                 if let Ok(Some(existing_udf)) = existing_udf {
                     debug!("Overwrote an existing UDF: {}", existing_udf.name());
                 }
-            });
+            }
         }
 
-        if state.config.create_default_catalog_and_schema() {
+        if let Some(extension_types) = extension_types {
+            Arc::make_mut(&mut state.inner).extension_types = extension_types;
+        }
+
+        if state.config().create_default_catalog_and_schema() {
             let default_catalog = SessionStateDefaults::default_catalog(
-                &state.config,
-                &state.table_factories,
-                &state.runtime_env,
+                state.config(),
+                state.table_factories(),
+                state.runtime_env(),
             );
 
-            let existing_default_catalog = state.catalog_list.register_catalog(
-                state.config.options().catalog.default_catalog.clone(),
+            let existing_default_catalog = state.catalog_list().register_catalog(
+                state.config().options().catalog.default_catalog.clone(),
                 Arc::new(default_catalog),
             );
 
@@ -1577,23 +2030,24 @@ impl SessionStateBuilder {
         }
 
         if let Some(analyzer_rules) = analyzer_rules {
+            let analyzer = &mut Arc::make_mut(&mut state.inner).analyzer;
             for analyzer_rule in analyzer_rules {
-                state.analyzer.rules.push(analyzer_rule);
+                analyzer.rules.push(analyzer_rule);
             }
         }
 
         if let Some(optimizer_rules) = optimizer_rules {
+            let optimizer = &mut Arc::make_mut(&mut state.inner).optimizer;
             for optimizer_rule in optimizer_rules {
-                state.optimizer.rules.push(optimizer_rule);
+                optimizer.rules.push(optimizer_rule);
             }
         }
 
         if let Some(physical_optimizer_rules) = physical_optimizer_rules {
+            let physical_optimizers =
+                &mut Arc::make_mut(&mut state.inner).physical_optimizers;
             for physical_optimizer_rule in physical_optimizer_rules {
-                state
-                    .physical_optimizers
-                    .rules
-                    .push(physical_optimizer_rule);
+                physical_optimizers.rules.push(physical_optimizer_rule);
             }
         }
 
@@ -1627,6 +2081,14 @@ impl SessionStateBuilder {
         &mut self.type_planner
     }
 
+    /// Returns the current sql_dialect value
+    #[cfg(feature = "sql")]
+    pub fn sql_dialect(
+        &mut self,
+    ) -> &mut Option<Arc<dyn SqlParserDialect + Send + Sync>> {
+        &mut self.sql_dialect
+    }
+
     /// Returns the current optimizer value
     pub fn optimizer(&mut self) -> &mut Option<Optimizer> {
         &mut self.optimizer
@@ -1657,6 +2119,11 @@ impl SessionStateBuilder {
     /// Returns the current scalar_functions value
     pub fn scalar_functions(&mut self) -> &mut Option<Vec<Arc<ScalarUDF>>> {
         &mut self.scalar_functions
+    }
+
+    /// Returns the current scalar_functions value
+    pub fn higher_order_functions(&mut self) -> &mut Option<Vec<Arc<HigherOrderUDF>>> {
+        &mut self.higher_order_functions
     }
 
     /// Returns the current aggregate_functions value
@@ -1699,6 +2166,13 @@ impl SessionStateBuilder {
         &mut self,
     ) -> &mut Option<HashMap<String, Arc<dyn TableProviderFactory>>> {
         &mut self.table_factories
+    }
+
+    /// Returns the current catalog_factories value
+    pub fn catalog_factories(
+        &mut self,
+    ) -> &mut Option<HashMap<String, Arc<dyn CatalogProviderFactory>>> {
+        &mut self.catalog_factories
     }
 
     /// Returns the current runtime_env value
@@ -1753,11 +2227,14 @@ impl Debug for SessionStateBuilder {
             .field("execution_props", &self.execution_props)
             .field("table_options", &self.table_options)
             .field("table_factories", &self.table_factories)
+            .field("catalog_factories", &self.catalog_factories)
             .field("function_factory", &self.function_factory)
             .field("cache_factory", &self.cache_factory)
             .field("expr_planners", &self.expr_planners);
         #[cfg(feature = "sql")]
         let ret = ret.field("type_planner", &self.type_planner);
+        #[cfg(feature = "sql")]
+        let ret = ret.field("sql_dialect", &self.sql_dialect);
         ret.field("query_planners", &self.query_planner)
             .field("analyzer_rules", &self.analyzer_rules)
             .field("analyzer", &self.analyzer)
@@ -1767,6 +2244,7 @@ impl Debug for SessionStateBuilder {
             .field("physical_optimizers", &self.physical_optimizers)
             .field("table_functions", &self.table_functions)
             .field("scalar_functions", &self.scalar_functions)
+            .field("higher_order_functions", &self.higher_order_functions)
             .field("aggregate_functions", &self.aggregate_functions)
             .field("window_functions", &self.window_functions)
             .finish()
@@ -1806,7 +2284,7 @@ impl ContextProvider for SessionContextProvider<'_> {
     }
 
     fn get_type_planner(&self) -> Option<Arc<dyn TypePlanner>> {
-        if let Some(type_planner) = &self.state.type_planner {
+        if let Some(type_planner) = &self.state.inner.type_planner {
             Some(Arc::clone(type_planner))
         } else {
             None
@@ -1829,17 +2307,21 @@ impl ContextProvider for SessionContextProvider<'_> {
         name: &str,
         args: Vec<Expr>,
     ) -> datafusion_common::Result<Arc<dyn TableSource>> {
+        use datafusion_catalog::TableFunctionArgs;
+
         let tbl_func = self
             .state
+            .inner
             .table_functions
             .get(name)
             .cloned()
             .ok_or_else(|| plan_datafusion_err!("table function '{name}' not found"))?;
-        let simplify_context = SimplifyContext::default()
+        let simplify_context = SimplifyContext::builder()
             .with_config_options(Arc::clone(self.state.config_options()))
             .with_query_execution_start_time(
                 self.state.execution_props().query_execution_start_time,
-            );
+            )
+            .build();
         let simplifier = ExprSimplifier::new(simplify_context);
         let schema = DFSchema::empty();
         let args = args
@@ -1850,7 +2332,8 @@ impl ContextProvider for SessionContextProvider<'_> {
                     .and_then(|e| simplifier.simplify(e))
             })
             .collect::<datafusion_common::Result<Vec<_>>>()?;
-        let provider = tbl_func.create_table_provider(&args)?;
+        let provider = tbl_func
+            .create_table_provider_with_args(TableFunctionArgs::new(&args, self.state))?;
 
         Ok(provider_as_source(provider))
     }
@@ -1871,6 +2354,10 @@ impl ContextProvider for SessionContextProvider<'_> {
 
     fn get_function_meta(&self, name: &str) -> Option<Arc<ScalarUDF>> {
         self.state.scalar_functions().get(name).cloned()
+    }
+
+    fn get_higher_order_meta(&self, name: &str) -> Option<Arc<HigherOrderUDF>> {
+        self.state.higher_order_functions().get(name).cloned()
     }
 
     fn get_aggregate_meta(&self, name: &str) -> Option<Arc<AggregateUDF>> {
@@ -1909,6 +2396,14 @@ impl ContextProvider for SessionContextProvider<'_> {
         self.state.scalar_functions().keys().cloned().collect()
     }
 
+    fn higher_order_function_names(&self) -> Vec<String> {
+        self.state
+            .higher_order_functions()
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     fn udaf_names(&self) -> Vec<String> {
         self.state.aggregate_functions().keys().cloned().collect()
     }
@@ -1924,6 +2419,7 @@ impl ContextProvider for SessionContextProvider<'_> {
         Arc<dyn datafusion_common::file_options::file_type::FileType>,
     > {
         self.state
+            .inner
             .file_formats
             .get(&ext.to_lowercase())
             .ok_or(plan_datafusion_err!(
@@ -1937,19 +2433,30 @@ impl ContextProvider for SessionContextProvider<'_> {
 
 impl FunctionRegistry for SessionState {
     fn udfs(&self) -> HashSet<String> {
-        self.scalar_functions.keys().cloned().collect()
+        self.inner.scalar_functions.keys().cloned().collect()
     }
 
     fn udf(&self, name: &str) -> datafusion_common::Result<Arc<ScalarUDF>> {
-        let result = self.scalar_functions.get(name);
+        let result = self.inner.scalar_functions.get(name);
 
         result.cloned().ok_or_else(|| {
             plan_datafusion_err!("There is no UDF named \"{name}\" in the registry. Use session context `register_udf` function to register a custom UDF")
         })
     }
 
+    fn higher_order_function(
+        &self,
+        name: &str,
+    ) -> datafusion_common::Result<Arc<HigherOrderUDF>> {
+        self.inner
+            .higher_order_functions
+            .get(name)
+            .cloned()
+            .ok_or_else(|| plan_datafusion_err!("Higher Order Function {name} not found"))
+    }
+
     fn udaf(&self, name: &str) -> datafusion_common::Result<Arc<AggregateUDF>> {
-        let result = self.aggregate_functions.get(name);
+        let result = self.inner.aggregate_functions.get(name);
 
         result.cloned().ok_or_else(|| {
             plan_datafusion_err!("There is no UDAF named \"{name}\" in the registry. Use session context `register_udaf` function to register a custom UDAF")
@@ -1957,7 +2464,7 @@ impl FunctionRegistry for SessionState {
     }
 
     fn udwf(&self, name: &str) -> datafusion_common::Result<Arc<WindowUDF>> {
-        let result = self.window_functions.get(name);
+        let result = self.inner.window_functions.get(name);
 
         result.cloned().ok_or_else(|| {
             plan_datafusion_err!("There is no UDWF named \"{name}\" in the registry. Use session context `register_udwf` function to register a custom UDWF")
@@ -1968,56 +2475,85 @@ impl FunctionRegistry for SessionState {
         &mut self,
         udf: Arc<ScalarUDF>,
     ) -> datafusion_common::Result<Option<Arc<ScalarUDF>>> {
+        let scalar_functions = &mut Arc::make_mut(&mut self.inner).scalar_functions;
         udf.aliases().iter().for_each(|alias| {
-            self.scalar_functions
-                .insert(alias.clone(), Arc::clone(&udf));
+            scalar_functions.insert(alias.clone(), Arc::clone(&udf));
         });
-        Ok(self.scalar_functions.insert(udf.name().into(), udf))
+        Ok(scalar_functions.insert(udf.name().into(), udf))
+    }
+
+    fn register_higher_order_function(
+        &mut self,
+        function: Arc<HigherOrderUDF>,
+    ) -> datafusion_common::Result<Option<Arc<HigherOrderUDF>>> {
+        let higher_order_functions =
+            &mut Arc::make_mut(&mut self.inner).higher_order_functions;
+        function.aliases().iter().for_each(|alias| {
+            higher_order_functions.insert(alias.clone(), Arc::clone(&function));
+        });
+        Ok(higher_order_functions.insert(function.name().into(), function))
     }
 
     fn register_udaf(
         &mut self,
         udaf: Arc<AggregateUDF>,
     ) -> datafusion_common::Result<Option<Arc<AggregateUDF>>> {
+        let aggregate_functions = &mut Arc::make_mut(&mut self.inner).aggregate_functions;
         udaf.aliases().iter().for_each(|alias| {
-            self.aggregate_functions
-                .insert(alias.clone(), Arc::clone(&udaf));
+            aggregate_functions.insert(alias.clone(), Arc::clone(&udaf));
         });
-        Ok(self.aggregate_functions.insert(udaf.name().into(), udaf))
+        Ok(aggregate_functions.insert(udaf.name().into(), udaf))
     }
 
     fn register_udwf(
         &mut self,
         udwf: Arc<WindowUDF>,
     ) -> datafusion_common::Result<Option<Arc<WindowUDF>>> {
+        let window_functions = &mut Arc::make_mut(&mut self.inner).window_functions;
         udwf.aliases().iter().for_each(|alias| {
-            self.window_functions
-                .insert(alias.clone(), Arc::clone(&udwf));
+            window_functions.insert(alias.clone(), Arc::clone(&udwf));
         });
-        Ok(self.window_functions.insert(udwf.name().into(), udwf))
+        Ok(window_functions.insert(udwf.name().into(), udwf))
     }
 
     fn deregister_udf(
         &mut self,
         name: &str,
     ) -> datafusion_common::Result<Option<Arc<ScalarUDF>>> {
-        let udf = self.scalar_functions.remove(name);
+        let scalar_functions = &mut Arc::make_mut(&mut self.inner).scalar_functions;
+        let udf = scalar_functions.remove(name);
         if let Some(udf) = &udf {
             for alias in udf.aliases() {
-                self.scalar_functions.remove(alias);
+                scalar_functions.remove(alias);
             }
         }
         Ok(udf)
+    }
+
+    fn deregister_higher_order_function(
+        &mut self,
+        name: &str,
+    ) -> datafusion_common::Result<Option<Arc<HigherOrderUDF>>> {
+        let higher_order_functions =
+            &mut Arc::make_mut(&mut self.inner).higher_order_functions;
+        let function = higher_order_functions.remove(name);
+        if let Some(function) = &function {
+            for alias in function.aliases() {
+                higher_order_functions.remove(alias);
+            }
+        }
+        Ok(function)
     }
 
     fn deregister_udaf(
         &mut self,
         name: &str,
     ) -> datafusion_common::Result<Option<Arc<AggregateUDF>>> {
-        let udaf = self.aggregate_functions.remove(name);
+        let aggregate_functions = &mut Arc::make_mut(&mut self.inner).aggregate_functions;
+        let udaf = aggregate_functions.remove(name);
         if let Some(udaf) = &udaf {
             for alias in udaf.aliases() {
-                self.aggregate_functions.remove(alias);
+                aggregate_functions.remove(alias);
             }
         }
         Ok(udaf)
@@ -2027,10 +2563,11 @@ impl FunctionRegistry for SessionState {
         &mut self,
         name: &str,
     ) -> datafusion_common::Result<Option<Arc<WindowUDF>>> {
-        let udwf = self.window_functions.remove(name);
+        let window_functions = &mut Arc::make_mut(&mut self.inner).window_functions;
+        let udwf = window_functions.remove(name);
         if let Some(udwf) = &udwf {
             for alias in udwf.aliases() {
-                self.window_functions.remove(alias);
+                window_functions.remove(alias);
             }
         }
         Ok(udwf)
@@ -2040,28 +2577,36 @@ impl FunctionRegistry for SessionState {
         &mut self,
         rewrite: Arc<dyn FunctionRewrite + Send + Sync>,
     ) -> datafusion_common::Result<()> {
-        self.analyzer.add_function_rewrite(rewrite);
+        Arc::make_mut(&mut self.inner)
+            .analyzer
+            .add_function_rewrite(rewrite);
         Ok(())
     }
 
     fn expr_planners(&self) -> Vec<Arc<dyn ExprPlanner>> {
-        self.expr_planners.clone()
+        self.inner.expr_planners.clone()
     }
 
     fn register_expr_planner(
         &mut self,
         expr_planner: Arc<dyn ExprPlanner>,
     ) -> datafusion_common::Result<()> {
-        self.expr_planners.push(expr_planner);
+        Arc::make_mut(&mut self.inner)
+            .expr_planners
+            .push(expr_planner);
         Ok(())
     }
 
+    fn higher_order_function_names(&self) -> HashSet<String> {
+        self.inner.higher_order_functions.keys().cloned().collect()
+    }
+
     fn udafs(&self) -> HashSet<String> {
-        self.aggregate_functions.keys().cloned().collect()
+        self.inner.aggregate_functions.keys().cloned().collect()
     }
 
     fn udwfs(&self) -> HashSet<String> {
-        self.window_functions.keys().cloned().collect()
+        self.inner.window_functions.keys().cloned().collect()
     }
 }
 
@@ -2081,7 +2626,7 @@ impl OptimizerConfig for SessionState {
     }
 
     fn options(&self) -> Arc<ConfigOptions> {
-        Arc::clone(self.config.options())
+        Arc::clone(self.config().options())
     }
 
     fn function_registry(&self) -> Option<&dyn FunctionRegistry> {
@@ -2095,12 +2640,13 @@ impl From<&SessionState> for TaskContext {
         let task_id = None;
         TaskContext::new(
             task_id,
-            state.session_id.clone(),
-            state.config.clone(),
-            state.scalar_functions.clone(),
-            state.aggregate_functions.clone(),
-            state.window_functions.clone(),
-            Arc::clone(&state.runtime_env),
+            state.inner.session_id.clone(),
+            state.inner.config.clone(),
+            state.inner.scalar_functions.clone(),
+            state.inner.higher_order_functions.clone(),
+            state.inner.aggregate_functions.clone(),
+            state.inner.window_functions.clone(),
+            Arc::clone(&state.inner.runtime_env),
         )
     }
 }
@@ -2112,10 +2658,36 @@ struct DefaultQueryPlanner {}
 #[async_trait]
 impl QueryPlanner for DefaultQueryPlanner {
     /// Given a `LogicalPlan`, create an [`ExecutionPlan`] suitable for execution
-    async fn create_physical_plan(
+    // Hand-written `#[async_trait]` expansion to reduce compile time. See
+    // <https://github.com/apache/datafusion/issues/13814#issuecomment-5292709677>
+    fn create_physical_plan<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        logical_plan: &'life1 LogicalPlan,
+        session_state: &'life2 dyn Session,
+    ) -> BoxFuture<'async_trait, datafusion_common::Result<Arc<dyn ExecutionPlan>>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.create_physical_plan_boxed(logical_plan, session_state)
+    }
+}
+
+impl DefaultQueryPlanner {
+    fn create_physical_plan_boxed<'a>(
+        &'a self,
+        logical_plan: &'a LogicalPlan,
+        session_state: &'a dyn Session,
+    ) -> BoxFuture<'a, datafusion_common::Result<Arc<dyn ExecutionPlan>>> {
+        Box::pin(self.create_physical_plan_inner(logical_plan, session_state))
+    }
+
+    async fn create_physical_plan_inner(
         &self,
         logical_plan: &LogicalPlan,
-        session_state: &SessionState,
+        session_state: &dyn Session,
     ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
         let planner = DefaultPhysicalPlanner::default();
         planner
@@ -2153,26 +2725,40 @@ mod tests {
     use crate::datasource::MemTable;
     use crate::datasource::empty::EmptyTable;
     use crate::datasource::provider_as_source;
+    use crate::execution::context::SessionContext;
     use crate::execution::context::SessionState;
     use crate::logical_expr::planner::ExprPlanner;
     use crate::logical_expr::{AggregateUDF, ScalarUDF, TableSource, WindowUDF};
     use crate::physical_plan::ExecutionPlan;
     use crate::sql::planner::ContextProvider;
-    use crate::sql::{ResolvedTableReference, TableReference};
     use arrow::array::{ArrayRef, Int32Array, RecordBatch, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion_catalog::MemoryCatalogProviderList;
-    use datafusion_common::DFSchema;
-    use datafusion_common::Result;
     use datafusion_common::config::Dialect;
+    use datafusion_common::{DFSchema, ResolvedTableReference, Result, TableReference};
     use datafusion_execution::config::SessionConfig;
     use datafusion_expr::Expr;
+    use datafusion_expr::HigherOrderUDF;
+    use datafusion_expr::registry::FunctionRegistry;
     use datafusion_optimizer::Optimizer;
     use datafusion_optimizer::optimizer::OptimizerRule;
     use datafusion_physical_plan::display::DisplayableExecutionPlan;
+    use datafusion_session::Session;
     use datafusion_sql::planner::{PlannerContext, SqlToRel};
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    #[test]
+    #[cfg(feature = "sql")]
+    fn test_configured_dialect_names_are_accepted_by_sqlparser() {
+        for info in Dialect::metadata() {
+            assert!(
+                sqlparser::dialect::dialect_from_str(info.canonical_name).is_some(),
+                "sqlparser should accept configured dialect {}",
+                info.canonical_name
+            );
+        }
+    }
 
     #[test]
     #[cfg(feature = "sql")]
@@ -2188,7 +2774,7 @@ mod tests {
             let sql = "[1,2,3]";
             let schema = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
             let df_schema = DFSchema::try_from(schema)?;
-            let dialect = state.config.options().sql_parser.dialect;
+            let dialect = state.config().options().sql_parser.dialect;
             let sql_expr = state.sql_to_expr(sql, &dialect)?;
 
             let query = SqlToRel::new_with_options(&provider, state.get_parser_options());
@@ -2217,7 +2803,7 @@ mod tests {
 
         let schema = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
         let df_schema = DFSchema::try_from(schema).unwrap();
-        let dialect = state.config.options().sql_parser.dialect;
+        let dialect = state.config().options().sql_parser.dialect;
         let query = SqlToRel::new_with_options(&provider, state.get_parser_options());
 
         for sql in ["[1,2,3]", "a > 10", "SUM(a)"] {
@@ -2235,6 +2821,85 @@ mod tests {
         }
     }
 
+    /// A dialect that accepts `SELECT * EXCEPT (...)`, which
+    /// [`PostgreSqlDialect`] rejects. Everything else follows PostgreSQL.
+    ///
+    /// [`PostgreSqlDialect`]: sqlparser::dialect::PostgreSqlDialect
+    #[cfg(feature = "sql")]
+    #[derive(Debug)]
+    struct PostgresWithExceptDialect(sqlparser::dialect::PostgreSqlDialect);
+
+    #[cfg(feature = "sql")]
+    impl sqlparser::dialect::Dialect for PostgresWithExceptDialect {
+        fn is_identifier_start(&self, ch: char) -> bool {
+            self.0.is_identifier_start(ch)
+        }
+
+        fn is_identifier_part(&self, ch: char) -> bool {
+            self.0.is_identifier_part(ch)
+        }
+
+        fn supports_select_wildcard_except(&self) -> bool {
+            true
+        }
+    }
+
+    #[cfg(feature = "sql")]
+    const EXCEPT_SQL: &str = "SELECT * EXCEPT (b) FROM (SELECT 1 AS a, 2 AS b)";
+
+    #[tokio::test]
+    #[cfg(feature = "sql")]
+    async fn test_custom_sql_dialect() -> Result<()> {
+        let config =
+            SessionConfig::new().set_str("datafusion.sql_parser.dialect", "PostgreSQL");
+
+        // The dialect name alone rejects the syntax.
+        let state = SessionStateBuilder::new()
+            .with_config(config.clone())
+            .with_default_features()
+            .build();
+        assert!(state.sql_dialect().is_none());
+        assert!(state.create_logical_plan(EXCEPT_SQL).await.is_err());
+
+        // The dialect object wins over the dialect name.
+        let state = SessionStateBuilder::new()
+            .with_config(config)
+            .with_default_features()
+            .with_sql_dialect(Arc::new(PostgresWithExceptDialect(
+                sqlparser::dialect::PostgreSqlDialect {},
+            )))
+            .build();
+        let ctx = SessionContext::new_with_state(state.clone());
+        let batches = ctx.sql(EXCEPT_SQL).await?.collect().await?;
+        assert_eq!(batches[0].schema().fields().len(), 1);
+        assert_eq!(batches[0].schema().field(0).name(), "a");
+
+        // Every parse entry point uses the dialect object, even with an
+        // explicit dialect name.
+        let name = Dialect::PostgreSQL;
+        state.sql_to_statement(EXCEPT_SQL, &name)?;
+        state.create_logical_plan(EXCEPT_SQL).await?;
+        let schema = Schema::new(vec![Field::new("a", DataType::Int32, true)]);
+        let df_schema = DFSchema::try_from(schema)?;
+        state.create_logical_expr("a + 1", &df_schema)?;
+        state.sql_to_expr("a + 1", &name)?;
+
+        // `SET` changes the config value but not the parser.
+        ctx.sql("SET datafusion.sql_parser.dialect = 'MySQL'")
+            .await?
+            .collect()
+            .await?;
+        ctx.sql(EXCEPT_SQL).await?.collect().await?;
+
+        // The clone paths keep the dialect object.
+        let copied = SessionStateBuilder::new_from_existing(state.clone()).build();
+        assert!(copied.sql_dialect().is_some());
+        copied.create_logical_plan(EXCEPT_SQL).await?;
+        let copied = SessionStateBuilder::from(state).build();
+        copied.create_logical_plan(EXCEPT_SQL).await?;
+        Ok(())
+    }
+
     #[test]
     fn test_from_existing() -> Result<()> {
         fn employee_batch() -> RecordBatch {
@@ -2249,19 +2914,22 @@ mod tests {
         let session_state = SessionStateBuilder::new()
             .with_catalog_list(Arc::new(MemoryCatalogProviderList::new()))
             .build();
+        let session_catalogs = Session::catalog_list(&session_state);
+        assert!(Arc::ptr_eq(&session_catalogs, session_state.catalog_list()));
+
         let table_ref = session_state.resolve_table_ref("employee").to_string();
         session_state
             .schema_for_ref(&table_ref)?
             .register_table("employee".to_string(), Arc::new(table))?;
 
         let default_catalog = session_state
-            .config
+            .config()
             .options()
             .catalog
             .default_catalog
             .clone();
         let default_schema = session_state
-            .config
+            .config()
             .options()
             .catalog
             .default_schema
@@ -2269,20 +2937,24 @@ mod tests {
         let is_exist = session_state
             .catalog_list()
             .catalog(default_catalog.as_str())
-            .unwrap()
+            .expect("default catalog should exist")
             .schema(default_schema.as_str())
-            .unwrap()
-            .table_exist("employee");
+            .expect("schema lookup should succeed")
+            .expect("default schema should exist")
+            .table_exist("employee")
+            .expect("table existence lookup should succeed");
         assert!(is_exist);
         let new_state = SessionStateBuilder::new_from_existing(session_state).build();
         assert!(
             new_state
                 .catalog_list()
                 .catalog(default_catalog.as_str())
-                .unwrap()
+                .expect("default catalog should exist")
                 .schema(default_schema.as_str())
-                .unwrap()
+                .expect("schema lookup should succeed")
+                .expect("default schema should exist")
                 .table_exist("employee")
+                .expect("table existence lookup should succeed")
         );
 
         // if `with_create_default_catalog_and_schema` is disabled, the new one shouldn't create default catalog and schema
@@ -2300,6 +2972,93 @@ mod tests {
         let new_state =
             SessionStateBuilder::new_from_existing(without_default_state).build();
         assert!(new_state.catalog_list().catalog(&default_catalog).is_none());
+        Ok(())
+    }
+
+    fn simple_udf(
+        name: &str,
+        aliases: impl IntoIterator<Item = &'static str>,
+    ) -> Arc<ScalarUDF> {
+        let udf = datafusion_expr::create_udf(
+            name,
+            vec![DataType::Utf8],
+            DataType::Utf8,
+            datafusion_expr::Volatility::Immutable,
+            Arc::new(|_| {
+                Ok(datafusion_expr::ColumnarValue::Scalar(
+                    datafusion_common::ScalarValue::Utf8(None),
+                ))
+            }),
+        )
+        .with_aliases(aliases);
+        Arc::new(udf)
+    }
+
+    #[test]
+    fn test_from_existing_preserves_registries() -> Result<()> {
+        let mut state = SessionStateBuilder::new().with_default_features().build();
+        // `postgres_to_char` claims the builtin `to_char` name as an alias, so the override must survive
+        state.register_udf(simple_udf("postgres_to_char", ["to_char"]))?;
+        // These builtins stay registered under their aliases. Registering the functions again
+        // in `HashMap` order would let some of them take their names back, so override several
+        // to make that all but certain to be caught.
+        for name in [
+            "btrim",
+            "character_length",
+            "date_part",
+            "date_trunc",
+            "nvl",
+            "power",
+            "strpos",
+            "substr",
+        ] {
+            state.register_udf(simple_udf(name, []))?;
+        }
+
+        let roundtrip = SessionStateBuilder::new_from_existing(state.clone()).build();
+        assert_eq!(state.scalar_functions(), roundtrip.scalar_functions());
+        assert_eq!(state.aggregate_functions(), roundtrip.aggregate_functions());
+        assert_eq!(state.window_functions(), roundtrip.window_functions());
+        assert_eq!(
+            roundtrip.scalar_functions()["to_char"].name(),
+            "postgres_to_char"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_from_existing_refreshes_config_dependent_udf() {
+        // `now()` specializes to the session time zone, so a new config must re-specialize the inherited one
+        let state = SessionStateBuilder::new().with_default_features().build();
+        let config =
+            SessionConfig::new().set_str("datafusion.execution.time_zone", "+09:00");
+        let rebuilt = SessionStateBuilder::new_from_existing(state.clone())
+            .with_config(config)
+            .build();
+
+        assert_ne!(
+            rebuilt.scalar_functions()["now"],
+            state.scalar_functions()["now"]
+        );
+        // The alias is re-specialized too
+        assert_eq!(
+            rebuilt.scalar_functions()["now"],
+            rebuilt.scalar_functions()["current_timestamp"]
+        );
+    }
+
+    #[test]
+    fn test_from_existing_with_scalar_functions_replaces() -> Result<()> {
+        let mut base = SessionStateBuilder::new().build();
+        base.register_udf(simple_udf("inherited_only", Vec::<&str>::new()))?;
+
+        // Setting scalar functions after `new_from_existing` replaces the inherited registry, not extends it.
+        let rebuilt = SessionStateBuilder::new_from_existing(base)
+            .with_scalar_functions(vec![simple_udf("added", Vec::<&str>::new())])
+            .build();
+
+        assert!(rebuilt.scalar_functions().contains_key("added"));
+        assert!(!rebuilt.scalar_functions().contains_key("inherited_only"));
         Ok(())
     }
 
@@ -2368,8 +3127,9 @@ mod tests {
     /// an `expr_planners` method for `SessionState`.
     #[tokio::test]
     async fn test_with_expr_planners() -> Result<()> {
-        // A helper method for planning count wildcard with or without expr planners.
-        async fn plan_count_wildcard(
+        // OVERLAY has no fallback in `SqlToRel`; only `CoreFunctionPlanner`,
+        // which is always registered, can plan it.
+        async fn plan_overlay(
             with_expr_planners: bool,
         ) -> Result<Arc<dyn ExecutionPlan>> {
             let mut context_provider = MyContextProvider::new().with_table(
@@ -2381,25 +3141,25 @@ mod tests {
             }
 
             let state = &context_provider.state;
-            let statement =
-                state.sql_to_statement("select count(*) from t", &Dialect::MySQL)?;
+            let statement = state.sql_to_statement(
+                "select overlay('abc' placing 'x' from 2) from t",
+                &Dialect::MySQL,
+            )?;
             let plan = SqlToRel::new(&context_provider).statement_to_plan(statement)?;
             state.create_physical_plan(&plan).await
         }
 
-        // Planning count wildcard without expr planners should fail.
-        let got = plan_count_wildcard(false).await;
+        let got = plan_overlay(false).await;
         assert_contains!(
             got.unwrap_err().to_string(),
-            "Physical plan does not support logical expression Wildcard"
+            "Overlay not supported by ExprPlanner"
         );
 
-        // Planning count wildcard with expr planners should succeed.
-        let got = plan_count_wildcard(true).await?;
+        let got = plan_overlay(true).await?;
         let displayable = DisplayableExecutionPlan::new(got.as_ref());
         assert_eq!(
             displayable.indent(false).to_string(),
-            "ProjectionExec: expr=[0 as count(*)]\n  PlaceholderRowExec\n"
+            "ProjectionExec: expr=[axc as overlay(Utf8(\"abc\"),Utf8(\"x\"),Int64(2))]\n  EmptyExec\n"
         );
 
         Ok(())
@@ -2480,6 +3240,10 @@ mod tests {
             self.state.scalar_functions().get(name).cloned()
         }
 
+        fn get_higher_order_meta(&self, name: &str) -> Option<Arc<HigherOrderUDF>> {
+            self.state.higher_order_functions().get(name).cloned()
+        }
+
         fn get_aggregate_meta(&self, name: &str) -> Option<Arc<AggregateUDF>> {
             self.state.aggregate_functions().get(name).cloned()
         }
@@ -2498,6 +3262,14 @@ mod tests {
 
         fn udf_names(&self) -> Vec<String> {
             self.state.scalar_functions().keys().cloned().collect()
+        }
+
+        fn higher_order_function_names(&self) -> Vec<String> {
+            self.state
+                .higher_order_functions()
+                .keys()
+                .cloned()
+                .collect()
         }
 
         fn udaf_names(&self) -> Vec<String> {

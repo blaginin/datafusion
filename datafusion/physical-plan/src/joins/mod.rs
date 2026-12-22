@@ -1,27 +1,28 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! DataFusion Join implementations
 
+use core::fmt;
+use std::fmt::{Display, Formatter};
+use std::ops::Deref;
+use std::sync::Arc;
+
 use arrow::array::BooleanBufferBuilder;
+pub use asof_join::{AsOfJoinExec, AsOfMatchExpr};
 pub use cross_join::CrossJoinExec;
+use datafusion_execution::memory_pool::MemoryReservation;
 use datafusion_physical_expr::PhysicalExprRef;
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub use hash_join::HashTableLookupExpr;
 pub use hash_join::{
-    HashExpr, HashJoinExec, HashJoinExecBuilder, HashTableLookupExpr, SeededRandomState,
+    HashExpr, HashJoinExec, HashJoinExecBuilder, PreparedHashJoinBuild, SeededRandomState,
 };
 pub use nested_loop_join::{NestedLoopJoinExec, NestedLoopJoinExecBuilder};
 use parking_lot::Mutex;
@@ -29,11 +30,16 @@ use parking_lot::Mutex;
 pub use piecewise_merge_join::PiecewiseMergeJoinExec;
 pub use sort_merge_join::SortMergeJoinExec;
 pub use symmetric_hash_join::SymmetricHashJoinExec;
-pub mod chain;
+mod asof_join;
+mod chain;
 mod cross_join;
 mod hash_join;
+mod logical_batch;
 mod nested_loop_join;
 mod piecewise_merge_join;
+mod probe_completion;
+#[cfg(feature = "proto")]
+mod proto;
 mod sort_merge_join;
 mod stream_join_utils;
 mod symmetric_hash_join;
@@ -43,13 +49,35 @@ mod array_map;
 mod join_filter;
 /// Hash map implementations for join operations.
 ///
-/// Note: This module is public for internal testing purposes only
-/// and is not guaranteed to be stable across versions.
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
 pub mod join_hash_map;
+mod join_index;
+pub mod key_range_bitmap;
 
 use array_map::ArrayMap;
 use utils::JoinHashMapType;
 
+/// The build-side map of a hash join, indexing build rows by join key.
+///
+/// Under [`NullEquality::NullEqualsNothing`], build rows with a NULL in any
+/// join key column can never match a probe row and are omitted from the map.
+/// [`Map::is_empty`] and [`Map::num_of_distinct_key`] therefore reflect the
+/// *matchable* build rows: the map can be empty even when the build side
+/// contains rows.
+///
+/// [`NullEquality::NullEqualsNothing`]: datafusion_common::NullEquality::NullEqualsNothing
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
 pub enum Map {
     HashMap(Box<dyn JoinHashMapType>),
     ArrayMap(ArrayMap),
@@ -70,7 +98,47 @@ impl Map {
     }
 }
 
-pub(crate) type MapOffset = (usize, Option<u64>);
+/// A [`Map`] and the reservation for its memory, which the dynamic filter
+/// shares for as long as the plan lives. Held together, the memory stays
+/// reserved until the last holder drops the map.
+pub(crate) struct ReservedMap {
+    /// Shared, as [`HashTableLookupExpr::new`] takes one and compares by it.
+    map: Arc<Map>,
+    /// Also charged for data kept with the map, such as the pruning bitmap.
+    /// `None` for a map built outside a join; see [`HashTableLookupExpr::new`].
+    // Keep the reservation after the map it accounts for.
+    reservation: Option<MemoryReservation>,
+}
+
+impl ReservedMap {
+    /// Wraps `map` with the reservation it was charged to.
+    pub(crate) fn new(map: Map, reservation: MemoryReservation) -> Self {
+        Self {
+            map: Arc::new(map),
+            reservation: Some(reservation),
+        }
+    }
+
+    /// Wraps a map that was not charged to a pool.
+    pub(crate) fn unreserved(map: Arc<Map>) -> Self {
+        Self {
+            map,
+            reservation: None,
+        }
+    }
+
+    pub(crate) fn reserved_bytes(&self) -> usize {
+        self.reservation.as_ref().map_or(0, MemoryReservation::size)
+    }
+}
+
+impl Deref for ReservedMap {
+    type Target = Map;
+
+    fn deref(&self) -> &Map {
+        &self.map
+    }
+}
 
 #[cfg(test)]
 pub mod test_utils;
@@ -91,6 +159,17 @@ pub enum PartitionMode {
     /// mode(Partitioned/CollectLeft) is optimal based on statistics. It will
     /// also consider swapping the left and right inputs for the Join
     Auto,
+}
+
+impl Display for PartitionMode {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        let partition_mode = match self {
+            PartitionMode::Partitioned => "Partitioned",
+            PartitionMode::CollectLeft => "CollectLeft",
+            PartitionMode::Auto => "Auto",
+        };
+        write!(f, "{partition_mode}")
+    }
 }
 
 /// Partitioning mode to use for symmetric hash join

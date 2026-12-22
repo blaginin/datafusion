@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 // Include tests in dataframe_functions
 mod dataframe_functions;
@@ -21,11 +8,13 @@ mod describe;
 
 use arrow::array::{
     Array, ArrayRef, BooleanArray, DictionaryArray, FixedSizeListArray,
-    FixedSizeListBuilder, Float32Array, Float64Array, Int8Array, Int32Array,
-    Int32Builder, LargeListArray, ListArray, ListBuilder, RecordBatch, StringArray,
-    StringBuilder, StructBuilder, UInt32Array, UInt32Builder, UnionArray, record_batch,
+    FixedSizeListBuilder, Float16Array, Float32Array, Float64Array, Int8Array,
+    Int16Array, Int32Array, Int32Builder, Int64Array, LargeListArray, ListArray,
+    ListBuilder, RecordBatch, StringArray, StringBuilder, StructBuilder, UInt8Array,
+    UInt16Array, UInt32Array, UInt32Builder, UInt64Array, UnionArray, record_batch,
 };
 use arrow::buffer::ScalarBuffer;
+use arrow::compute::kernels::numeric::add;
 use arrow::datatypes::{
     DataType, Field, Float32Type, Int32Type, Schema, UInt64Type, UnionFields, UnionMode,
 };
@@ -34,11 +23,14 @@ use arrow::util::pretty::pretty_format_batches;
 use arrow_schema::{SortOptions, TimeUnit};
 use datafusion::{assert_batches_eq, dataframe};
 use datafusion_common::metadata::FieldMetadata;
+use datafusion_expr::select_expr::SelectExpr;
+use datafusion_functions::core::expr_fn::{named_struct, to_json};
 use datafusion_functions_aggregate::count::{count_all, count_all_window};
 use datafusion_functions_aggregate::expr_fn::{
     array_agg, avg, avg_distinct, count, count_distinct, max, median, min, sum,
     sum_distinct,
 };
+use datafusion_functions_nested::expr_fn::{array_filter, array_transform, make_array};
 use datafusion_functions_nested::make_array::make_array_udf;
 use datafusion_functions_window::expr_fn::{first_value, lead, row_number};
 use insta::assert_snapshot;
@@ -57,9 +49,7 @@ use datafusion::error::Result;
 use datafusion::execution::context::SessionContext;
 use datafusion::execution::session_state::SessionStateBuilder;
 use datafusion::logical_expr::{ColumnarValue, Volatility};
-use datafusion::prelude::{
-    CsvReadOptions, JoinType, NdJsonReadOptions, ParquetReadOptions,
-};
+use datafusion::prelude::{CsvReadOptions, JoinType, ParquetReadOptions};
 use datafusion::test_util::{
     parquet_test_data, populate_csv_partitions, register_aggregate_csv, test_table,
     test_table_with_cache_factory, test_table_with_name,
@@ -74,13 +64,16 @@ use datafusion_common_runtime::SpawnedTask;
 use datafusion_datasource::file_format::format_as_file_type;
 use datafusion_execution::config::SessionConfig;
 use datafusion_execution::runtime_env::RuntimeEnv;
-use datafusion_expr::expr::{GroupingSet, NullTreatment, Sort, WindowFunction};
+use datafusion_expr::expr::{
+    GroupingSet, NullTreatment, Sort, WildcardOptions, WindowFunction,
+};
 use datafusion_expr::var_provider::{VarProvider, VarType};
 use datafusion_expr::{
-    Expr, ExprFunctionExt, ExprSchemable, LogicalPlan, LogicalPlanBuilder,
-    ScalarFunctionImplementation, SortExpr, TableType, WindowFrame, WindowFrameBound,
-    WindowFrameUnits, WindowFunctionDefinition, cast, col, create_udf, exists,
-    in_subquery, lit, out_ref_col, placeholder, scalar_subquery, when, wildcard,
+    CreateMemoryTable, CreateView, DdlStatement, Expr, ExprFunctionExt, ExprSchemable,
+    LogicalPlan, LogicalPlanBuilder, ScalarFunctionImplementation, SortExpr, TableType,
+    WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition, cast, col,
+    create_udf, exists, in_subquery, lambda, lambda_var, lit, out_ref_col, placeholder,
+    scalar_subquery, when, wildcard,
 };
 use datafusion_physical_expr::Partitioning;
 use datafusion_physical_expr::aggregate::AggregateExprBuilder;
@@ -91,9 +84,12 @@ use datafusion_physical_plan::aggregates::{
     AggregateExec, AggregateMode, PhysicalGroupBy,
 };
 use datafusion_physical_plan::empty::EmptyExec;
-use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties, displayable};
+use datafusion_physical_plan::{
+    ExecutionPlan, ExecutionPlanProperties, collect, displayable,
+};
 
 use datafusion::error::Result as DataFusionResult;
+use datafusion::execution::options::JsonReadOptions;
 use datafusion_functions_window::expr_fn::lag;
 
 // Get string representation of the plan
@@ -198,6 +194,23 @@ async fn with_column_window_functions() -> DataFusionResult<()> {
 
         assert_eq!(2, df_schema.columns().len());
     }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn duplicated_window_functions_can_be_executed() -> Result<()> {
+    let wexpr = datafusion::functions_window::row_number::row_number_udwf().call(vec![]);
+
+    let plan = LogicalPlanBuilder::empty(true)
+        .window(vec![wexpr.clone(), wexpr.alias("aliased")])?
+        .build()?;
+
+    let ctx = SessionContext::new();
+
+    let collected = DataFrame::new(ctx.state(), plan).collect().await?;
+
+    assert_eq!(collected.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
 
     Ok(())
 }
@@ -840,7 +853,7 @@ async fn test_aggregate_with_pk() -> Result<()> {
     let aggr_expr = vec![];
     let df = df.aggregate(group_expr, aggr_expr)?;
 
-    // Since id and name are functionally dependant, we can use name among
+    // Since id and name are functionally dependent, we can use name among
     // expression even if it is not part of the group by expression and can
     // select "name" column even though it wasn't explicitly grouped
     let df = df.select(vec![col("id"), col("name")])?;
@@ -889,13 +902,13 @@ async fn test_aggregate_with_pk2() -> Result<()> {
     assert_snapshot!(
         physical_plan_to_string(&df).await,
         @r"
-    AggregateExec: mode=Single, gby=[id@0 as id, name@1 as name], aggr=[], ordering_mode=Sorted
+    AggregateExec: mode=Single, gby=[id@0 as id, name@1 as name], aggr=[]
       FilterExec: id@0 = 1 AND name@1 = a
         DataSourceExec: partitions=1, partition_sizes=[1]
     "
     );
 
-    // Since id and name are functionally dependant, we can use name among expression
+    // Since id and name are functionally dependent, we can use name among expression
     // even if it is not part of the group by expression.
     let df_results = df.collect().await?;
 
@@ -937,13 +950,13 @@ async fn test_aggregate_with_pk3() -> Result<()> {
     assert_snapshot!(
         physical_plan_to_string(&df).await,
         @r"
-    AggregateExec: mode=Single, gby=[id@0 as id, name@1 as name], aggr=[], ordering_mode=PartiallySorted([0])
+    AggregateExec: mode=Single, gby=[id@0 as id, name@1 as name], aggr=[]
       FilterExec: id@0 = 1
         DataSourceExec: partitions=1, partition_sizes=[1]
     "
     );
 
-    // Since id and name are functionally dependant, we can use name among expression
+    // Since id and name are functionally dependent, we can use name among expression
     // even if it is not part of the group by expression.
     let df_results = df.collect().await?;
 
@@ -987,7 +1000,7 @@ async fn test_aggregate_with_pk4() -> Result<()> {
     assert_snapshot!(
         physical_plan_to_string(&df).await,
         @r"
-    AggregateExec: mode=Single, gby=[id@0 as id], aggr=[], ordering_mode=Sorted
+    AggregateExec: mode=Single, gby=[id@0 as id], aggr=[]
       FilterExec: id@0 = 1
         DataSourceExec: partitions=1, partition_sizes=[1]
     "
@@ -1141,7 +1154,13 @@ async fn test_aggregate_name_collision() -> Result<()> {
         // The select expr has the same display_name as the group_expr,
         // but since they are different expressions, it should fail.
         .expect_err("Expected error");
-    assert_snapshot!(df.strip_backtrace(), @r#"Schema error: No field named aggregate_test_100.c2. Valid fields are "aggregate_test_100.c2 + aggregate_test_100.c3"."#);
+    assert_snapshot!(
+        df.strip_backtrace(),
+        @r#"
+Schema error: No field named aggregate_test_100.c2.
+Valid fields are "aggregate_test_100.c2 + aggregate_test_100.c3".
+"#
+    );
 
     Ok(())
 }
@@ -1204,27 +1223,27 @@ async fn window_using_aggregates() -> Result<()> {
     +-------------+----------+-----------------+---------------+--------+-----+------+----+------+
     | first_value | last_val | approx_distinct | approx_median | median | max | min  | c2 | c3   |
     +-------------+----------+-----------------+---------------+--------+-----+------+----+------+
-    |             |          |                 |               |        |     |      | 1  | -85  |
-    | -85         | -101     | 14              | -12           | -12    | 83  | -101 | 4  | -54  |
-    | -85         | -101     | 17              | -25           | -25    | 83  | -101 | 5  | -31  |
-    | -85         | -12      | 10              | -32           | -34    | 83  | -85  | 3  | 13   |
-    | -85         | -25      | 3               | -56           | -56    | -25 | -85  | 1  | -5   |
-    | -85         | -31      | 18              | -29           | -28    | 83  | -101 | 5  | 36   |
-    | -85         | -38      | 16              | -25           | -25    | 83  | -101 | 4  | 65   |
-    | -85         | -43      | 7               | -43           | -43    | 83  | -85  | 2  | 45   |
-    | -85         | -48      | 6               | -35           | -36    | 83  | -85  | 2  | -43  |
-    | -85         | -5       | 4               | -37           | -40    | -5  | -85  | 1  | 83   |
-    | -85         | -54      | 15              | -17           | -18    | 83  | -101 | 4  | -38  |
-    | -85         | -56      | 2               | -70           | -70    | -56 | -85  | 1  | -25  |
-    | -85         | -72      | 9               | -43           | -43    | 83  | -85  | 3  | -12  |
-    | -85         | -85      | 1               | -85           | -85    | -85 | -85  | 1  | -56  |
-    | -85         | 13       | 11              | -17           | -18    | 83  | -85  | 3  | 14   |
-    | -85         | 13       | 11              | -25           | -25    | 83  | -85  | 3  | 13   |
-    | -85         | 14       | 12              | -12           | -12    | 83  | -85  | 3  | 17   |
-    | -85         | 17       | 13              | -11           | -8     | 83  | -85  | 4  | -101 |
-    | -85         | 45       | 8               | -34           | -34    | 83  | -85  | 3  | -72  |
-    | -85         | 65       | 17              | -17           | -18    | 83  | -101 | 5  | -101 |
-    | -85         | 83       | 5               | -25           | -25    | 83  | -85  | 2  | -48  |
+    |             |          | 0               |               |        |     |      | 1  | -85  |
+    | -85         | -101     | 14              | -12.0         | -12.0  | 83  | -101 | 4  | -54  |
+    | -85         | -101     | 17              | -25.0         | -25.0  | 83  | -101 | 5  | -31  |
+    | -85         | -12      | 10              | -32.75        | -34.0  | 83  | -85  | 3  | 13   |
+    | -85         | -25      | 3               | -56.0         | -56.0  | -25 | -85  | 1  | -5   |
+    | -85         | -31      | 18              | -29.75        | -28.0  | 83  | -101 | 5  | 36   |
+    | -85         | -38      | 16              | -25.0         | -25.0  | 83  | -101 | 4  | 65   |
+    | -85         | -43      | 7               | -43.0         | -43.0  | 83  | -85  | 2  | 45   |
+    | -85         | -48      | 6               | -35.75        | -36.5  | 83  | -85  | 2  | -43  |
+    | -85         | -5       | 4               | -37.75        | -40.5  | -5  | -85  | 1  | 83   |
+    | -85         | -54      | 15              | -17.0         | -18.5  | 83  | -101 | 4  | -38  |
+    | -85         | -56      | 2               | -70.5         | -70.5  | -56 | -85  | 1  | -25  |
+    | -85         | -72      | 9               | -43.0         | -43.0  | 83  | -85  | 3  | -12  |
+    | -85         | -85      | 1               | -85.0         | -85.0  | -85 | -85  | 1  | -56  |
+    | -85         | 13       | 11              | -17.0         | -18.5  | 83  | -85  | 3  | 14   |
+    | -85         | 13       | 11              | -25.0         | -25.0  | 83  | -85  | 3  | 13   |
+    | -85         | 14       | 12              | -12.0         | -12.0  | 83  | -85  | 3  | 17   |
+    | -85         | 17       | 13              | -11.25        | -8.5   | 83  | -85  | 4  | -101 |
+    | -85         | 45       | 8               | -34.5         | -34.0  | 83  | -85  | 3  | -72  |
+    | -85         | 65       | 17              | -17.0         | -18.5  | 83  | -101 | 5  | -101 |
+    | -85         | 83       | 5               | -25.0         | -25.0  | 83  | -85  | 2  | -48  |
     +-------------+----------+-----------------+---------------+--------+-----+------+----+------+
     "
     );
@@ -1305,6 +1324,69 @@ async fn window_aggregates_with_filter() -> Result<()> {
     +---------+---------+---------+---------+---------+----+-----+
     "
     );
+
+    Ok(())
+}
+
+// Test issue: https://github.com/apache/datafusion/issues/24884
+//
+// When the physical optimizer reverses a window expression to avoid an extra
+// sort, the reversed expression must keep its output field name. Otherwise the
+// window exec's schema changes while the parent projection still references the
+// old column name, and planning fails.
+//
+// Note this only asserts on planning: executing the plan currently hits a
+// separate gap (missing `retract_batch` on the reversed sliding frame), tracked
+// by https://github.com/apache/datafusion/issues/24885. Once that is fixed, this
+// test can be extended to collect results.
+#[tokio::test]
+async fn window_reversal_preserves_output_field_names() -> Result<()> {
+    fn last_value_over(ascending: bool) -> Expr {
+        Expr::from(WindowFunction::new(
+            datafusion_functions_aggregate::first_last::last_value_udaf(),
+            vec![col("v")],
+        ))
+        .order_by(vec![col("t").sort(ascending, false)])
+        .build()
+        .unwrap()
+    }
+
+    // `t` must be non-nullable for the ordering equivalence that makes the
+    // optimizer reverse the second window instead of adding a second sort.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("t", DataType::Int64, false),
+        Field::new("v", DataType::Int64, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2])),
+            Arc::new(Int64Array::from(vec![None, Some(10)])),
+        ],
+    )?;
+
+    let ctx = SessionContext::new();
+    let df = ctx
+        .read_batch(batch)?
+        .with_column("asc_win", last_value_over(true))?
+        .with_column("desc_win", last_value_over(false))?;
+
+    let logical_schema = df.schema().clone();
+    // Planning used to fail here with an internal error from `EnsureRequirements`.
+    let physical_plan = df.create_physical_plan().await?;
+
+    let physical_names = physical_plan
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.name().clone())
+        .collect::<Vec<_>>();
+    let logical_names = logical_schema
+        .fields()
+        .iter()
+        .map(|f| f.name().clone())
+        .collect::<Vec<_>>();
+    assert_eq!(physical_names, logical_names);
 
     Ok(())
 }
@@ -1491,6 +1573,75 @@ async fn join() -> Result<()> {
     assert_eq!(100, left_rows.iter().map(|x| x.num_rows()).sum::<usize>());
     assert_eq!(100, right_rows.iter().map(|x| x.num_rows()).sum::<usize>());
     assert_eq!(2008, join_rows.iter().map(|x| x.num_rows()).sum::<usize>());
+    Ok(())
+}
+
+#[tokio::test]
+async fn join_asof() -> Result<()> {
+    let ctx = SessionContext::new();
+    let left = ctx
+        .read_batch(record_batch!(
+            ("symbol", Utf8, ["A", "A", "B"]),
+            ("ts", Int64, [1, 4, 2]),
+            ("trade_id", Int32, [1, 2, 3])
+        )?)?
+        .alias("trades")?;
+    let right = ctx
+        .read_batch(record_batch!(
+            ("symbol", Utf8, ["A", "A", "B"]),
+            ("ts", Int64, [2, 4, 1]),
+            ("price", Int32, [20, 40, 101])
+        )?)?
+        .alias("prices")?;
+
+    let results = left
+        .clone()
+        .join_asof(
+            right.clone(),
+            Some(col("trades.symbol").eq(col("prices.symbol"))),
+            col("trades.ts").gt_eq(col("prices.ts")),
+        )?
+        .select(vec![col("trade_id"), col("price")])?
+        .sort(vec![col("trade_id").sort(true, true)])?
+        .collect()
+        .await?;
+
+    assert_batches_eq!(
+        [
+            "+----------+-------+",
+            "| trade_id | price |",
+            "+----------+-------+",
+            "| 1        |       |",
+            "| 2        | 40    |",
+            "| 3        | 101   |",
+            "+----------+-------+",
+        ],
+        &results
+    );
+
+    let results = left
+        .join_asof_using(
+            right,
+            vec![datafusion_common::Column::from_name("symbol")],
+            col("trades.ts").gt_eq(col("prices.ts")),
+        )?
+        .select(vec![col("symbol"), col("trade_id"), col("price")])?
+        .sort(vec![col("trade_id").sort(true, true)])?
+        .collect()
+        .await?;
+
+    assert_batches_eq!(
+        [
+            "+--------+----------+-------+",
+            "| symbol | trade_id | price |",
+            "+--------+----------+-------+",
+            "| A      | 1        |       |",
+            "| A      | 2        | 40    |",
+            "| B      | 3        | 101   |",
+            "+--------+----------+-------+",
+        ],
+        &results
+    );
     Ok(())
 }
 
@@ -1939,6 +2090,44 @@ async fn test_window_function_with_column() -> Result<()> {
     | d  | 5  | -40 | -35 | 2 |
     +----+----+-----+-----+---+
     "
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn with_column_to_json() -> Result<()> {
+    let df = test_table()
+        .await?
+        .select_columns(&["c1", "c2", "c3"])?
+        .filter(col("c2").eq(lit(3)).and(col("c1").eq(lit("a"))))?
+        .with_column(
+            "json",
+            to_json(named_struct(vec![
+                lit("c1"),
+                col("c1"),
+                lit("c3"),
+                col("c3"),
+            ])),
+        )?;
+
+    let json_field = df.schema().field_with_unqualified_name("json")?;
+    assert_eq!(json_field.data_type(), &DataType::Utf8);
+
+    assert_snapshot!(
+        batches_to_sort_string(&df.collect().await?),
+        @r#"
+    +----+----+-----+---------------------+
+    | c1 | c2 | c3  | json                |
+    +----+----+-----+---------------------+
+    | a  | 3  | -12 | {"c1":"a","c3":-12} |
+    | a  | 3  | -72 | {"c1":"a","c3":-72} |
+    | a  | 3  | 13  | {"c1":"a","c3":13}  |
+    | a  | 3  | 13  | {"c1":"a","c3":13}  |
+    | a  | 3  | 14  | {"c1":"a","c3":14}  |
+    | a  | 3  | 17  | {"c1":"a","c3":17}  |
+    +----+----+-----+---------------------+
+    "#
     );
 
     Ok(())
@@ -2459,9 +2648,8 @@ async fn cache_producer_test() -> Result<()> {
         @r"
     CacheNode
       Projection: aggregate_test_100.c2, aggregate_test_100.c3, CAST(CAST(aggregate_test_100.c2 AS Int64) + CAST(aggregate_test_100.c3 AS Int64) AS Int64) AS sum
-        Projection: aggregate_test_100.c2, aggregate_test_100.c3
-          Limit: skip=0, fetch=1
-            TableScan: aggregate_test_100, fetch=1
+        Limit: skip=0, fetch=1
+          TableScan: aggregate_test_100 projection=[c2, c3], fetch=1
     "
     );
     Ok(())
@@ -2896,7 +3084,7 @@ async fn write_json_with_order() -> Result<()> {
     ctx.register_json(
         "data",
         test_path.to_str().unwrap(),
-        NdJsonReadOptions::default().schema(&schema),
+        JsonReadOptions::default().schema(&schema),
     )
     .await?;
 
@@ -3002,44 +3190,42 @@ async fn test_count_wildcard_on_sort() -> Result<()> {
     assert_snapshot!(
         pretty_format_batches(&sql_results).unwrap(),
         @r"
-    +---------------+------------------------------------------------------------------------------------------------------------+
-    | plan_type     | plan                                                                                                       |
-    +---------------+------------------------------------------------------------------------------------------------------------+
-    | logical_plan  | Projection: t1.b, count(*)                                                                                 |
-    |               |   Sort: count(Int64(1)) AS count(*) AS count(*) ASC NULLS LAST                                             |
-    |               |     Projection: t1.b, count(Int64(1)) AS count(*), count(Int64(1))                                         |
-    |               |       Aggregate: groupBy=[[t1.b]], aggr=[[count(Int64(1))]]                                                |
-    |               |         TableScan: t1 projection=[b]                                                                       |
-    | physical_plan | ProjectionExec: expr=[b@0 as b, count(*)@1 as count(*)]                                                    |
-    |               |   SortPreservingMergeExec: [count(Int64(1))@2 ASC NULLS LAST]                                              |
-    |               |     SortExec: expr=[count(*)@1 ASC NULLS LAST], preserve_partitioning=[true]                               |
-    |               |       ProjectionExec: expr=[b@0 as b, count(Int64(1))@1 as count(*), count(Int64(1))@1 as count(Int64(1))] |
-    |               |         AggregateExec: mode=FinalPartitioned, gby=[b@0 as b], aggr=[count(Int64(1))]                       |
-    |               |           RepartitionExec: partitioning=Hash([b@0], 4), input_partitions=1                                 |
-    |               |             AggregateExec: mode=Partial, gby=[b@0 as b], aggr=[count(Int64(1))]                            |
-    |               |               DataSourceExec: partitions=1, partition_sizes=[1]                                            |
-    |               |                                                                                                            |
-    +---------------+------------------------------------------------------------------------------------------------------------+
+    +---------------+-------------------------------------------------------------------------------------+
+    | plan_type     | plan                                                                                |
+    +---------------+-------------------------------------------------------------------------------------+
+    | logical_plan  | Sort: count(*) ASC NULLS LAST                                                       |
+    |               |   Projection: t1.b, count(Int64(1)) AS count(*)                                     |
+    |               |     Aggregate: groupBy=[[t1.b]], aggr=[[count(Int64(1))]]                           |
+    |               |       TableScan: t1 projection=[b]                                                  |
+    | physical_plan | SortPreservingMergeExec: [count(*)@1 ASC NULLS LAST]                                |
+    |               |   ProjectionExec: expr=[b@0 as b, count(Int64(1))@1 as count(*)]                    |
+    |               |     SortExec: expr=[count(Int64(1))@1 ASC NULLS LAST], preserve_partitioning=[true] |
+    |               |       AggregateExec: mode=FinalPartitioned, gby=[b@0 as b], aggr=[count(Int64(1))]  |
+    |               |         RepartitionExec: partitioning=Hash([b@0], 4), input_partitions=1            |
+    |               |           AggregateExec: mode=Partial, gby=[b@0 as b], aggr=[count(Int64(1))]       |
+    |               |             DataSourceExec: partitions=1, partition_sizes=[1]                       |
+    |               |                                                                                     |
+    +---------------+-------------------------------------------------------------------------------------+
     "
     );
 
     assert_snapshot!(
         pretty_format_batches(&df_results).unwrap(),
         @r"
-    +---------------+----------------------------------------------------------------------------+
-    | plan_type     | plan                                                                       |
-    +---------------+----------------------------------------------------------------------------+
-    | logical_plan  | Sort: count(*) ASC NULLS LAST                                              |
-    |               |   Aggregate: groupBy=[[t1.b]], aggr=[[count(Int64(1)) AS count(*)]]        |
-    |               |     TableScan: t1 projection=[b]                                           |
-    | physical_plan | SortPreservingMergeExec: [count(*)@1 ASC NULLS LAST]                       |
-    |               |   SortExec: expr=[count(*)@1 ASC NULLS LAST], preserve_partitioning=[true] |
-    |               |     AggregateExec: mode=FinalPartitioned, gby=[b@0 as b], aggr=[count(*)]  |
-    |               |       RepartitionExec: partitioning=Hash([b@0], 4), input_partitions=1     |
-    |               |         AggregateExec: mode=Partial, gby=[b@0 as b], aggr=[count(*)]       |
-    |               |           DataSourceExec: partitions=1, partition_sizes=[1]                |
-    |               |                                                                            |
-    +---------------+----------------------------------------------------------------------------+
+    +---------------+---------------------------------------------------------------------------------------+
+    | plan_type     | plan                                                                                  |
+    +---------------+---------------------------------------------------------------------------------------+
+    | logical_plan  | Sort: count(*) AS count(*) ASC NULLS LAST                                             |
+    |               |   Aggregate: groupBy=[[t1.b]], aggr=[[count(Int64(1)) AS count(*)]]                   |
+    |               |     TableScan: t1 projection=[b]                                                      |
+    | physical_plan | SortPreservingMergeExec: [count(*)@1 ASC NULLS LAST]                                  |
+    |               |   SortExec: expr=[count(*)@1 ASC NULLS LAST], preserve_partitioning=[true]            |
+    |               |     AggregateExec: mode=FinalPartitioned, gby=[b@0 as b], aggr=[count(1) as count(*)] |
+    |               |       RepartitionExec: partitioning=Hash([b@0], 4), input_partitions=1                |
+    |               |         AggregateExec: mode=Partial, gby=[b@0 as b], aggr=[count(1) as count(*)]      |
+    |               |           DataSourceExec: partitions=1, partition_sizes=[1]                           |
+    |               |                                                                                       |
+    +---------------+---------------------------------------------------------------------------------------+
     "
     );
     Ok(())
@@ -3266,13 +3452,13 @@ async fn union_with_mix_of_presorted_and_explicitly_resorted_inputs_with_reparti
     assert_snapshot!(
         union_with_mix_of_presorted_and_explicitly_resorted_inputs_impl(false).await?,
         @r"
-    AggregateExec: mode=Final, gby=[id@0 as id], aggr=[], ordering_mode=Sorted
+    AggregateExec: mode=Final, gby=[id@0 as id], aggr=[], group_clustering_mode=Full
       SortPreservingMergeExec: [id@0 ASC NULLS LAST]
-        AggregateExec: mode=Partial, gby=[id@0 as id], aggr=[], ordering_mode=Sorted
+        AggregateExec: mode=Partial, gby=[id@0 as id], aggr=[], group_clustering_mode=Full
           UnionExec
             DataSourceExec: file_groups={1 group: [[{testdata}/alltypes_tiny_pages.parquet]]}, projection=[id], output_ordering=[id@0 ASC NULLS LAST], file_type=parquet
             SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
-              DataSourceExec: file_groups={1 group: [[{testdata}/alltypes_tiny_pages.parquet]]}, projection=[id], file_type=parquet
+              DataSourceExec: file_groups={1 group: [[{testdata}/alltypes_tiny_pages.parquet]]}, projection=[id], file_type=parquet, sort_order_for_reorder=[id@0 ASC NULLS LAST]
     ");
     Ok(())
 }
@@ -3284,18 +3470,22 @@ async fn union_with_mix_of_presorted_and_explicitly_resorted_inputs_with_reparti
     assert_snapshot!(
         union_with_mix_of_presorted_and_explicitly_resorted_inputs_impl(true).await?,
         @r"
-    AggregateExec: mode=Final, gby=[id@0 as id], aggr=[], ordering_mode=Sorted
+    AggregateExec: mode=Final, gby=[id@0 as id], aggr=[], group_clustering_mode=Full
       SortPreservingMergeExec: [id@0 ASC NULLS LAST]
-        AggregateExec: mode=Partial, gby=[id@0 as id], aggr=[], ordering_mode=Sorted
+        AggregateExec: mode=Partial, gby=[id@0 as id], aggr=[], group_clustering_mode=Full
           UnionExec
             DataSourceExec: file_groups={1 group: [[{testdata}/alltypes_tiny_pages.parquet]]}, projection=[id], output_ordering=[id@0 ASC NULLS LAST], file_type=parquet
             SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
-              DataSourceExec: file_groups={1 group: [[{testdata}/alltypes_tiny_pages.parquet]]}, projection=[id], file_type=parquet
+              DataSourceExec: file_groups={1 group: [[{testdata}/alltypes_tiny_pages.parquet]]}, projection=[id], file_type=parquet, sort_order_for_reorder=[id@0 ASC NULLS LAST]
     ");
 
     Ok(())
 }
 
+#[expect(
+    clippy::literal_string_with_formatting_args,
+    reason = "The `{testdata}` placeholder is substituted with `str::replace`"
+)]
 async fn union_with_mix_of_presorted_and_explicitly_resorted_inputs_impl(
     repartition_sorts: bool,
 ) -> Result<String> {
@@ -3348,7 +3538,11 @@ async fn union_with_mix_of_presorted_and_explicitly_resorted_inputs_impl(
 
     // To be able to remove user specific paths from the plan, for stable assertions
     let testdata_clean = Path::new(&testdata).canonicalize()?.display().to_string();
-    let testdata_clean = testdata_clean.strip_prefix("/").unwrap_or(&testdata_clean);
+    let testdata_clean = testdata_clean.replace('\\', "/");
+    let testdata_clean = testdata_clean
+        .strip_prefix("//?/")
+        .or_else(|| testdata_clean.strip_prefix("/"))
+        .unwrap_or(&testdata_clean);
 
     // Use displayable() rather than explain().collect() to avoid table formatting issues. We need
     // to replace machine-specific paths with variable lengths, which breaks table alignment and
@@ -3432,31 +3626,30 @@ async fn test_count_wildcard_on_where_scalar_subquery() -> Result<()> {
     assert_snapshot!(
         pretty_format_batches(&sql_results).unwrap(),
         @r"
-    +---------------+----------------------------------------------------------------------------------------------------------------------------+
-    | plan_type     | plan                                                                                                                       |
-    +---------------+----------------------------------------------------------------------------------------------------------------------------+
-    | logical_plan  | Projection: t1.a, t1.b                                                                                                     |
-    |               |   Filter: CASE WHEN __scalar_sq_1.__always_true IS NULL THEN Int64(0) ELSE __scalar_sq_1.count(*) END > Int64(0)           |
-    |               |     Projection: t1.a, t1.b, __scalar_sq_1.count(*), __scalar_sq_1.__always_true                                            |
-    |               |       Left Join: t1.a = __scalar_sq_1.a                                                                                    |
-    |               |         TableScan: t1 projection=[a, b]                                                                                    |
-    |               |         SubqueryAlias: __scalar_sq_1                                                                                       |
-    |               |           Projection: count(Int64(1)) AS count(*), t2.a, Boolean(true) AS __always_true                                    |
-    |               |             Aggregate: groupBy=[[t2.a]], aggr=[[count(Int64(1))]]                                                          |
-    |               |               TableScan: t2 projection=[a]                                                                                 |
-    | physical_plan | FilterExec: CASE WHEN __always_true@3 IS NULL THEN 0 ELSE count(*)@2 END > 0, projection=[a@0, b@1]                        |
-    |               |   RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1                                                     |
-    |               |     ProjectionExec: expr=[a@2 as a, b@3 as b, count(*)@0 as count(*), __always_true@1 as __always_true]                    |
-    |               |       HashJoinExec: mode=CollectLeft, join_type=Right, on=[(a@1, a@0)], projection=[count(*)@0, __always_true@2, a@3, b@4] |
-    |               |         CoalescePartitionsExec                                                                                             |
-    |               |           ProjectionExec: expr=[count(Int64(1))@1 as count(*), a@0 as a, true as __always_true]                            |
-    |               |             AggregateExec: mode=FinalPartitioned, gby=[a@0 as a], aggr=[count(Int64(1))]                                   |
-    |               |               RepartitionExec: partitioning=Hash([a@0], 4), input_partitions=1                                             |
-    |               |                 AggregateExec: mode=Partial, gby=[a@0 as a], aggr=[count(Int64(1))]                                        |
-    |               |                   DataSourceExec: partitions=1, partition_sizes=[1]                                                        |
-    |               |         DataSourceExec: partitions=1, partition_sizes=[1]                                                                  |
-    |               |                                                                                                                            |
-    +---------------+----------------------------------------------------------------------------------------------------------------------------+
+    +---------------+--------------------------------------------------------------------------------------------------------------------------+
+    | plan_type     | plan                                                                                                                     |
+    +---------------+--------------------------------------------------------------------------------------------------------------------------+
+    | logical_plan  | Projection: t1.a, t1.b                                                                                                   |
+    |               |   Filter: CASE WHEN __scalar_sq_1.__always_true IS NULL THEN Int64(0) ELSE __scalar_sq_1.count(*) END > Int64(0)         |
+    |               |     Projection: t1.a, t1.b, __scalar_sq_1.count(*), __scalar_sq_1.__always_true                                          |
+    |               |       Left Join: t1.a = __scalar_sq_1.a                                                                                  |
+    |               |         TableScan: t1 projection=[a, b]                                                                                  |
+    |               |         SubqueryAlias: __scalar_sq_1                                                                                     |
+    |               |           Projection: count(Int64(1)) AS count(*), t2.a, Boolean(true) AS __always_true                                  |
+    |               |             Aggregate: groupBy=[[t2.a]], aggr=[[count(Int64(1))]]                                                        |
+    |               |               TableScan: t2 projection=[a]                                                                               |
+    | physical_plan | FilterExec: CASE WHEN __always_true@3 IS NULL THEN 0 ELSE count(*)@2 END > 0, projection=[a@0, b@1]                      |
+    |               |   RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1                                                   |
+    |               |     HashJoinExec: mode=CollectLeft, join_type=Right, on=[(a@1, a@0)], projection=[a@3, b@4, count(*)@0, __always_true@2] |
+    |               |       CoalescePartitionsExec                                                                                             |
+    |               |         ProjectionExec: expr=[count(Int64(1))@1 as count(*), a@0 as a, true as __always_true]                            |
+    |               |           AggregateExec: mode=FinalPartitioned, gby=[a@0 as a], aggr=[count(Int64(1))]                                   |
+    |               |             RepartitionExec: partitioning=Hash([a@0], 4), input_partitions=1                                             |
+    |               |               AggregateExec: mode=Partial, gby=[a@0 as a], aggr=[count(Int64(1))]                                        |
+    |               |                 DataSourceExec: partitions=1, partition_sizes=[1]                                                        |
+    |               |       DataSourceExec: partitions=1, partition_sizes=[1]                                                                  |
+    |               |                                                                                                                          |
+    +---------------+--------------------------------------------------------------------------------------------------------------------------+
     "
     );
 
@@ -3488,31 +3681,30 @@ async fn test_count_wildcard_on_where_scalar_subquery() -> Result<()> {
     assert_snapshot!(
         pretty_format_batches(&df_results).unwrap(),
         @r"
-    +---------------+----------------------------------------------------------------------------------------------------------------------------+
-    | plan_type     | plan                                                                                                                       |
-    +---------------+----------------------------------------------------------------------------------------------------------------------------+
-    | logical_plan  | Projection: t1.a, t1.b                                                                                                     |
-    |               |   Filter: CASE WHEN __scalar_sq_1.__always_true IS NULL THEN Int64(0) ELSE __scalar_sq_1.count(*) END > Int64(0)           |
-    |               |     Projection: t1.a, t1.b, __scalar_sq_1.count(*), __scalar_sq_1.__always_true                                            |
-    |               |       Left Join: t1.a = __scalar_sq_1.a                                                                                    |
-    |               |         TableScan: t1 projection=[a, b]                                                                                    |
-    |               |         SubqueryAlias: __scalar_sq_1                                                                                       |
-    |               |           Projection: count(*), t2.a, Boolean(true) AS __always_true                                                       |
-    |               |             Aggregate: groupBy=[[t2.a]], aggr=[[count(Int64(1)) AS count(*)]]                                              |
-    |               |               TableScan: t2 projection=[a]                                                                                 |
-    | physical_plan | FilterExec: CASE WHEN __always_true@3 IS NULL THEN 0 ELSE count(*)@2 END > 0, projection=[a@0, b@1]                        |
-    |               |   RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1                                                     |
-    |               |     ProjectionExec: expr=[a@2 as a, b@3 as b, count(*)@0 as count(*), __always_true@1 as __always_true]                    |
-    |               |       HashJoinExec: mode=CollectLeft, join_type=Right, on=[(a@1, a@0)], projection=[count(*)@0, __always_true@2, a@3, b@4] |
-    |               |         CoalescePartitionsExec                                                                                             |
-    |               |           ProjectionExec: expr=[count(*)@1 as count(*), a@0 as a, true as __always_true]                                   |
-    |               |             AggregateExec: mode=FinalPartitioned, gby=[a@0 as a], aggr=[count(*)]                                          |
-    |               |               RepartitionExec: partitioning=Hash([a@0], 4), input_partitions=1                                             |
-    |               |                 AggregateExec: mode=Partial, gby=[a@0 as a], aggr=[count(*)]                                               |
-    |               |                   DataSourceExec: partitions=1, partition_sizes=[1]                                                        |
-    |               |         DataSourceExec: partitions=1, partition_sizes=[1]                                                                  |
-    |               |                                                                                                                            |
-    +---------------+----------------------------------------------------------------------------------------------------------------------------+
+    +---------------+--------------------------------------------------------------------------------------------------------------------------+
+    | plan_type     | plan                                                                                                                     |
+    +---------------+--------------------------------------------------------------------------------------------------------------------------+
+    | logical_plan  | Projection: t1.a, t1.b                                                                                                   |
+    |               |   Filter: CASE WHEN __scalar_sq_1.__always_true IS NULL THEN Int64(0) ELSE __scalar_sq_1.count(*) END > Int64(0)         |
+    |               |     Projection: t1.a, t1.b, __scalar_sq_1.count(*), __scalar_sq_1.__always_true                                          |
+    |               |       Left Join: t1.a = __scalar_sq_1.a                                                                                  |
+    |               |         TableScan: t1 projection=[a, b]                                                                                  |
+    |               |         SubqueryAlias: __scalar_sq_1                                                                                     |
+    |               |           Projection: count(*), t2.a, Boolean(true) AS __always_true                                                     |
+    |               |             Aggregate: groupBy=[[t2.a]], aggr=[[count(Int64(1)) AS count(*)]]                                            |
+    |               |               TableScan: t2 projection=[a]                                                                               |
+    | physical_plan | FilterExec: CASE WHEN __always_true@3 IS NULL THEN 0 ELSE count(*)@2 END > 0, projection=[a@0, b@1]                      |
+    |               |   RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1                                                   |
+    |               |     HashJoinExec: mode=CollectLeft, join_type=Right, on=[(a@1, a@0)], projection=[a@3, b@4, count(*)@0, __always_true@2] |
+    |               |       CoalescePartitionsExec                                                                                             |
+    |               |         ProjectionExec: expr=[count(*)@1 as count(*), a@0 as a, true as __always_true]                                   |
+    |               |           AggregateExec: mode=FinalPartitioned, gby=[a@0 as a], aggr=[count(1) as count(*)]                              |
+    |               |             RepartitionExec: partitioning=Hash([a@0], 4), input_partitions=1                                             |
+    |               |               AggregateExec: mode=Partial, gby=[a@0 as a], aggr=[count(1) as count(*)]                                   |
+    |               |                 DataSourceExec: partitions=1, partition_sizes=[1]                                                        |
+    |               |       DataSourceExec: partitions=1, partition_sizes=[1]                                                                  |
+    |               |                                                                                                                          |
+    +---------------+--------------------------------------------------------------------------------------------------------------------------+
     "
     );
 
@@ -4321,6 +4513,210 @@ async fn unnest_dict_encoded_columns() -> Result<()> {
     Ok(())
 }
 
+#[rstest]
+#[case::list(DataType::List)]
+#[case::large_list(DataType::LargeList)]
+#[case::fixed_size_list(|field| DataType::FixedSizeList(field, 2))]
+#[case::list_view(DataType::ListView)]
+#[case::large_list_view(DataType::LargeListView)]
+#[tokio::test]
+async fn unnest_list_item_metadata(
+    #[case] list_type: fn(Arc<Field>) -> DataType,
+) -> Result<()> {
+    use arrow::array::BinaryArray;
+    use arrow::buffer::OffsetBuffer;
+    use arrow::compute::cast;
+    use datafusion_common::RecursionUnnestOption;
+
+    let item = Arc::new(Field::new("wkb", DataType::Binary, false).with_metadata(
+        HashMap::from([
+            ("ARROW:extension:name".into(), "geoarrow.wkb".into()),
+            (
+                "ARROW:extension:metadata".into(),
+                r#"{"crs":"EPSG:4326"}"#.into(),
+            ),
+            ("custom".into(), "item".into()),
+        ]),
+    ));
+    let values: ArrayRef =
+        Arc::new(BinaryArray::from_iter_values([b"a", b"b", b"c", b"d"]));
+    let lists = ListArray::new(
+        Arc::clone(&item),
+        OffsetBuffer::new(vec![0, 2, 4].into()),
+        Arc::clone(&values),
+        None,
+    );
+    let lists = cast(&lists, &list_type(Arc::clone(&item)))?;
+    let nested_item = Arc::new(
+        Field::new("lists", lists.data_type().clone(), false)
+            .with_metadata(HashMap::from([("custom".into(), "nested item".into())])),
+    );
+    let nested = ListArray::new(
+        Arc::clone(&nested_item),
+        OffsetBuffer::new(vec![0, 2].into()),
+        Arc::clone(&lists),
+        None,
+    );
+    let nested = cast(&nested, &list_type(Arc::clone(&nested_item)))?;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("input", nested.data_type().clone(), false)
+            .with_metadata(HashMap::from([("custom".into(), "container".into())])),
+    ]));
+    let ctx = SessionContext::new();
+    let batch = RecordBatch::try_new(schema, vec![nested])?;
+    ctx.register_batch("t", batch.clone())?;
+    let df = ctx.read_batch(batch)?;
+
+    // Each recursion depth must use that element's metadata, rather than the
+    // outer list's metadata. Renaming the result must retain it as well.
+    for (depth, field, expected_values) in
+        [(1, &nested_item, &lists), (2, &item, &values)]
+    {
+        let options = UnnestOptions::new().with_recursions(RecursionUnnestOption {
+            input_column: "input".into(),
+            output_column: "expanded".into(),
+            depth,
+        });
+        let unnested = df
+            .clone()
+            .unnest_columns_with_options(&["input"], options)?
+            .select(vec![col("expanded").alias("output")])?;
+        let expected_field = field
+            .as_ref()
+            .clone()
+            .with_name("output")
+            .with_nullable(true);
+        let sql = if depth == 1 {
+            "SELECT unnest(input) AS output FROM t"
+        } else {
+            "SELECT unnest(unnest(input)) AS output FROM t"
+        };
+        for unnested in [unnested, ctx.sql(sql).await?] {
+            assert_eq!(unnested.schema().field(0).as_ref(), &expected_field);
+            let batches = unnested.collect().await?;
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].schema().field(0), &expected_field);
+            assert_eq!(batches[0].column(0), expected_values);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unnest_list_item_metadata_in_udf() -> Result<()> {
+    use arrow::buffer::OffsetBuffer;
+    use datafusion_expr::{
+        ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature,
+    };
+
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct RequireItemMetadata(Signature);
+
+    impl ScalarUDFImpl for RequireItemMetadata {
+        fn name(&self) -> &str {
+            "require_item_metadata"
+        }
+
+        fn signature(&self) -> &Signature {
+            &self.0
+        }
+
+        fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+            Ok(arg_types[0].clone())
+        }
+
+        fn return_field_from_args(&self, args: ReturnFieldArgs) -> Result<Arc<Field>> {
+            let field = &args.arg_fields[0];
+            if field.metadata().get("custom").map(String::as_str) != Some("item") {
+                return datafusion_common::plan_err!("Missing item metadata");
+            }
+            Ok(Arc::clone(field))
+        }
+
+        fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            Ok(args.args[0].clone())
+        }
+    }
+
+    let item = Arc::new(
+        Field::new("item", DataType::Int32, false)
+            .with_metadata(HashMap::from([("custom".into(), "item".into())])),
+    );
+    let values: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
+    let list = ListArray::new(
+        Arc::clone(&item),
+        OffsetBuffer::new(vec![0, 2].into()),
+        Arc::clone(&values),
+        None,
+    );
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "input",
+        list.data_type().clone(),
+        false,
+    )]));
+    let ctx = SessionContext::new();
+    ctx.register_batch("t", RecordBatch::try_new(schema, vec![Arc::new(list)])?)?;
+    ctx.register_udf(ScalarUDF::from(RequireItemMetadata(Signature::any(
+        1,
+        Volatility::Immutable,
+    ))));
+    let expected_field = item
+        .as_ref()
+        .clone()
+        .with_name("output")
+        .with_nullable(true);
+
+    // A UDF can inspect argument metadata before SQL rewrites UNNEST into a plan.
+    for sql in [
+        "SELECT require_item_metadata(unnest(input)) AS output FROM t",
+        "SELECT require_item_metadata(output) AS output \
+         FROM (SELECT unnest(input) AS output FROM t)",
+    ] {
+        let df = ctx.sql(sql).await?;
+        assert_eq!(df.schema().field(0).as_ref(), &expected_field);
+        let batches = df.collect().await?;
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].schema().field(0), &expected_field);
+        assert_eq!(batches[0].column(0), &values);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unnest_list_item_metadata_with_nulls() -> Result<()> {
+    let item = Arc::new(
+        Field::new("item", DataType::Int32, false)
+            .with_metadata(HashMap::from([("custom".into(), "item".into())])),
+    );
+    let mut builder = ListBuilder::new(Int32Builder::new()).with_field(Arc::clone(&item));
+    builder.values().append_slice(&[1, 2]);
+    builder.append(true);
+    builder.append(true); // Empty list
+    builder.append(false); // NULL list
+    let list = builder.finish();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "input",
+        list.data_type().clone(),
+        true,
+    )]));
+    let ctx = SessionContext::new();
+    let options = UnnestOptions::new()
+        .with_null_handling(datafusion_common::NullHandling::PreserveAndExpandEmpty);
+    let df = ctx
+        .read_batch(RecordBatch::try_new(schema, vec![Arc::new(list)])?)?
+        .unnest_columns_with_options(&["input"], options)?;
+    let expected_field = item.as_ref().clone().with_name("input").with_nullable(true);
+    assert_eq!(df.schema().field(0).as_ref(), &expected_field);
+    let batches = df.collect().await?;
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].schema().field(0), &expected_field);
+    assert_eq!(
+        batches[0].column(0).as_ref(),
+        &Int32Array::from(vec![Some(1), Some(2), None, None]) as &dyn Array
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn unnest_column_nulls() -> Result<()> {
     let df = table_with_lists_and_nulls().await?;
@@ -4363,6 +4759,7 @@ async fn unnest_column_nulls() -> Result<()> {
 
     let options = UnnestOptions::new().with_preserve_nulls(false);
     let results = df
+        .clone()
         .unnest_columns_with_options(&["list"], options)?
         .collect()
         .await?;
@@ -4376,6 +4773,156 @@ async fn unnest_column_nulls() -> Result<()> {
     | 2    | A  |
     | 3    | D  |
     +------+----+
+    "
+    );
+
+    // Outer-unnest semantics: NULL and empty lists both produce a single
+    // output row containing NULL.
+    let options = UnnestOptions::new()
+        .with_null_handling(datafusion_common::NullHandling::PreserveAndExpandEmpty);
+    let results = df
+        .unnest_columns_with_options(&["list"], options)?
+        .collect()
+        .await?;
+    assert_snapshot!(
+       batches_to_string(&results),
+        @r"
+    +------+----+
+    | list | id |
+    +------+----+
+    | 1    | A  |
+    | 2    | A  |
+    |      | B  |
+    |      | C  |
+    | 3    | D  |
+    +------+----+
+    "
+    );
+
+    Ok(())
+}
+
+/// Outer-unnest on a list-of-struct column. Verifies that
+/// (a) struct elements unnest into flattened sub-columns and
+/// (b) NULL and empty lists both still produce a single output row whose
+///     struct sub-columns are all NULL.
+#[tokio::test]
+async fn unnest_outer_list_of_struct() -> Result<()> {
+    use arrow::array::{Int32Array, StructArray};
+
+    // Per-row sub-list lengths: 2, 1, 0 (empty), 0 (null)
+    let names = StringArray::from(vec!["alice", "bob", "carol"]);
+    let ages = Int32Array::from(vec![30, 40, 50]);
+    let struct_values = StructArray::from(vec![
+        (
+            Arc::new(Field::new("name", DataType::Utf8, true)),
+            Arc::new(names) as ArrayRef,
+        ),
+        (
+            Arc::new(Field::new("age", DataType::Int32, true)),
+            Arc::new(ages) as ArrayRef,
+        ),
+    ]);
+    let struct_field =
+        Arc::new(Field::new("item", struct_values.data_type().clone(), true));
+    let offsets = arrow::buffer::OffsetBuffer::<i32>::from_lengths([2, 1, 0, 0]);
+    let validity = arrow::buffer::NullBuffer::from(vec![true, true, true, false]);
+    let people = ListArray::new(
+        struct_field,
+        offsets,
+        Arc::new(struct_values),
+        Some(validity),
+    );
+    let group = Int32Array::from(vec![1, 2, 3, 4]);
+
+    let batch = RecordBatch::try_from_iter(vec![
+        ("people", Arc::new(people) as ArrayRef),
+        ("group", Arc::new(group) as ArrayRef),
+    ])?;
+
+    let ctx = SessionContext::new();
+    ctx.register_batch("teams", batch)?;
+    let df = ctx.table("teams").await?;
+
+    let options = UnnestOptions::new()
+        .with_null_handling(datafusion_common::NullHandling::PreserveAndExpandEmpty);
+    let results = df
+        // Unnest the list, then expand the resulting struct rows into columns.
+        .unnest_columns_with_options(&["people"], options.clone())?
+        .unnest_columns_with_options(&["people"], options)?
+        .collect()
+        .await?;
+    assert_snapshot!(
+       batches_to_string(&results),
+        @r"
+    +-------------+------------+-------+
+    | people.name | people.age | group |
+    +-------------+------------+-------+
+    | alice       | 30         | 1     |
+    | bob         | 40         | 1     |
+    | carol       | 50         | 2     |
+    |             |            | 3     |
+    |             |            | 4     |
+    +-------------+------------+-------+
+    "
+    );
+
+    Ok(())
+}
+
+/// Outer-unnest applied to a `FixedSizeList` column. For fixed-size lists,
+/// every non-null row has the fixed length, so "empty" never occurs —
+/// `PreserveAndExpandEmpty` should behave identically to `Preserve` here.
+/// The test pins that equivalence so we notice if it ever diverges.
+#[tokio::test]
+async fn unnest_outer_fixed_size_list() -> Result<()> {
+    let batch = get_fixed_list_batch()?;
+    let ctx = SessionContext::new();
+    ctx.register_batch("shapes", batch)?;
+    let df = ctx.table("shapes").await?;
+
+    let preserve_results = df
+        .clone()
+        .unnest_columns_with_options(
+            &["tags"],
+            UnnestOptions::new().with_preserve_nulls(true),
+        )?
+        .collect()
+        .await?;
+    let outer_results = df
+        .unnest_columns_with_options(
+            &["tags"],
+            UnnestOptions::new().with_null_handling(
+                datafusion_common::NullHandling::PreserveAndExpandEmpty,
+            ),
+        )?
+        .collect()
+        .await?;
+    assert_eq!(
+        batches_to_sort_string(&preserve_results),
+        batches_to_sort_string(&outer_results),
+        "FixedSizeList has no empty case, so PreserveAndExpandEmpty must \
+         match Preserve exactly"
+    );
+
+    // And the snapshot itself, to make the expected shape explicit.
+    assert_snapshot!(
+        batches_to_sort_string(&outer_results),
+        @r"
+    +----------+-------+
+    | shape_id | tags  |
+    +----------+-------+
+    | 1        |       |
+    | 2        | tag21 |
+    | 2        | tag22 |
+    | 3        | tag31 |
+    | 3        | tag32 |
+    | 4        |       |
+    | 5        | tag51 |
+    | 5        | tag52 |
+    | 6        | tag61 |
+    | 6        | tag62 |
+    +----------+-------+
     "
     );
 
@@ -5087,6 +5634,25 @@ async fn consecutive_projection_same_schema() -> Result<()> {
     "
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn window_function_in_group_by_is_rejected() -> Result<()> {
+    // https://github.com/apache/datafusion/issues/4610
+    //
+    // The SQL planner rejects this placement itself, but the DataFrame API
+    // has no such check, so the physical planner's backstop is what reports it
+    let err = test_table()
+        .await?
+        .aggregate(vec![row_number()], vec![count(col("c1"))])?
+        .collect()
+        .await
+        .expect_err("a window function cannot be a grouping expression");
+    assert_snapshot!(
+        err.strip_backtrace(),
+        @"Error during planning: Window function 'row_number() ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING' is not supported in this position. Window functions are supported in the SELECT list, ORDER BY, DISTINCT ON and QUALIFY"
+    );
     Ok(())
 }
 
@@ -6310,7 +6876,10 @@ async fn test_alias_nested() -> Result<()> {
     let select2 = df.select(vec![col("alias1.a")]);
     assert_snapshot!(
         select2.unwrap_err().strip_backtrace(),
-        @"Schema error: No field named alias1.a. Valid fields are alias2.a, alias2.b, alias2.one."
+        @r#"
+Schema error: No field named alias1.a. Did you mean 'alias2.a'?
+Valid fields are alias2.a, alias2.b, alias2.one.
+"#
     );
     Ok(())
 }
@@ -6322,7 +6891,7 @@ async fn register_non_json_file() {
         .register_json(
             "data",
             "tests/data/test_binary.parquet",
-            NdJsonReadOptions::default(),
+            JsonReadOptions::default(),
         )
         .await;
     assert_contains!(
@@ -6464,11 +7033,8 @@ async fn test_fill_null() -> Result<()> {
 
     // Use fill_null to replace nulls on each column.
     let df_filled = df
-        .fill_null(ScalarValue::Int32(Some(0)), vec!["a".to_string()])?
-        .fill_null(
-            ScalarValue::Utf8(Some("default".to_string())),
-            vec!["b".to_string()],
-        )?;
+        .fill_null(&ScalarValue::Int32(Some(0)), &["a"])?
+        .fill_null(&ScalarValue::Utf8(Some("default".to_string())), &["b"])?;
 
     let results = df_filled.collect().await?;
     assert_snapshot!(
@@ -6494,8 +7060,7 @@ async fn test_fill_null_all_columns() -> Result<()> {
     // Use fill_null to replace nulls on all columns.
     // Only column "b" will be replaced since ScalarValue::Utf8(Some("default".to_string()))
     // can be cast to Utf8.
-    let df_filled =
-        df.fill_null(ScalarValue::Utf8(Some("default".to_string())), vec![])?;
+    let df_filled = df.fill_null(&ScalarValue::Utf8(Some("default".to_string())), &[])?;
 
     let results = df_filled.clone().collect().await?;
 
@@ -6513,7 +7078,7 @@ async fn test_fill_null_all_columns() -> Result<()> {
     );
 
     // Fill column "a" null values with a value that cannot be cast to Int32.
-    let df_filled = df_filled.fill_null(ScalarValue::Int32(Some(0)), vec![])?;
+    let df_filled = df_filled.fill_null(&ScalarValue::Int32(Some(0)), &[])?;
 
     let results = df_filled.collect().await?;
     assert_snapshot!(
@@ -6531,11 +7096,304 @@ async fn test_fill_null_all_columns() -> Result<()> {
     Ok(())
 }
 
+async fn create_nan_table() -> Result<DataFrame> {
+    // create a DataFrame with a NaN value in a float column "a" and a
+    // non-float column "b" that must stay untouched by fill_nan.
+    //    "+-----+---+",
+    //    "| a   | b |",
+    //    "+-----+---+",
+    //    "| 1.0 | 1 |",
+    //    "| NaN | 2 |",
+    //    "| 3.0 | 3 |",
+    //    "+-----+---+",
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Float64, true),
+        Field::new("b", DataType::Int32, true),
+    ]));
+    let a_values = Float64Array::from(vec![Some(1.0), Some(f64::NAN), Some(3.0)]);
+    let b_values = Int32Array::from(vec![Some(1), Some(2), Some(3)]);
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(a_values), Arc::new(b_values)],
+    )?;
+
+    let ctx = SessionContext::new();
+    let table = MemTable::try_new(schema.clone(), vec![vec![batch]])?;
+    ctx.register_table("t_nan", Arc::new(table))?;
+    let df = ctx.table("t_nan").await?;
+    Ok(df)
+}
+
+#[tokio::test]
+async fn test_fill_nan() -> Result<()> {
+    let df = create_nan_table().await?;
+
+    // Fill NaNs in the float column "a" with 0.0.
+    let df_filled = df.fill_nan(&ScalarValue::Float64(Some(0.0)), &["a"])?;
+
+    let results = df_filled.collect().await?;
+    assert_snapshot!(
+        batches_to_sort_string(&results),
+        @r"
+    +-----+---+
+    | a   | b |
+    +-----+---+
+    | 0.0 | 2 |
+    | 1.0 | 1 |
+    | 3.0 | 3 |
+    +-----+---+
+    "
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_fill_nan_all_columns() -> Result<()> {
+    let df = create_nan_table().await?;
+
+    // Fill NaNs across all columns. Only the float column "a" is affected;
+    // the non-float column "b" is left unchanged since NaN only exists for
+    // floating-point types.
+    let df_filled = df.fill_nan(&ScalarValue::Float64(Some(0.0)), &[])?;
+
+    let results = df_filled.collect().await?;
+    assert_snapshot!(
+        batches_to_sort_string(&results),
+        @r"
+    +-----+---+
+    | a   | b |
+    +-----+---+
+    | 0.0 | 2 |
+    | 1.0 | 1 |
+    | 3.0 | 3 |
+    +-----+---+
+    "
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_fill_nan_non_float_column() -> Result<()> {
+    let df = create_nan_table().await?;
+
+    // Explicitly naming a non-float column is a no-op, not an error: NaN does
+    // not exist for Int32, so column "b" (and the un-targeted "a") are unchanged.
+    let df_filled = df.fill_nan(&ScalarValue::Float64(Some(0.0)), &["b"])?;
+
+    let results = df_filled.collect().await?;
+    assert_snapshot!(
+        batches_to_sort_string(&results),
+        @r"
+    +-----+---+
+    | a   | b |
+    +-----+---+
+    | 1.0 | 1 |
+    | 3.0 | 3 |
+    | NaN | 2 |
+    +-----+---+
+    "
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_fill_nan_unknown_column() -> Result<()> {
+    let df = create_nan_table().await?;
+
+    // A column name that is not in the schema is propagated as an error.
+    let err = df
+        .fill_nan(&ScalarValue::Float64(Some(0.0)), &["does_not_exist"])
+        .unwrap_err();
+
+    assert_snapshot!(err.strip_backtrace(), @"Error during planning: Column 'does_not_exist' not found");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_fill_nan_casts_fill_value() -> Result<()> {
+    let df = create_nan_table().await?;
+
+    // Int32(0) is not the column's type (Float64) but can be cast to it, so the
+    // NaN is replaced with 0.0. Exercises the cross-type cast path — the other
+    // positive tests pass a Float64 value, which skips the actual cast.
+    let df_filled = df.fill_nan(&ScalarValue::Int32(Some(0)), &["a"])?;
+
+    let results = df_filled.collect().await?;
+    assert_snapshot!(
+        batches_to_sort_string(&results),
+        @r"
+    +-----+---+
+    | a   | b |
+    +-----+---+
+    | 0.0 | 2 |
+    | 1.0 | 1 |
+    | 3.0 | 3 |
+    +-----+---+
+    "
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_fill_nan_uncastable_value() -> Result<()> {
+    let df = create_nan_table().await?;
+
+    // The float column "a" is targeted, but "abc" cannot be cast to Float64, so
+    // the fill is skipped and column "a" keeps its original NaN value.
+    let df_filled = df.fill_nan(&ScalarValue::Utf8(Some("abc".to_string())), &["a"])?;
+
+    let results = df_filled.collect().await?;
+    assert_snapshot!(
+        batches_to_sort_string(&results),
+        @r"
+    +-----+---+
+    | a   | b |
+    +-----+---+
+    | 1.0 | 1 |
+    | 3.0 | 3 |
+    | NaN | 2 |
+    +-----+---+
+    "
+    );
+
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_fill_special_column_names(
+    #[values(false, true)] fill_nan: bool,
+    #[values("Name", "a.b")] name: &str,
+    #[values(false, true)] uncastable: bool,
+) -> Result<()> {
+    let fill = if fill_nan {
+        DataFrame::fill_nan
+    } else {
+        DataFrame::fill_null
+    };
+    let missing = if fill_nan { Some(f64::NAN) } else { None };
+    let other_name = if name == "Name" { "a.b" } else { "Name" };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(name, DataType::Float64, true),
+        Field::new(other_name, DataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Float64Array::from(vec![Some(1.0), missing, Some(3.0)])),
+            Arc::new(StringArray::from(vec![Some("a"), None, Some("c")])),
+        ],
+    )?;
+    let ctx = SessionContext::new();
+    let df = ctx.read_batch(batch.clone())?;
+    let value = if uncastable {
+        ScalarValue::from("abc")
+    } else {
+        ScalarValue::from(0.0)
+    };
+
+    let results = fill(&df, &value, &[name])?.collect().await?;
+    let expected = if uncastable {
+        // An uncastable replacement leaves the selected column unchanged.
+        batch
+    } else {
+        RecordBatch::try_new(
+            batch.schema(),
+            vec![
+                Arc::new(Float64Array::from(vec![1.0, 0.0, 3.0])),
+                Arc::clone(batch.column(1)),
+            ],
+        )?
+    };
+    // Check names and types directly without requiring unchanged nullability.
+    for result in &results {
+        let schema = result.schema();
+        assert_eq!(
+            schema
+                .fields()
+                .iter()
+                .map(|field| (field.name().as_str(), field.data_type()))
+                .collect::<Vec<_>>(),
+            vec![(name, &DataType::Float64), (other_name, &DataType::Utf8)]
+        );
+    }
+    assert_eq!(batches_to_string(&results), batches_to_string(&[expected]));
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_fill_preserves_qualified_columns(
+    #[values(false, true)] fill_nan: bool,
+) -> Result<()> {
+    let fill = if fill_nan {
+        DataFrame::fill_nan
+    } else {
+        DataFrame::fill_null
+    };
+    let missing = if fill_nan { Some(f64::NAN) } else { None };
+    let ctx = SessionContext::new();
+    let left = ctx
+        .read_batch(record_batch!(
+            ("id", Int32, [1, 2]),
+            ("value", Float64, [missing, Some(3.0)])
+        )?)?
+        .alias("t1")?;
+    let right = ctx
+        .read_batch(record_batch!(("id", Int32, [1, 2]))?)?
+        .alias("t2")?;
+    let joined = left.join(right, JoinType::Inner, &["t1.id"], &["t2.id"], None)?;
+    let filled = fill(&joined, &ScalarValue::from(0.0), &["value"])?;
+
+    assert_eq!(
+        filled.schema().qualified_field(0).0,
+        Some(&TableReference::bare("t1"))
+    );
+    assert_eq!(
+        filled.schema().qualified_field(2).0,
+        Some(&TableReference::bare("t2"))
+    );
+    let results = filled.collect().await?;
+    for result in &results {
+        let schema = result.schema();
+        assert_eq!(
+            schema
+                .fields()
+                .iter()
+                .map(|field| (field.name().as_str(), field.data_type()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("id", &DataType::Int32),
+                ("value", &DataType::Float64),
+                ("id", &DataType::Int32),
+            ]
+        );
+    }
+    insta::allow_duplicates! {
+        assert_snapshot!(
+            batches_to_sort_string(&results),
+            @r"
+        +----+-------+----+
+        | id | value | id |
+        +----+-------+----+
+        | 1  | 0.0   | 1  |
+        | 2  | 3.0   | 2  |
+        +----+-------+----+
+        "
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_insert_into_casting_support() -> Result<()> {
     // Testing case1:
     // Inserting query schema mismatch: Expected table field 'a' with type Float16, but got 'a' with type Utf8.
-    // And the cast is not supported from Utf8 to Float16.
+    // And the cast is not supported from Binary to Float16.
 
     // Create a new schema with one field called "a" of type Float16, and setting nullable to false
     let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Float16, false)]));
@@ -6546,7 +7404,10 @@ async fn test_insert_into_casting_support() -> Result<()> {
     let initial_table = Arc::new(MemTable::try_new(schema.clone(), vec![vec![]])?);
     session_ctx.register_table("t", initial_table.clone())?;
 
-    let mut write_df = session_ctx.sql("values ('a123'), ('b456')").await.unwrap();
+    let mut write_df = session_ctx
+        .sql("values (x'a123'), (x'b456')")
+        .await
+        .unwrap();
 
     write_df = write_df
         .clone()
@@ -6560,7 +7421,7 @@ async fn test_insert_into_casting_support() -> Result<()> {
 
     assert_contains!(
         e.to_string(),
-        "Inserting query schema mismatch: Expected table field 'a' with type Float16, but got 'a' with type Utf8."
+        "Inserting query schema mismatch: Expected table field 'a' with type Float16, but got 'a' with type Binary."
     );
 
     // Testing case2:
@@ -6612,53 +7473,285 @@ async fn test_insert_into_casting_support() -> Result<()> {
 }
 
 #[tokio::test]
-async fn test_dataframe_from_columns() -> Result<()> {
+async fn test_dataframe_from_arrays() -> Result<()> {
+    let bools: ArrayRef = Arc::new(BooleanArray::from(vec![true, false, true]));
+    let i8s: ArrayRef = Arc::new(Int8Array::from(vec![-1, 0, 1]));
+    let i16s: ArrayRef = Arc::new(Int16Array::from(vec![-1, 0, 1]));
+    let i32s: ArrayRef = Arc::new(Int32Array::from(vec![-1, 0, 1]));
+    let i64s: ArrayRef = Arc::new(Int64Array::from(vec![-1, 0, 1]));
+
+    let u8s: ArrayRef = Arc::new(UInt8Array::from(vec![0, 1, 2]));
+    let u16s: ArrayRef = Arc::new(UInt16Array::from(vec![0, 1, 2]));
+    let u32s: ArrayRef = Arc::new(UInt32Array::from(vec![0, 1, 2]));
+    let u64s: ArrayRef = Arc::new(UInt64Array::from(vec![0, 1, 2]));
+
+    let f16s: ArrayRef = Arc::new(Float16Array::from(vec![
+        half::f16::from_f64(1.0),
+        half::f16::from_f64(2.0),
+        half::f16::from_f64(3.0),
+    ]));
+    let f32s: ArrayRef = Arc::new(Float32Array::from(vec![1.0, 2.0, 3.0]));
+    let f64s: ArrayRef = Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0]));
+
+    let strings: ArrayRef =
+        Arc::new(StringArray::from(vec![Some("foo"), Some("bar"), None]));
+
+    let columns = [
+        ("bool", bools),
+        ("i8", i8s),
+        ("i16", i16s),
+        ("i32", i32s),
+        ("i64", i64s),
+        ("u8", u8s),
+        ("u16", u16s),
+        ("u32", u32s),
+        ("u64", u64s),
+        ("f16", f16s),
+        ("f32", f32s),
+        ("f64", f64s),
+        ("str", strings),
+    ];
+
+    // any `IntoIterator<Item = (&str, ArrayRef)>` is accepted
+    let empty = dataframe!()?;
+    let df1 = empty.from_arrays(columns.clone())?;
+    let df2 = empty.from_arrays(columns.to_vec())?;
+    let df3 = empty.from_arrays(columns.into_iter())?;
+
+    let expected_types = [
+        ("bool", DataType::Boolean),
+        ("i8", DataType::Int8),
+        ("i16", DataType::Int16),
+        ("i32", DataType::Int32),
+        ("i64", DataType::Int64),
+        ("u8", DataType::UInt8),
+        ("u16", DataType::UInt16),
+        ("u32", DataType::UInt32),
+        ("u64", DataType::UInt64),
+        ("f16", DataType::Float16),
+        ("f32", DataType::Float32),
+        ("f64", DataType::Float64),
+        ("str", DataType::Utf8),
+    ];
+
+    for df in [df1, df2, df3] {
+        assert_eq!(df.schema().fields().len(), expected_types.len());
+        assert_eq!(df.clone().count().await?, 3);
+
+        let schema = df.schema();
+
+        for (name, data_type) in &expected_types {
+            assert_eq!(schema.field_with_name(None, name)?.data_type(), data_type);
+        }
+
+        let rows = df.sort(vec![col("i32").sort(true, true)])?;
+
+        assert_batches_eq!(
+            &[
+                "+-------+----+-----+-----+-----+----+-----+-----+-----+-----+-----+-----+-----+",
+                "| bool  | i8 | i16 | i32 | i64 | u8 | u16 | u32 | u64 | f16 | f32 | f64 | str |",
+                "+-------+----+-----+-----+-----+----+-----+-----+-----+-----+-----+-----+-----+",
+                "| true  | -1 | -1  | -1  | -1  | 0  | 0   | 0   | 0   | 1   | 1.0 | 1.0 | foo |",
+                "| false | 0  | 0   | 0   | 0   | 1  | 1   | 1   | 1   | 2   | 2.0 | 2.0 | bar |",
+                "| true  | 1  | 1   | 1   | 1   | 2  | 2   | 2   | 2   | 3   | 3.0 | 3.0 |     |",
+                "+-------+----+-----+-----+-----+----+-----+-----+-----+-----+-----+-----+-----+",
+            ],
+            &rows.collect().await?
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_dataframe_from_arrays_invalid_input() {
+    let empty = dataframe!().unwrap();
+
+    // no columns
+    assert!(empty.from_arrays(vec![]).is_err());
+    assert!(empty.from_arrays([]).is_err());
+
+    // columns of different lengths
     let a: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
-    let b: ArrayRef = Arc::new(BooleanArray::from(vec![true, true, false]));
-    let c: ArrayRef = Arc::new(StringArray::from(vec![Some("foo"), Some("bar"), None]));
-    let df = DataFrame::from_columns(vec![("a", a), ("b", b), ("c", c)])?;
+    let b: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
+    let err = empty.from_arrays([("a", a), ("b", b)]).unwrap_err();
+    assert_contains!(err.to_string(), "must have the same length");
+}
 
-    assert_eq!(df.schema().fields().len(), 3);
-    assert_eq!(df.clone().count().await?, 3);
+#[tokio::test]
+async fn test_dataframe_from_arrays_nullability_follows_arrays() -> Result<()> {
+    let no_nulls: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
+    let with_nulls: ArrayRef = Arc::new(Int32Array::from(vec![Some(1), None, Some(3)]));
+    // `null_count()` is 0 because the nulls live in the dictionary values, but
+    // a key may point at them, so the column must still be nullable. This is
+    // why nullability comes from `Array::is_nullable`, not `null_count() > 0`.
+    let keys = Int32Array::from(vec![0, 1, 0]);
+    let values = StringArray::from(vec![Some("a"), None]);
+    let dict: ArrayRef = Arc::new(DictionaryArray::new(keys, Arc::new(values)));
+    assert_eq!(dict.null_count(), 0);
 
-    let rows = df.sort(vec![col("a").sort(true, true)])?;
-    assert_batches_eq!(
-        &[
-            "+---+-------+-----+",
-            "| a | b     | c   |",
-            "+---+-------+-----+",
-            "| 1 | true  | foo |",
-            "| 2 | true  | bar |",
-            "| 3 | false |     |",
-            "+---+-------+-----+",
-        ],
-        &rows.collect().await?
+    let df =
+        dataframe!()?.from_arrays([("a", no_nulls), ("b", with_nulls), ("d", dict)])?;
+
+    let schema = df.schema();
+    assert!(!schema.field_with_unqualified_name("a")?.is_nullable());
+    assert!(schema.field_with_unqualified_name("b")?.is_nullable());
+    assert!(schema.field_with_unqualified_name("d")?.is_nullable());
+
+    // A non-nullable column lets the optimizer prove `a IS NULL` is never true
+    let plan = df
+        .clone()
+        .filter(col("a").is_null())?
+        .into_optimized_plan()?;
+    assert_contains!(plan.display_indent().to_string(), "EmptyRelation");
+    // while the dictionary column really does contain a logical null
+    assert_eq!(df.filter(col("d").is_null())?.count().await?, 1);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_dataframe_from_arrays_uses_session() -> Result<()> {
+    let config = SessionConfig::new().with_target_partitions(1);
+    let ctx = SessionContext::new_with_config(config);
+    ctx.register_udf(create_udf(
+        "add_one",
+        vec![DataType::Int32],
+        DataType::Int32,
+        Volatility::Immutable,
+        Arc::new(|args: &[ColumnarValue]| {
+            let args = ColumnarValue::values_to_arrays(args)?;
+            let result = add(&args[0], &Int32Array::new_scalar(1))?;
+            Ok(ColumnarValue::Array(result))
+        }),
+    ));
+
+    let x: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
+    let df = ctx.read_empty()?.from_arrays([("x", x)])?;
+
+    // The DataFrame is bound to `ctx`, not to a fresh default session ...
+    let task_ctx = df.task_ctx();
+    assert_eq!(task_ctx.session_id(), ctx.session_id());
+    assert_eq!(task_ctx.session_config().target_partitions(), 1);
+
+    // ... so functions registered on `ctx` resolve and run
+    let expr = df.parse_sql_expr("add_one(x)")?.alias("y");
+    let batches = df.select(vec![expr])?.collect().await?;
+    assert_snapshot!(
+        batches_to_string(&batches),
+        @r"
+    +---+
+    | y |
+    +---+
+    | 2 |
+    | 3 |
+    | 4 |
+    +---+
+    "
     );
 
     Ok(())
 }
 
 #[tokio::test]
+#[expect(
+    deprecated,
+    reason = "`DataFrame::from_columns` is a deprecated wrapper"
+)]
+async fn test_dataframe_from_columns_deprecated() -> Result<()> {
+    let id: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
+    let df = DataFrame::from_columns([("id", id)])?;
+    assert_eq!(df.schema().fields().len(), 1);
+    assert_eq!(df.count().await?, 3);
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_dataframe_macro() -> Result<()> {
+    let bools = [true, false, true];
+    let i8s = [-1_i8, 0, 1];
+    let i16s = [-1_i16, 0, 1];
+    let i32s = [-1_i32, 0, 1];
+    let i64s = [-1_i64, 0, 1];
+
+    let u8s = [0_u8, 1, 2];
+    let u16s = [0_u16, 1, 2];
+    let u32s = [0_u32, 1, 2];
+    let u64s = [0_u64, 1, 2];
+
+    let f16s = [
+        half::f16::from_f64(1.0),
+        half::f16::from_f64(2.0),
+        half::f16::from_f64(3.0),
+    ];
+    let f32s = [1.0_f32, 2.0, 3.0];
+    let f64s = [1.0_f64, 2.0, 3.0];
+
+    let strings = ["foo", "bar", "baz"];
+
     let df = dataframe!(
-        "a" => [1, 2, 3],
-        "b" => [true, true, false],
-        "c" => [Some("foo"), Some("bar"), None]
+        // Vec<T>
+        "bool" => bools.to_vec(),
+        "i8" => i8s.to_vec(),
+        "i16" => i16s.to_vec(),
+        "i32" => i32s.to_vec(),
+
+        // Vec<Option<T>>
+        "i64" => vec![Some(i64s[0]), None, Some(i64s[2])],
+        "u8" => vec![Some(u8s[0]), None, Some(u8s[2])],
+        "u16" => vec![Some(u16s[0]), None, Some(u16s[2])],
+
+        // &[T]
+        "u32" => &u32s,
+        "u64" => &u64s,
+        "f16" => &f16s,
+
+        // &[Option<T>]
+        "f32" => &[Some(f32s[0]), None, Some(f32s[2])],
+        "f64" => &[Some(f64s[0]), None, Some(f64s[2])],
+        "str" => &[Some(strings[0]), None, Some(strings[2])],
     )?;
 
-    assert_eq!(df.schema().fields().len(), 3);
+    assert_eq!(df.schema().fields().len(), 13);
     assert_eq!(df.clone().count().await?, 3);
 
-    let rows = df.sort(vec![col("a").sort(true, true)])?;
+    // (name, type, nullable): a column is nullable only when its input
+    // contained a `None`
+    let expected_fields = [
+        ("bool", DataType::Boolean, false),
+        ("i8", DataType::Int8, false),
+        ("i16", DataType::Int16, false),
+        ("i32", DataType::Int32, false),
+        ("i64", DataType::Int64, true),
+        ("u8", DataType::UInt8, true),
+        ("u16", DataType::UInt16, true),
+        ("u32", DataType::UInt32, false),
+        ("u64", DataType::UInt64, false),
+        ("f16", DataType::Float16, false),
+        ("f32", DataType::Float32, true),
+        ("f64", DataType::Float64, true),
+        ("str", DataType::Utf8, true),
+    ];
+
+    let schema = df.schema();
+
+    for (name, data_type, nullable) in expected_fields {
+        let field = schema.field_with_name(None, name)?;
+        assert_eq!(field.data_type(), &data_type);
+        assert_eq!(field.is_nullable(), nullable, "column {name}");
+    }
+
+    let rows = df.sort(vec![col("i32").sort(true, true)])?;
+
     assert_batches_eq!(
         &[
-            "+---+-------+-----+",
-            "| a | b     | c   |",
-            "+---+-------+-----+",
-            "| 1 | true  | foo |",
-            "| 2 | true  | bar |",
-            "| 3 | false |     |",
-            "+---+-------+-----+",
+            "+-------+----+-----+-----+-----+----+-----+-----+-----+-----+-----+-----+-----+",
+            "| bool  | i8 | i16 | i32 | i64 | u8 | u16 | u32 | u64 | f16 | f32 | f64 | str |",
+            "+-------+----+-----+-----+-----+----+-----+-----+-----+-----+-----+-----+-----+",
+            "| true  | -1 | -1  | -1  | -1  | 0  | 0   | 0   | 0   | 1   | 1.0 | 1.0 | foo |",
+            "| false | 0  | 0   | 0   |     |    |     | 1   | 1   | 2   |     |     |     |",
+            "| true  | 1  | 1   | 1   | 1   | 2  | 2   | 2   | 2   | 3   | 3.0 | 3.0 | baz |",
+            "+-------+----+-----+-----+-----+----+-----+-----+-----+-----+-----+-----+-----+",
         ],
         &rows.collect().await?
     );
@@ -6667,6 +7760,27 @@ async fn test_dataframe_macro() -> Result<()> {
     assert_eq!(df_empty.schema().fields().len(), 0);
     assert_eq!(df_empty.count().await?, 0);
 
+    // columns of different lengths are an error
+    let err = dataframe!("a" => [1, 2, 3], "b" => [1, 2]).unwrap_err();
+    assert_contains!(err.to_string(), "must have the same length");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_dataframe_macro_does_not_shadow_caller_items() -> Result<()> {
+    // A caller type named like one the macro uses internally, referenced by
+    // path inside a macro argument. If the macro imported `SessionContext`
+    // by name, this would resolve to the wrong type and fail to compile.
+    struct SessionContext;
+    impl SessionContext {
+        fn ids() -> Vec<i32> {
+            vec![1, 2, 3]
+        }
+    }
+
+    let df = dataframe!("id" => SessionContext::ids())?;
+    assert_eq!(df.count().await?, 3);
     Ok(())
 }
 
@@ -6747,14 +7861,178 @@ async fn test_copy_to_preserves_order() -> Result<()> {
       DataSinkExec: sink=CsvSink(file_groups=[])
         SortExec: expr=[column1@0 DESC], preserve_partitioning=[false]
           DataSourceExec: partitions=1, partition_sizes=[1]
-      DataSourceExec: partitions=1, partition_sizes=[1]
+      ProjectionExec: expr=[column1@0 as count]
+        DataSourceExec: partitions=1, partition_sizes=[1]
     "
     );
     Ok(())
 }
 
+fn duplicate_unqualified_name_batch() -> Result<RecordBatch> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Utf8, false),
+        Field::new("b", DataType::Int32, false),
+    ]));
+
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(vec![
+                "abcDEF",
+                "abc123",
+                "CBAdef",
+                "123AbcDef",
+            ])),
+            Arc::new(Int32Array::from(vec![1, 10, 10, 100])),
+        ],
+    )
+    .map_err(Into::into)
+}
+
+async fn duplicate_unqualified_name_input(
+    ctx: &SessionContext,
+    name: &str,
+) -> Result<LogicalPlan> {
+    ctx.register_batch(name, duplicate_unqualified_name_batch()?)?;
+
+    let left = ctx.table(name).await?;
+    let right = left.clone().alias("t2")?;
+    Ok(left
+        .join(right, JoinType::Inner, &["b"], &["b"], None)?
+        .into_unoptimized_plan())
+}
+
 #[tokio::test]
-async fn test_duplicate_state_fields_for_dfschema_construct() -> Result<()> {
+async fn execute_logical_plan_rejects_duplicate_unqualified_names_in_create_memory_table()
+-> Result<()> {
+    let ctx = SessionContext::new();
+    let input = duplicate_unqualified_name_input(&ctx, "t1").await?;
+
+    let plan = LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(CreateMemoryTable {
+        name: TableReference::bare("dup_out"),
+        constraints: Constraints::default(),
+        input: Arc::new(input),
+        if_not_exists: false,
+        or_replace: false,
+        temporary: false,
+        column_defaults: vec![],
+    }));
+
+    let err = ctx.execute_logical_plan(plan).await.unwrap_err();
+    assert_contains!(
+        err.to_string(),
+        "Schema contains duplicate unqualified field name a"
+    );
+    assert!(ctx.table("dup_out").await.is_err());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn execute_logical_plan_rejects_duplicate_unqualified_names_in_replace_table()
+-> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE TABLE dup_out AS VALUES ('seed', 0)")
+        .await?
+        .collect()
+        .await?;
+
+    let input = duplicate_unqualified_name_input(&ctx, "t1").await?;
+    let plan = LogicalPlan::Ddl(DdlStatement::CreateMemoryTable(CreateMemoryTable {
+        name: TableReference::bare("dup_out"),
+        constraints: Constraints::default(),
+        input: Arc::new(input),
+        if_not_exists: false,
+        or_replace: true,
+        temporary: false,
+        column_defaults: vec![],
+    }));
+
+    let err = ctx.execute_logical_plan(plan).await.unwrap_err();
+    assert_contains!(
+        err.to_string(),
+        "Schema contains duplicate unqualified field name a"
+    );
+
+    let rows = ctx.sql("SELECT * FROM dup_out").await?.collect().await?;
+    assert_batches_eq!(
+        [
+            "+---------+---------+",
+            "| column1 | column2 |",
+            "+---------+---------+",
+            "| seed    | 0       |",
+            "+---------+---------+",
+        ],
+        &rows
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn execute_logical_plan_rejects_duplicate_unqualified_names_in_create_view()
+-> Result<()> {
+    let ctx = SessionContext::new();
+    let input = duplicate_unqualified_name_input(&ctx, "t1").await?;
+    let plan = LogicalPlan::Ddl(DdlStatement::CreateView(CreateView {
+        name: TableReference::bare("dup_view"),
+        input: Arc::new(input),
+        or_replace: false,
+        definition: None,
+        temporary: false,
+    }));
+
+    let err = ctx.execute_logical_plan(plan).await.unwrap_err();
+    assert_contains!(
+        err.to_string(),
+        "Schema contains duplicate unqualified field name a"
+    );
+    assert!(ctx.table("dup_view").await.is_err());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn execute_logical_plan_rejects_duplicate_unqualified_names_in_replace_view()
+-> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("CREATE VIEW dup_view AS SELECT 'seed' AS column1, 0 AS column2")
+        .await?
+        .collect()
+        .await?;
+
+    let input = duplicate_unqualified_name_input(&ctx, "t1").await?;
+    let plan = LogicalPlan::Ddl(DdlStatement::CreateView(CreateView {
+        name: TableReference::bare("dup_view"),
+        input: Arc::new(input),
+        or_replace: true,
+        definition: None,
+        temporary: false,
+    }));
+
+    let err = ctx.execute_logical_plan(plan).await.unwrap_err();
+    assert_contains!(
+        err.to_string(),
+        "Schema contains duplicate unqualified field name a"
+    );
+
+    let rows = ctx.sql("SELECT * FROM dup_view").await?.collect().await?;
+    assert_batches_eq!(
+        [
+            "+---------+---------+",
+            "| column1 | column2 |",
+            "+---------+---------+",
+            "| seed    | 0       |",
+            "+---------+---------+",
+        ],
+        &rows
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_partial_aggregate_state_fields_have_unique_names() -> Result<()> {
     let ctx = SessionContext::new();
 
     // Simple schema with just the fields we need
@@ -6829,15 +8107,14 @@ async fn test_duplicate_state_fields_for_dfschema_construct() -> Result<()> {
     )
     .expect("Failed to build partial agg");
 
-    // Assert that the schema field names match the expected names
     let expected_field_names = vec![
         "date",
         "ticker",
         "first_value(value)[first_value]",
-        "timestamp@0",
+        "first_value(value)[ordering_0]",
         "first_value(value)[first_value_is_set]",
         "last_value(value)[last_value]",
-        "timestamp@0",
+        "last_value(value)[ordering_0]",
         "last_value(value)[last_value_is_set]",
     ];
 
@@ -6845,11 +8122,584 @@ async fn test_duplicate_state_fields_for_dfschema_construct() -> Result<()> {
     let actual_field_names: Vec<_> = binding.fields().iter().map(|f| f.name()).collect();
     assert_eq!(actual_field_names, expected_field_names);
 
-    // Ensure that DFSchema::try_from does not fail
-    let partial_agg_exec_schema = DFSchema::try_from(partial_agg.schema());
+    DFSchema::try_from(partial_agg.schema())?;
+
+    Ok(())
+}
+
+/// Regression test for https://github.com/apache/datafusion/issues/21411
+/// grouping() should work when wrapped in an alias via the DataFrame API.
+///
+/// This bug only manifests through the DataFrame API because `.alias()` wraps
+/// the `grouping()` call in an `Expr::Alias` node at the aggregate expression
+/// level. The SQL planner handles aliasing separately (via projection), so the
+/// `ResolveGroupingFunction` analyzer rule never sees an `Expr::Alias` wrapper
+/// around the aggregate function in SQL queries — making SQL-based tests
+/// insufficient to cover this case.
+#[tokio::test]
+async fn test_grouping_with_alias() -> Result<()> {
+    use datafusion_functions_aggregate::expr_fn::grouping;
+
+    let df = create_test_table("test")
+        .await?
+        .aggregate(vec![col("a")], vec![grouping(col("a")).alias("g")])?
+        .sort(vec![Sort::new(col("a"), true, false)])?;
+
+    let results = df.collect().await?;
+
+    let expected = [
+        "+-----------+---+",
+        "| a         | g |",
+        "+-----------+---+",
+        "| 123AbcDef | 0 |",
+        "| CBAdef    | 0 |",
+        "| abc123    | 0 |",
+        "| abcDEF    | 0 |",
+        "+-----------+---+",
+    ];
+    assert_batches_eq!(expected, &results);
+
+    // Also verify that nested aliases (e.g. .alias("x").alias("g")) work correctly
+    let df = create_test_table("test")
+        .await?
+        .aggregate(
+            vec![col("a")],
+            vec![grouping(col("a")).alias("x").alias("g")],
+        )?
+        .sort(vec![Sort::new(col("a"), true, false)])?;
+
+    let results = df.collect().await?;
+    assert_batches_eq!(expected, &results);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_unresolved_lambda_variable() -> Result<()> {
+    let plan = table_with_mixed_lists()
+        .await?
+        .with_column(
+            "c",
+            array_transform(
+                make_array(vec![col("list")]),
+                lambda(
+                    ["x"],
+                    array_filter(
+                        lambda_var("x"),
+                        lambda(["y"], lambda_var("y").gt_eq(lit(2))),
+                    ),
+                ),
+            ),
+        )?
+        .select_columns(&["list", "c"])?
+        .into_unoptimized_plan()
+        .resolve_lambda_variables()?
+        .data;
+
+    let session = SessionContext::new();
+    let exec = session.state().create_physical_plan(&plan).await?;
+    let context = session.task_ctx();
+    let results = collect(exec, context).await?;
+
+    let expected = [
+        "+-----------+----------+",
+        "| list      | c        |",
+        "+-----------+----------+",
+        "| [1, 2, 3] | [[2, 3]] |",
+        "|           | []       |",
+        "| []        | [[]]     |",
+        "|           | []       |",
+        "+-----------+----------+",
+    ];
+    assert_batches_eq!(expected, &results);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_dataframe_api_select_semantics() -> Result<()> {
+    let df = test_table().await?;
+
+    // ----------------------------------------------------------------------
+    // Aggregate functions in SELECT (no GROUP BY)
+    // ----------------------------------------------------------------------
+    // SQL:
+    // SELECT
+    //   COUNT(c9) AS count_c9,
+    //   COUNT(CAST(c9 AS Utf8View)) AS count_c9_str,
+    //   SUM(c9) AS sum_c9,
+    //   COUNT(c8) AS count_c8,
+    //   SUM(c9) + COUNT(c8) AS total1,
+    //   (COUNT(c9) + 1) * 2 AS total2,
+    //   COUNT(c9) + 1 AS count_c9_add_1
+    // FROM t
+    let res = df.clone().select(vec![
+        count(col("c9")).alias("count_c9"),
+        count(cast(col("c9"), DataType::Utf8View)).alias("count_c9_str"),
+        sum(col("c9")).alias("sum_c9"),
+        count(col("c8")).alias("count_c8"),
+        (sum(col("c9")) + count(col("c8"))).alias("total1"),
+        ((count(col("c9")) + lit(1)) * lit(2)).alias("total2"),
+        (count(col("c9")) + lit(1)).alias("count_c9_add_1"),
+    ])?;
+
+    assert_batches_eq!(
+        &[
+            "+----------+--------------+--------------+----------+--------------+--------+----------------+",
+            "| count_c9 | count_c9_str | sum_c9       | count_c8 | total1       | total2 | count_c9_add_1 |",
+            "+----------+--------------+--------------+----------+--------------+--------+----------------+",
+            "| 100      | 100          | 222089770060 | 100      | 222089770160 | 202    | 101            |",
+            "+----------+--------------+--------------+----------+--------------+--------+----------------+",
+        ],
+        &res.collect().await?
+    );
+
+    // ----------------------------------------------------------------------
+    // Aggregate + literal (still one row)
+    // ----------------------------------------------------------------------
+    // SQL:
+    // SELECT SUM(c9) AS sum_c9, 1 AS one FROM t
+    let res = df
+        .clone()
+        .select(vec![sum(col("c9")).alias("sum_c9"), lit(1).alias("one")])?;
+
+    assert_batches_eq!(
+        &[
+            "+--------------+-----+",
+            "| sum_c9       | one |",
+            "+--------------+-----+",
+            "| 222089770060 | 1   |",
+            "+--------------+-----+",
+        ],
+        &res.collect().await?
+    );
+
+    // ----------------------------------------------------------------------
+    // Empty input (global aggregate still returns exactly one row)
+    // ----------------------------------------------------------------------
+    // SQL:
+    // SELECT COUNT(c9) AS cnt, SUM(c9) AS sum_c9, 1 AS one FROM t WHERE false
+    let res = df.clone().filter(lit(false))?.select(vec![
+        count(col("c9")).alias("cnt"),
+        sum(col("c9")).alias("sum_c9"),
+        lit(1).alias("one"),
+    ])?;
+
+    assert_batches_eq!(
+        &[
+            "+-----+--------+-----+",
+            "| cnt | sum_c9 | one |",
+            "+-----+--------+-----+",
+            "| 0   |        | 1   |",
+            "+-----+--------+-----+",
+        ],
+        &res.collect().await?
+    );
+
+    // ----------------------------------------------------------------------
+    // Duplicate output names are rejected, like any other projection
+    // ----------------------------------------------------------------------
+    // SQL:
+    // SELECT COUNT(c9) AS count_c9, COUNT(c9) AS count_c9 FROM t
+    let err = df
+        .clone()
+        .select(vec![
+            count(col("c9")).alias("count_c9"),
+            count(col("c9")).alias("count_c9"),
+        ])
+        .unwrap_err();
+    let msg = err.to_string();
     assert!(
-        partial_agg_exec_schema.is_ok(),
-        "Expected get AggregateExec schema to succeed with duplicate state fields"
+        msg.contains("require unique expression names"),
+        "duplicate aliases must be rejected at planning time, got: {msg}"
+    );
+
+    // SQL:
+    // SELECT COUNT(c9), COUNT(c9) FROM t
+    let err = df
+        .clone()
+        .select(vec![count(col("c9")), count(col("c9"))])
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("require unique expression names"),
+        "duplicate unaliased aggregates must be rejected at planning time, got: {msg}"
+    );
+
+    // ----------------------------------------------------------------------
+    // Mixed column + aggregate (no implicit GROUP BY)
+    // ----------------------------------------------------------------------
+    // SQL:
+    // SELECT c1, SUM(c9) AS sum_c9 FROM t
+    // Must not become GROUP BY c1. Planning succeeds; execution still fails.
+    let res = df
+        .clone()
+        .select(vec![col("c1"), sum(col("c9")).alias("sum_c9")])?;
+    let err = res.collect().await.unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("not supported in this position"),
+        "mixed list must not run as grouped aggregation, got: {msg}"
+    );
+
+    // ----------------------------------------------------------------------
+    // Wildcard handling
+    // ----------------------------------------------------------------------
+    // SQL:
+    // SELECT *, 42 FROM t
+    let res = df
+        .clone()
+        .select(vec![
+            SelectExpr::Wildcard(WildcardOptions::default()),
+            lit(42).into(),
+        ])?
+        .limit(0, None)?;
+
+    let batches = res.collect().await?;
+    assert!(!batches.is_empty());
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 100);
+    assert!(batches.iter().all(|b| b.num_columns() == 14));
+
+    // SQL:
+    // SELECT aggregate_test_100.*, 42 FROM t
+    let res = df.clone().select(vec![
+        SelectExpr::QualifiedWildcard(
+            "aggregate_test_100".into(),
+            WildcardOptions::default(),
+        ),
+        lit(42).into(),
+    ])?;
+
+    let batches = res.collect().await?;
+    assert!(!batches.is_empty());
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 100);
+    assert!(batches.iter().all(|b| b.num_columns() == 14));
+
+    // ----------------------------------------------------------------------
+    // Window functions
+    // ----------------------------------------------------------------------
+    // SQL:
+    // SELECT
+    //   c1,
+    //   COUNT(c9) OVER (PARTITION BY c1) AS cnt,
+    //   SUM(c9) OVER (PARTITION BY c1) AS sum_c9,
+    //   AVG(c9) OVER (PARTITION BY c1) AS avg_c9
+    // FROM t
+    // ORDER BY c1
+    let count_window_function = Expr::WindowFunction(Box::new(WindowFunction::new(
+        WindowFunctionDefinition::AggregateUDF(
+            datafusion_functions_aggregate::count::count_udaf(),
+        ),
+        vec![col("c9")],
+    )))
+    .partition_by(vec![col("c1")])
+    .order_by(vec![])
+    .window_frame(WindowFrame::new(None))
+    .build()?;
+
+    let sum_window_function = Expr::WindowFunction(Box::new(WindowFunction::new(
+        WindowFunctionDefinition::AggregateUDF(
+            datafusion_functions_aggregate::sum::sum_udaf(),
+        ),
+        vec![col("c9")],
+    )))
+    .partition_by(vec![col("c1")])
+    .order_by(vec![])
+    .window_frame(WindowFrame::new(None))
+    .build()?;
+
+    let avg_window_function = Expr::WindowFunction(Box::new(WindowFunction::new(
+        WindowFunctionDefinition::AggregateUDF(
+            datafusion_functions_aggregate::average::avg_udaf(),
+        ),
+        vec![col("c9")],
+    )))
+    .partition_by(vec![col("c1")])
+    .order_by(vec![])
+    .window_frame(WindowFrame::new(None))
+    .build()?;
+
+    let res = df
+        .clone()
+        .select(vec![
+            col("c1"),
+            count_window_function.alias("cnt"),
+            sum_window_function.alias("sum_c9"),
+            avg_window_function.alias("avg_c9"),
+        ])?
+        .sort(vec![col("c1").sort(true, true)])?;
+    let batches = res.collect().await?;
+    assert!(!batches.is_empty());
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 100);
+    assert!(batches.iter().all(|b| b.num_columns() == 4));
+    let batch = &batches[0];
+    assert_batches_eq!(
+        &[
+            "+----+-----+-------------+--------------------+",
+            "| c1 | cnt | sum_c9      | avg_c9             |",
+            "+----+-----+-------------+--------------------+",
+            "| a  | 21  | 42619217323 | 2029486539.1904762 |",
+            "| b  | 19  | 42365566310 | 2229766647.894737  |",
+            "| c  | 21  | 46381998762 | 2208666607.714286  |",
+            "| d  | 18  | 39910269981 | 2217237221.1666665 |",
+            "| e  | 21  | 50812717684 | 2419653223.047619  |",
+            "+----+-----+-------------+--------------------+",
+        ],
+        &[
+            batch.slice(0, 1),  // a
+            batch.slice(21, 1), // b
+            batch.slice(40, 1), // c
+            batch.slice(61, 1), // d
+            batch.slice(79, 1)  // e
+        ]
+    );
+
+    // ----------------------------------------------------------------------
+    // Window with ORDER BY
+    // ----------------------------------------------------------------------
+    // SQL:
+    // SELECT
+    //   c1,
+    //   ROW_NUMBER() OVER (PARTITION BY c1 ORDER BY c9) AS rn
+    // FROM t
+    // ORDER BY c1
+    let row_number_window_function = Expr::WindowFunction(Box::new(WindowFunction::new(
+        WindowFunctionDefinition::WindowUDF(
+            datafusion::functions_window::row_number::row_number_udwf(),
+        ),
+        vec![],
+    )))
+    .partition_by(vec![col("c1")])
+    .order_by(vec![col("c9").sort(true, true)])
+    .window_frame(WindowFrame::new(None))
+    .build()?;
+
+    let res = df
+        .clone()
+        .select(vec![col("c1"), row_number_window_function.alias("rn")])?
+        .sort(vec![col("c1").sort(true, true)])?;
+
+    let batches = res.collect().await?;
+    assert!(!batches.is_empty());
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 100);
+    assert!(batches.iter().all(|b| b.num_columns() == 2));
+    assert_batches_eq!(
+        &[
+            "+----+----+",
+            "| c1 | rn |",
+            "+----+----+",
+            "| a  | 1  |",
+            "| a  | 2  |",
+            "| a  | 3  |",
+            "| a  | 4  |",
+            "| a  | 5  |",
+            "| a  | 6  |",
+            "| a  | 7  |",
+            "| a  | 8  |",
+            "| a  | 9  |",
+            "| a  | 10 |",
+            "| a  | 11 |",
+            "| a  | 12 |",
+            "| a  | 13 |",
+            "| a  | 14 |",
+            "| a  | 15 |",
+            "| a  | 16 |",
+            "| a  | 17 |",
+            "| a  | 18 |",
+            "| a  | 19 |",
+            "| a  | 20 |",
+            "| a  | 21 |",
+            "| b  | 1  |",
+            "| b  | 2  |",
+            "| b  | 3  |",
+            "| b  | 4  |",
+            "| b  | 5  |",
+            "| b  | 6  |",
+            "| b  | 7  |",
+            "| b  | 8  |",
+            "| b  | 9  |",
+            "| b  | 10 |",
+            "| b  | 11 |",
+            "| b  | 12 |",
+            "| b  | 13 |",
+            "| b  | 14 |",
+            "| b  | 15 |",
+            "| b  | 16 |",
+            "| b  | 17 |",
+            "| b  | 18 |",
+            "| b  | 19 |",
+            "| c  | 1  |",
+            "| c  | 2  |",
+            "| c  | 3  |",
+            "| c  | 4  |",
+            "| c  | 5  |",
+            "| c  | 6  |",
+            "| c  | 7  |",
+            "| c  | 8  |",
+            "| c  | 9  |",
+            "| c  | 10 |",
+            "| c  | 11 |",
+            "| c  | 12 |",
+            "| c  | 13 |",
+            "| c  | 14 |",
+            "| c  | 15 |",
+            "| c  | 16 |",
+            "| c  | 17 |",
+            "| c  | 18 |",
+            "| c  | 19 |",
+            "| c  | 20 |",
+            "| c  | 21 |",
+            "| d  | 1  |",
+            "| d  | 2  |",
+            "| d  | 3  |",
+            "| d  | 4  |",
+            "| d  | 5  |",
+            "| d  | 6  |",
+            "| d  | 7  |",
+            "| d  | 8  |",
+            "| d  | 9  |",
+            "| d  | 10 |",
+            "| d  | 11 |",
+            "| d  | 12 |",
+            "| d  | 13 |",
+            "| d  | 14 |",
+            "| d  | 15 |",
+            "| d  | 16 |",
+            "| d  | 17 |",
+            "| d  | 18 |",
+            "| e  | 1  |",
+            "| e  | 2  |",
+            "| e  | 3  |",
+            "| e  | 4  |",
+            "| e  | 5  |",
+            "| e  | 6  |",
+            "| e  | 7  |",
+            "| e  | 8  |",
+            "| e  | 9  |",
+            "| e  | 10 |",
+            "| e  | 11 |",
+            "| e  | 12 |",
+            "| e  | 13 |",
+            "| e  | 14 |",
+            "| e  | 15 |",
+            "| e  | 16 |",
+            "| e  | 17 |",
+            "| e  | 18 |",
+            "| e  | 19 |",
+            "| e  | 20 |",
+            "| e  | 21 |",
+            "+----+----+",
+        ],
+        &batches
+    );
+
+    // ----------------------------------------------------------------------
+    // Window inside expression
+    // ----------------------------------------------------------------------
+    // SQL:
+    // SELECT
+    //   c1,
+    //   COUNT(c9) OVER (PARTITION BY c1) + 1 AS cnt_plus
+    // FROM t
+    // ORDER BY c1
+    let count_window_function = Expr::WindowFunction(Box::new(WindowFunction::new(
+        WindowFunctionDefinition::AggregateUDF(
+            datafusion_functions_aggregate::count::count_udaf(),
+        ),
+        vec![col("c9")],
+    )))
+    .partition_by(vec![col("c1")])
+    .order_by(vec![])
+    .window_frame(WindowFrame::new(None))
+    .build()?;
+
+    let cnt_plus_expr = count_window_function + lit(1);
+
+    let res = df
+        .clone()
+        .select(vec![col("c1"), cnt_plus_expr.alias("cnt_plus")])?
+        .sort(vec![col("c1").sort(true, true)])?;
+    let batches = res.collect().await?;
+    assert!(!batches.is_empty());
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 100);
+    assert!(batches.iter().all(|b| b.num_columns() == 2));
+    let batch = &batches[0];
+    assert_batches_eq!(
+        &[
+            "+----+----------+",
+            "| c1 | cnt_plus |",
+            "+----+----------+",
+            "| a  | 22       |",
+            "| b  | 20       |",
+            "| c  | 22       |",
+            "| d  | 19       |",
+            "| e  | 22       |",
+            "+----+----------+",
+        ],
+        &[
+            batch.slice(0, 1),  // a
+            batch.slice(21, 1), // b
+            batch.slice(40, 1), // c
+            batch.slice(61, 1), // d
+            batch.slice(79, 1)  // e
+        ]
+    );
+
+    // ----------------------------------------------------------------------
+    // Window functions with mixed frames
+    // ----------------------------------------------------------------------
+    // SQL:
+    // SELECT
+    //   c1,
+    //   SUM(c9) OVER () AS total_sum,
+    //   COUNT(c9) OVER (PARTITION BY c1) AS cnt
+    // FROM t
+    let sum_window_function = Expr::WindowFunction(Box::new(WindowFunction::new(
+        WindowFunctionDefinition::AggregateUDF(
+            datafusion_functions_aggregate::sum::sum_udaf(),
+        ),
+        vec![col("c9")],
+    )))
+    .partition_by(vec![])
+    .order_by(vec![])
+    .window_frame(WindowFrame::new(None))
+    .build()?;
+
+    let count_window_function = Expr::WindowFunction(Box::new(WindowFunction::new(
+        WindowFunctionDefinition::AggregateUDF(
+            datafusion_functions_aggregate::count::count_udaf(),
+        ),
+        vec![col("c9")],
+    )))
+    .partition_by(vec![col("c1")])
+    .order_by(vec![])
+    .window_frame(WindowFrame::new(None))
+    .build()?;
+
+    let res = df
+        .clone()
+        .select(vec![
+            col("c1"),
+            sum_window_function.alias("total_sum"),
+            count_window_function.alias("cnt"),
+        ])?
+        .sort(vec![col("c1").sort(true, true)])?;
+
+    let batches = res.collect().await?;
+    assert!(!batches.is_empty());
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 100);
+    assert!(batches.iter().all(|b| b.num_columns() == 3));
+    let batch = &batches[0];
+
+    assert_batches_eq!(
+        &[
+            "+----+--------------+-----+",
+            "| c1 | total_sum    | cnt |",
+            "+----+--------------+-----+",
+            "| a  | 222089770060 | 21  |",
+            "+----+--------------+-----+"
+        ],
+        &[batch.slice(0, 1)]
     );
 
     Ok(())

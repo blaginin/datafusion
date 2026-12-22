@@ -1,39 +1,26 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::any::Any;
 use std::sync::Arc;
 
-use crate::strings::make_and_append_view;
+use crate::strings::sub_view;
 use crate::utils::make_scalar_function;
 use arrow::array::{
-    Array, ArrayIter, ArrayRef, AsArray, Int64Array, NullBufferBuilder, StringArrayType,
-    StringViewArray, StringViewBuilder,
+    Array, ArrayRef, AsArray, DictionaryArray, GenericStringArray, Int64Array,
+    OffsetSizeTrait, PrimitiveArray, StringArrayType, StringViewArray,
 };
-use arrow::buffer::ScalarBuffer;
-use arrow::datatypes::DataType;
+use arrow::buffer::{NullBuffer, ScalarBuffer};
+use arrow::compute::take;
+use arrow::datatypes::{ArrowDictionaryKeyType, ArrowNativeType, DataType};
+use arrow::downcast_dictionary_array;
 use datafusion_common::cast::as_int64_array;
-use datafusion_common::types::{
-    NativeType, logical_int32, logical_int64, logical_string,
-};
+use datafusion_common::types::{NativeType, logical_int64, logical_string};
+use datafusion_common::utils::map_dictionary_values;
 use datafusion_common::{Result, exec_err};
 use datafusion_expr::{
-    Coercion, ColumnarValue, Documentation, ScalarUDFImpl, Signature, TypeSignature,
-    TypeSignatureClass, Volatility,
+    Coercion, ColumnarValue, Documentation, EncodingPreservation, ScalarFunctionArgs,
+    ScalarUDFImpl, Signature, TypeSignature, TypeSignatureClass, Volatility,
 };
 use datafusion_macros::user_doc;
 
@@ -53,7 +40,7 @@ use datafusion_macros::user_doc;
     standard_argument(name = "str", prefix = "String"),
     argument(
         name = "start_pos",
-        description = "Character position to start the substring at. The first character in the string has a position of 1."
+        description = "Character position to start the substring at. The first character in the string has a position of 1. If the start position is less than 1, it is treated as if it is before the start of the string and the (absolute) number of characters before position 1 is subtracted from `length` (if given). For example, `substr('abc', -3, 6)` returns `'ab'`."
     ),
     argument(
         name = "length",
@@ -66,6 +53,14 @@ pub struct SubstrFunc {
     aliases: Vec<String>,
 }
 
+/// Whether `key_type` can index one dictionary value per row of any batch.
+fn is_wide_key(key_type: &DataType) -> bool {
+    matches!(
+        key_type,
+        DataType::Int32 | DataType::UInt32 | DataType::Int64 | DataType::UInt64
+    )
+}
+
 impl Default for SubstrFunc {
     fn default() -> Self {
         Self::new()
@@ -74,10 +69,12 @@ impl Default for SubstrFunc {
 
 impl SubstrFunc {
     pub fn new() -> Self {
-        let string = Coercion::new_exact(TypeSignatureClass::Native(logical_string()));
+        let string = Coercion::new_exact(TypeSignatureClass::Native(logical_string()))
+            .with_encoding_preservation(EncodingPreservation::dictionary());
+        // Accept all integer types but cast them to i64
         let int64 = Coercion::new_implicit(
             TypeSignatureClass::Native(logical_int64()),
-            vec![TypeSignatureClass::Native(logical_int32())],
+            vec![TypeSignatureClass::Integer],
             NativeType::Int64,
         );
         Self {
@@ -104,10 +101,6 @@ impl SubstrFunc {
 }
 
 impl ScalarUDFImpl for SubstrFunc {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn name(&self) -> &str {
         "substr"
     }
@@ -116,15 +109,43 @@ impl ScalarUDFImpl for SubstrFunc {
         &self.signature
     }
 
-    // `SubstrFunc` always generates `Utf8View` output for its efficiency.
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        Ok(DataType::Utf8View)
+    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+        Ok(match &arg_types[0] {
+            DataType::Dictionary(key_type, value_type) if !is_wide_key(key_type) => {
+                value_type.as_ref().clone()
+            }
+            other => other.clone(),
+        })
     }
 
-    fn invoke_with_args(
-        &self,
-        args: datafusion_expr::ScalarFunctionArgs,
-    ) -> Result<ColumnarValue> {
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        if let DataType::Dictionary(key_type, value_type) = args.args[0].data_type()
+            && !is_wide_key(&key_type)
+        {
+            // Per-row start/length can produce more distinct values than a
+            // narrow key type can index, so decode instead.
+            let mut args = args.args;
+            args[0] = args[0].cast_to(&value_type, None)?;
+            return make_scalar_function(substr, vec![])(&args);
+        }
+
+        if let ColumnarValue::Array(array) = &args.args[0]
+            && matches!(array.data_type(), DataType::Dictionary(_, _))
+            && array.as_any_dictionary().values().len() <= array.len()
+            && args.args[1..]
+                .iter()
+                .all(|v| matches!(v, ColumnarValue::Scalar(_)))
+        {
+            // Fast path: substr the N_distinct values, reuse the keys.
+            let result = map_dictionary_values(array, |values| {
+                let mut inner = Vec::with_capacity(args.args.len());
+                inner.push(ColumnarValue::Array(Arc::clone(values)));
+                inner.extend_from_slice(&args.args[1..]);
+                make_scalar_function(substr, vec![])(&inner)?.into_array(values.len())
+            })?;
+            return Ok(ColumnarValue::Array(result));
+        }
+
         make_scalar_function(substr, vec![])(&args.args)
     }
 
@@ -137,23 +158,27 @@ impl ScalarUDFImpl for SubstrFunc {
     }
 }
 
-/// Extracts the substring of string starting at the start'th character, and extending for count characters if that is specified. (Same as substring(string from start for count).)
-/// substr('alphabet', 3) = 'phabet'
-/// substr('alphabet', 3, 2) = 'ph'
-/// The implementation uses UTF-8 code points as characters
+/// Dispatches `substr` to the appropriate string array implementation.
 fn substr(args: &[ArrayRef]) -> Result<ArrayRef> {
     match args[0].data_type() {
         DataType::Utf8 => {
             let string_array = args[0].as_string::<i32>();
-            string_substr::<_>(string_array, &args[1..])
+            generic_string_substr(string_array, &args[1..])
         }
         DataType::LargeUtf8 => {
             let string_array = args[0].as_string::<i64>();
-            string_substr::<_>(string_array, &args[1..])
+            generic_string_substr(string_array, &args[1..])
         }
         DataType::Utf8View => {
             let string_array = args[0].as_string_view();
             string_view_substr(string_array, &args[1..])
+        }
+        DataType::Dictionary(_, _) => {
+            let array = &args[0];
+            downcast_dictionary_array! {
+                array => dictionary_substr(array, &args[1..]),
+                _ => unreachable!("substr matched a dictionary array"),
+            }
         }
         other => exec_err!(
             "Unsupported data type {other:?} for function substr,\
@@ -162,67 +187,90 @@ fn substr(args: &[ArrayRef]) -> Result<ArrayRef> {
     }
 }
 
-// Convert the given `start` and `count` to valid byte indices within `input` string
-//
-// Input `start` and `count` are equivalent to PostgreSQL's `substr(s, start, count)`
-// `start` is 1-based, if `count` is not provided count to the end of the string
-// Input indices are character-based, and return values are byte indices
-// The input bounds can be outside string bounds, this function will return
-// the intersection between input bounds and valid string bounds
-// `input_ascii_only` is used to optimize this function if `input` is ASCII-only
-//
-// * Example
-// 'Hi🌏' in-mem (`[]` for one char, `x` for one byte): [x][x][xxxx]
-// `get_true_start_end('Hi🌏', 1, None) -> (0, 6)`
-// `get_true_start_end('Hi🌏', 1, 1) -> (0, 1)`
-// `get_true_start_end('Hi🌏', -10, 2) -> (0, 0)`
+fn dictionary_substr<K: ArrowDictionaryKeyType>(
+    dictionary: &DictionaryArray<K>,
+    args: &[ArrayRef],
+) -> Result<ArrayRef> {
+    // Only wide key types reach here, so one key per row always fits.
+    let decoded = take(dictionary.values().as_ref(), dictionary.keys(), None)?;
+    let mut row_args = vec![decoded];
+    row_args.extend(args.iter().cloned());
+    let values = substr(&row_args)?;
+    let keys = (0..values.len())
+        .map(|i| K::Native::from_usize(i).unwrap())
+        .collect::<Vec<_>>();
+    let keys = PrimitiveArray::<K>::new(keys.into(), values.nulls().cloned());
+    Ok(Arc::new(DictionaryArray::<K>::try_new(keys, values)?))
+}
+
+/// Convert the given `start` and `count` to valid byte indices within `input` string.
+///
+/// Input `start` and `count` are equivalent to PostgreSQL's `substr(s, start, count)`.
+/// `start` is 1-based; if `count` is not provided, returns indices to the end of the string.
+/// Input indices are character-based, and return values are byte indices.
+/// The input bounds can be outside string bounds; this function will return
+/// the intersection between input bounds and valid string bounds.
+/// `is_input_ascii_only` is used to optimize this function if `input` is ASCII-only.
+///
+/// # Example
+/// ```text
+/// 'Hi🌏' in-mem (`[]` for one char, `x` for one byte): [x][x][xxxx]
+/// get_true_start_end('Hi🌏', 1, None) -> Ok((0, 6))
+/// get_true_start_end('Hi🌏', 1, Some(1)) -> Ok((0, 1))
+/// get_true_start_end('Hi🌏', -10, Some(2)) -> Ok((0, 0))
+/// ```
 pub fn get_true_start_end(
     input: &str,
     start: i64,
-    count: Option<u64>,
+    count: Option<i64>,
     is_input_ascii_only: bool,
-) -> (usize, usize) {
-    let start = start.checked_sub(1).unwrap_or(start);
+) -> Result<(usize, usize)> {
+    if let Some(count) = count
+        && count < 0
+    {
+        return exec_err!("negative count not allowed: {count}");
+    }
+
+    // The caller-provided `start` is 1-indexed.
+    let Some(start) = start.checked_sub(1) else {
+        return exec_err!("start position overflow: {start}");
+    };
 
     let end = match count {
-        Some(count) => start + count as i64,
+        Some(count) => start.saturating_add(count),
         None => input.len() as i64,
     };
-    let count_to_end = count.is_some();
 
     let start = start.clamp(0, input.len() as i64) as usize;
     let end = end.clamp(0, input.len() as i64) as usize;
-    let count = end - start;
 
-    // If input is ASCII-only, byte-based indices equals to char-based indices
+    // If input is ASCII-only, byte-based indices equal char-based indices
     if is_input_ascii_only {
-        return (start, end);
+        return Ok((start, end));
     }
 
-    // Otherwise, calculate byte indices from char indices
-    // Note this decoding is relatively expensive for this simple `substr` function,,
-    // so the implementation attempts to decode in one pass (and caused the complexity)
-    let (mut st, mut ed) = (input.len(), input.len());
-    let mut start_counting = false;
-    let mut cnt = 0;
-    for (char_cnt, (byte_cnt, _)) in input.char_indices().enumerate() {
-        if char_cnt == start {
-            st = byte_cnt;
-            if count_to_end {
-                start_counting = true;
-            } else {
+    // Otherwise, calculate byte indices from char indices.  We initialize both
+    // `byte_start` and `byte_end` to the string length to handle cases where
+    // the requested 'start' or 'end' positions are at or beyond the end of the
+    // string (resulting in an empty substring).
+    let mut byte_start = input.len();
+    let mut byte_end = input.len();
+
+    for (char_idx, (byte_idx, _)) in input.char_indices().enumerate() {
+        if char_idx == start {
+            byte_start = byte_idx;
+            // If no length is specified, we only need the start offset.
+            if count.is_none() {
                 break;
             }
         }
-        if start_counting {
-            if cnt == count {
-                ed = byte_cnt;
-                break;
-            }
-            cnt += 1;
+        if char_idx == end {
+            byte_end = byte_idx;
+            break;
         }
     }
-    (st, ed)
+
+    Ok((byte_start, byte_end))
 }
 
 // String characters are variable length encoded in UTF-8, `substr()` function's
@@ -247,7 +295,7 @@ pub fn enable_ascii_fast_path<'a, V: StringArrayType<'a>>(
 
             // HACK: can be simplified if function has specialized
             // implementation for `ScalarValue` (implement without `make_scalar_function()`)
-            let avg_prefix_len = start
+            let total_prefix_len = start
                 .iter()
                 .zip(count.iter())
                 .take(n_sample)
@@ -255,11 +303,11 @@ pub fn enable_ascii_fast_path<'a, V: StringArrayType<'a>>(
                     let start = start.unwrap_or(0);
                     let count = count.unwrap_or(0);
                     // To get substring, need to decode from 0 to start+count instead of start to start+count
-                    start + count
+                    start.saturating_add(count)
                 })
-                .sum::<i64>();
+                .fold(0i64, |acc, val| acc.saturating_add(val));
 
-            avg_prefix_len as f64 / n_sample as f64 <= short_prefix_threshold
+            (total_prefix_len as f64 / n_sample as f64) <= short_prefix_threshold
         }
         None => false,
     };
@@ -272,104 +320,40 @@ pub fn enable_ascii_fast_path<'a, V: StringArrayType<'a>>(
     }
 }
 
-// The decoding process refs the trait at: arrow/arrow-data/src/byte_view.rs:44
-// From<u128> for ByteView
 fn string_view_substr(
     string_view_array: &StringViewArray,
     args: &[ArrayRef],
 ) -> Result<ArrayRef> {
-    let mut views_buf = Vec::with_capacity(string_view_array.len());
-    let mut null_builder = NullBufferBuilder::new(string_view_array.len());
-
     let start_array = as_int64_array(&args[0])?;
-    let count_array_opt = if args.len() == 2 {
-        Some(as_int64_array(&args[1])?)
-    } else {
-        None
-    };
+    let count_array_opt = args.get(1).map(|a| as_int64_array(a)).transpose()?;
 
-    let enable_ascii_fast_path =
+    let is_ascii =
         enable_ascii_fast_path(&string_view_array, start_array, count_array_opt);
 
-    // In either case of `substr(s, i)` or `substr(s, i, cnt)`
-    // If any of input argument is `NULL`, the result is `NULL`
-    match args.len() {
-        1 => {
-            for ((str_opt, raw_view), start_opt) in string_view_array
-                .iter()
-                .zip(string_view_array.views().iter())
-                .zip(start_array.iter())
-            {
-                if let (Some(str), Some(start)) = (str_opt, start_opt) {
-                    let (start, end) =
-                        get_true_start_end(str, start, None, enable_ascii_fast_path);
-                    let substr = &str[start..end];
+    // Combine null bitmaps from all inputs in bulk.
+    let nulls = NullBuffer::union_many([
+        string_view_array.nulls(),
+        start_array.nulls(),
+        count_array_opt.and_then(|a| a.nulls()),
+    ]);
 
-                    make_and_append_view(
-                        &mut views_buf,
-                        &mut null_builder,
-                        raw_view,
-                        substr,
-                        start as u32,
-                    );
-                } else {
-                    null_builder.append_null();
-                    views_buf.push(0);
-                }
-            }
-        }
-        2 => {
-            let count_array = count_array_opt.unwrap();
-            for (((str_opt, raw_view), start_opt), count_opt) in string_view_array
-                .iter()
-                .zip(string_view_array.views().iter())
-                .zip(start_array.iter())
-                .zip(count_array.iter())
-            {
-                if let (Some(str), Some(start), Some(count)) =
-                    (str_opt, start_opt, count_opt)
-                {
-                    if count < 0 {
-                        return exec_err!(
-                            "negative substring length not allowed: substr(<str>, {start}, {count})"
-                        );
-                    } else {
-                        if start == i64::MIN {
-                            return exec_err!(
-                                "negative overflow when calculating skip value"
-                            );
-                        }
-                        let (start, end) = get_true_start_end(
-                            str,
-                            start,
-                            Some(count as u64),
-                            enable_ascii_fast_path,
-                        );
-                        let substr = &str[start..end];
+    let mut views_buf = Vec::with_capacity(string_view_array.len());
 
-                        make_and_append_view(
-                            &mut views_buf,
-                            &mut null_builder,
-                            raw_view,
-                            substr,
-                            start as u32,
-                        );
-                    }
-                } else {
-                    null_builder.append_null();
-                    views_buf.push(0);
-                }
-            }
+    for (i, raw_view) in string_view_array.views().iter().enumerate() {
+        if nulls.as_ref().is_some_and(|n| n.is_null(i)) {
+            views_buf.push(0);
+            continue;
         }
-        other => {
-            return exec_err!(
-                "substr was called with {other} arguments. It requires 2 or 3."
-            );
-        }
+
+        let string = string_view_array.value(i);
+        let start = start_array.value(i);
+        let count = count_array_opt.map(|a| a.value(i));
+
+        let (byte_start, byte_end) = get_true_start_end(string, start, count, is_ascii)?;
+        views_buf.push(sub_view(*raw_view, string.as_bytes(), byte_start..byte_end));
     }
 
     let views_buf = ScalarBuffer::from(views_buf);
-    let nulls_buf = null_builder.finish();
 
     // Safety:
     // (1) The blocks of the given views are all provided
@@ -378,100 +362,60 @@ fn string_view_substr(
     unsafe {
         let array = StringViewArray::new_unchecked(
             views_buf,
-            string_view_array.data_buffers().to_vec(),
-            nulls_buf,
+            Arc::clone(string_view_array.data_buffers()),
+            nulls,
         );
         Ok(Arc::new(array) as ArrayRef)
     }
 }
 
-fn string_substr<'a, V>(string_array: V, args: &[ArrayRef]) -> Result<ArrayRef>
-where
-    V: StringArrayType<'a>,
-{
+fn generic_string_substr<T: OffsetSizeTrait>(
+    string_array: &GenericStringArray<T>,
+    args: &[ArrayRef],
+) -> Result<ArrayRef> {
     let start_array = as_int64_array(&args[0])?;
-    let count_array_opt = if args.len() == 2 {
-        Some(as_int64_array(&args[1])?)
-    } else {
-        None
-    };
+    let count_array_opt = args.get(1).map(|a| as_int64_array(a)).transpose()?;
 
-    let enable_ascii_fast_path =
-        enable_ascii_fast_path(&string_array, start_array, count_array_opt);
+    let is_ascii = enable_ascii_fast_path(&string_array, start_array, count_array_opt);
+    let nulls = NullBuffer::union_many([
+        string_array.nulls(),
+        start_array.nulls(),
+        count_array_opt.and_then(|a| a.nulls()),
+    ]);
 
-    match args.len() {
-        1 => {
-            let iter = ArrayIter::new(string_array);
-            let mut result_builder = StringViewBuilder::new();
-            for (string, start) in iter.zip(start_array.iter()) {
-                match (string, start) {
-                    (Some(string), Some(start)) => {
-                        let (start, end) = get_true_start_end(
-                            string,
-                            start,
-                            None,
-                            enable_ascii_fast_path,
-                        ); // start, end is byte-based
-                        let substr = &string[start..end];
-                        result_builder.append_value(substr);
-                    }
-                    _ => {
-                        result_builder.append_null();
-                    }
-                }
+    let result = (0..string_array.len())
+        .map(|i| {
+            if nulls.as_ref().is_some_and(|n| n.is_null(i)) {
+                return Ok(None);
             }
-            Ok(Arc::new(result_builder.finish()) as ArrayRef)
-        }
-        2 => {
-            let iter = ArrayIter::new(string_array);
-            let count_array = count_array_opt.unwrap();
-            let mut result_builder = StringViewBuilder::new();
 
-            for ((string, start), count) in
-                iter.zip(start_array.iter()).zip(count_array.iter())
-            {
-                match (string, start, count) {
-                    (Some(string), Some(start), Some(count)) => {
-                        if count < 0 {
-                            return exec_err!(
-                                "negative substring length not allowed: substr(<str>, {start}, {count})"
-                            );
-                        } else {
-                            if start == i64::MIN {
-                                return exec_err!(
-                                    "negative overflow when calculating skip value"
-                                );
-                            }
-                            let (start, end) = get_true_start_end(
-                                string,
-                                start,
-                                Some(count as u64),
-                                enable_ascii_fast_path,
-                            ); // start, end is byte-based
-                            let substr = &string[start..end];
-                            result_builder.append_value(substr);
-                        }
-                    }
-                    _ => {
-                        result_builder.append_null();
-                    }
-                }
-            }
-            Ok(Arc::new(result_builder.finish()) as ArrayRef)
-        }
-        other => {
-            exec_err!("substr was called with {other} arguments. It requires 2 or 3.")
-        }
-    }
+            let string = string_array.value(i);
+            let start = start_array.value(i);
+            let count = count_array_opt.map(|a| a.value(i));
+
+            let (byte_start, byte_end) =
+                get_true_start_end(string, start, count, is_ascii)?;
+            Ok(Some(&string[byte_start..byte_end]))
+        })
+        .collect::<Result<GenericStringArray<T>>>()?;
+
+    Ok(Arc::new(result) as ArrayRef)
 }
 
 #[cfg(test)]
 mod tests {
-    use arrow::array::{Array, StringViewArray};
-    use arrow::datatypes::DataType::Utf8View;
+    use std::sync::Arc;
 
+    use arrow::array::{
+        Array, ArrayRef, AsArray, DictionaryArray, Int64Array, LargeStringArray,
+        StringArray, StringViewArray,
+    };
+    use arrow::datatypes::DataType::{LargeUtf8, Utf8, Utf8View};
+    use arrow::datatypes::{DataType, Field, Int32Type};
+
+    use datafusion_common::config::ConfigOptions;
     use datafusion_common::{Result, ScalarValue, exec_err};
-    use datafusion_expr::{ColumnarValue, ScalarUDFImpl};
+    use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl};
 
     use crate::unicode::substr::SubstrFunc;
     use crate::utils::test::test_function;
@@ -578,8 +522,21 @@ mod tests {
             ],
             Ok(Some("alphabet")),
             &str,
-            Utf8View,
-            StringViewArray
+            Utf8,
+            StringArray
+        );
+        test_function!(
+            SubstrFunc::new(),
+            vec![
+                ColumnarValue::Scalar(ScalarValue::LargeUtf8(Some(
+                    "alphabet".to_string()
+                ))),
+                ColumnarValue::Scalar(ScalarValue::from(0i64)),
+            ],
+            Ok(Some("alphabet")),
+            &str,
+            LargeUtf8,
+            LargeStringArray
         );
         test_function!(
             SubstrFunc::new(),
@@ -589,8 +546,8 @@ mod tests {
             ],
             Ok(Some("ésoj")),
             &str,
-            Utf8View,
-            StringViewArray
+            Utf8,
+            StringArray
         );
         test_function!(
             SubstrFunc::new(),
@@ -600,8 +557,8 @@ mod tests {
             ],
             Ok(Some("joséésoj")),
             &str,
-            Utf8View,
-            StringViewArray
+            Utf8,
+            StringArray
         );
         test_function!(
             SubstrFunc::new(),
@@ -611,8 +568,8 @@ mod tests {
             ],
             Ok(Some("alphabet")),
             &str,
-            Utf8View,
-            StringViewArray
+            Utf8,
+            StringArray
         );
         test_function!(
             SubstrFunc::new(),
@@ -622,8 +579,8 @@ mod tests {
             ],
             Ok(Some("lphabet")),
             &str,
-            Utf8View,
-            StringViewArray
+            Utf8,
+            StringArray
         );
         test_function!(
             SubstrFunc::new(),
@@ -633,8 +590,8 @@ mod tests {
             ],
             Ok(Some("phabet")),
             &str,
-            Utf8View,
-            StringViewArray
+            Utf8,
+            StringArray
         );
         test_function!(
             SubstrFunc::new(),
@@ -644,8 +601,8 @@ mod tests {
             ],
             Ok(Some("alphabet")),
             &str,
-            Utf8View,
-            StringViewArray
+            Utf8,
+            StringArray
         );
         test_function!(
             SubstrFunc::new(),
@@ -655,8 +612,8 @@ mod tests {
             ],
             Ok(Some("")),
             &str,
-            Utf8View,
-            StringViewArray
+            Utf8,
+            StringArray
         );
         test_function!(
             SubstrFunc::new(),
@@ -666,8 +623,8 @@ mod tests {
             ],
             Ok(None),
             &str,
-            Utf8View,
-            StringViewArray
+            Utf8,
+            StringArray
         );
         test_function!(
             SubstrFunc::new(),
@@ -678,8 +635,8 @@ mod tests {
             ],
             Ok(Some("ph")),
             &str,
-            Utf8View,
-            StringViewArray
+            Utf8,
+            StringArray
         );
         test_function!(
             SubstrFunc::new(),
@@ -690,8 +647,8 @@ mod tests {
             ],
             Ok(Some("phabet")),
             &str,
-            Utf8View,
-            StringViewArray
+            Utf8,
+            StringArray
         );
         test_function!(
             SubstrFunc::new(),
@@ -702,8 +659,8 @@ mod tests {
             ],
             Ok(Some("alph")),
             &str,
-            Utf8View,
-            StringViewArray
+            Utf8,
+            StringArray
         );
         // starting from 5 (10 + -5)
         test_function!(
@@ -715,8 +672,8 @@ mod tests {
             ],
             Ok(Some("alph")),
             &str,
-            Utf8View,
-            StringViewArray
+            Utf8,
+            StringArray
         );
         // starting from -1 (4 + -5)
         test_function!(
@@ -728,8 +685,8 @@ mod tests {
             ],
             Ok(Some("")),
             &str,
-            Utf8View,
-            StringViewArray
+            Utf8,
+            StringArray
         );
         // starting from 0 (5 + -5)
         test_function!(
@@ -741,8 +698,8 @@ mod tests {
             ],
             Ok(Some("")),
             &str,
-            Utf8View,
-            StringViewArray
+            Utf8,
+            StringArray
         );
         test_function!(
             SubstrFunc::new(),
@@ -753,8 +710,8 @@ mod tests {
             ],
             Ok(None),
             &str,
-            Utf8View,
-            StringViewArray
+            Utf8,
+            StringArray
         );
         test_function!(
             SubstrFunc::new(),
@@ -765,8 +722,8 @@ mod tests {
             ],
             Ok(None),
             &str,
-            Utf8View,
-            StringViewArray
+            Utf8,
+            StringArray
         );
         test_function!(
             SubstrFunc::new(),
@@ -775,10 +732,10 @@ mod tests {
                 ColumnarValue::Scalar(ScalarValue::from(1i64)),
                 ColumnarValue::Scalar(ScalarValue::from(-1i64)),
             ],
-            exec_err!("negative substring length not allowed: substr(<str>, 1, -1)"),
+            exec_err!("negative count not allowed: -1"),
             &str,
-            Utf8View,
-            StringViewArray
+            Utf8,
+            StringArray
         );
         test_function!(
             SubstrFunc::new(),
@@ -789,8 +746,8 @@ mod tests {
             ],
             Ok(Some("és")),
             &str,
-            Utf8View,
-            StringViewArray
+            Utf8,
+            StringArray
         );
         #[cfg(not(feature = "unicode_expressions"))]
         test_function!(
@@ -803,32 +760,100 @@ mod tests {
                 "function substr requires compilation with feature flag: unicode_expressions."
             ),
             &str,
-            Utf8View,
-            StringViewArray
+            Utf8,
+            StringArray
         );
         test_function!(
             SubstrFunc::new(),
             vec![
                 ColumnarValue::Scalar(ScalarValue::from("abc")),
-                ColumnarValue::Scalar(ScalarValue::from(-9223372036854775808i64)),
+                ColumnarValue::Scalar(ScalarValue::from(i64::MIN)),
             ],
-            Ok(Some("abc")),
+            exec_err!("start position overflow: -9223372036854775808"),
             &str,
-            Utf8View,
-            StringViewArray
+            Utf8,
+            StringArray
         );
         test_function!(
             SubstrFunc::new(),
             vec![
                 ColumnarValue::Scalar(ScalarValue::from("overflow")),
-                ColumnarValue::Scalar(ScalarValue::from(-9223372036854775808i64)),
+                ColumnarValue::Scalar(ScalarValue::from(i64::MIN)),
                 ColumnarValue::Scalar(ScalarValue::from(1i64)),
             ],
-            exec_err!("negative overflow when calculating skip value"),
+            exec_err!("start position overflow: -9223372036854775808"),
             &str,
-            Utf8View,
-            StringViewArray
+            Utf8,
+            StringArray
         );
+        test_function!(
+            SubstrFunc::new(),
+            vec![
+                ColumnarValue::Scalar(ScalarValue::from("large count")),
+                ColumnarValue::Scalar(ScalarValue::from(2i64)),
+                ColumnarValue::Scalar(ScalarValue::from(i64::MAX)),
+            ],
+            Ok(Some("arge count")),
+            &str,
+            Utf8,
+            StringArray
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_sliced_string_array_array_args() -> Result<()> {
+        let string_array = Arc::new(StringArray::from(vec![
+            "skipped_prefix_value",
+            "alphabet_long_string",
+            "joséésojanother_long",
+        ])) as ArrayRef;
+        let string_array = string_array.slice(1, 2);
+        let start_array = Arc::new(Int64Array::from(vec![3, 5])) as ArrayRef;
+        let count_array = Arc::new(Int64Array::from(vec![15, 14])) as ArrayRef;
+
+        let result = super::substr(&[string_array, start_array, count_array])?;
+        let result = result.as_string::<i32>();
+
+        assert_eq!(result.value(0), "phabet_long_str");
+        assert_eq!(result.value(1), "ésojanother_lo");
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_substr_dict_fast_path_preserves_encoding() -> Result<()> {
+        let dict_type = DataType::Dictionary(Box::new(DataType::Int32), Box::new(Utf8));
+        let keys = arrow::array::Int32Array::from(vec![0, 1, 0, 2, 1]);
+        let values = StringArray::from(vec!["silver", "copper", "golden"]);
+        let dict: ArrayRef = Arc::new(
+            DictionaryArray::<Int32Type>::try_new(keys, Arc::new(values)).unwrap(),
+        );
+
+        let result = SubstrFunc::new()
+            .invoke_with_args(ScalarFunctionArgs {
+                args: vec![
+                    ColumnarValue::Array(dict),
+                    ColumnarValue::Scalar(ScalarValue::from(1i64)),
+                    ColumnarValue::Scalar(ScalarValue::from(3i64)),
+                ],
+                arg_fields: vec![
+                    Arc::new(Field::new("s", dict_type.clone(), true)),
+                    Arc::new(Field::new("start", DataType::Int64, false)),
+                    Arc::new(Field::new("len", DataType::Int64, false)),
+                ],
+                number_rows: 5,
+                return_field: Arc::new(Field::new("r", dict_type, true)),
+                config_options: Arc::new(ConfigOptions::default()),
+            })?
+            .into_array(5)?;
+
+        assert!(matches!(result.data_type(), DataType::Dictionary(_, v) if **v == Utf8));
+        let out = result.as_dictionary::<Int32Type>();
+        let v = out.values().as_string::<i32>();
+        assert_eq!(v.len(), 3);
+        assert_eq!((v.value(0), v.value(1), v.value(2)), ("sil", "cop", "gol"));
 
         Ok(())
     }

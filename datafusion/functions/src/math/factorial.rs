@@ -1,22 +1,8 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use arrow::array::{ArrayRef, AsArray, Int64Array};
-use std::any::Any;
 use std::sync::Arc;
 
 use arrow::datatypes::DataType::Int64;
@@ -29,11 +15,12 @@ use datafusion_expr::{
     ColumnarValue, Documentation, ScalarFunctionArgs, ScalarUDFImpl, Signature,
     Volatility,
 };
+use datafusion_expr_common::sort_properties::{ExprProperties, SortProperties};
 use datafusion_macros::user_doc;
 
 #[user_doc(
     doc_section(label = "Math Functions"),
-    description = "Factorial. Returns 1 if value is less than 2.",
+    description = "Factorial of a non-negative integer. Errors if the argument is negative or the result overflows.",
     syntax_example = "factorial(numeric_expression)",
     sql_example = r#"```sql
 > SELECT factorial(5);
@@ -65,10 +52,6 @@ impl FactorialFunc {
 }
 
 impl ScalarUDFImpl for FactorialFunc {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn name(&self) -> &str {
         "factorial"
     }
@@ -79,6 +62,10 @@ impl ScalarUDFImpl for FactorialFunc {
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
         Ok(Int64)
+    }
+
+    fn is_strict(&self) -> bool {
+        true
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -117,6 +104,16 @@ impl ScalarUDFImpl for FactorialFunc {
         }
     }
 
+    fn output_ordering(&self, inputs: &[ExprProperties]) -> Result<SortProperties> {
+        // Keep the same ordering as the input
+        Ok(inputs[0].sort_properties)
+    }
+
+    fn strictly_order_preserving(&self, _inputs: &[ExprProperties]) -> Result<bool> {
+        // factorial(0) == factorial(1) == 1 so ordering is not preserved
+        Ok(false)
+    }
+
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
     }
@@ -148,7 +145,7 @@ const FACTORIALS: [i64; 21] = [
 
 fn compute_factorial(n: i64) -> Result<i64> {
     if n < 0 {
-        Ok(1)
+        exec_err!("factorial of a negative number is undefined")
     } else if n < FACTORIALS.len() as i64 {
         Ok(FACTORIALS[n as usize])
     } else {

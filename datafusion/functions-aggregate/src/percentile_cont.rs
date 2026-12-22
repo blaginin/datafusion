@@ -1,49 +1,46 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::marker::PhantomData;
 use std::mem::{size_of, size_of_val};
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrowNumericType, BooleanArray, ListArray, PrimitiveArray, PrimitiveBuilder,
+    ArrowNumericType, ArrowPrimitiveType, BooleanArray, ListArray, PrimitiveArray,
+    PrimitiveBuilder,
 };
 use arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use arrow::{
     array::{Array, ArrayRef, AsArray},
-    datatypes::{
-        ArrowNativeType, DataType, Field, FieldRef, Float16Type, Float32Type, Float64Type,
-    },
+    datatypes::{DataType, Field, FieldRef, Float16Type, Float32Type, Float64Type},
 };
 
+use num_traits::AsPrimitive;
+
 use arrow::array::ArrowNativeTypeOp;
+use arrow::compute::DecimalCast;
+use arrow::datatypes::{
+    ArrowNativeType, Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type,
+    DecimalType,
+};
+use datafusion_common::hash_utils::RandomState;
 use datafusion_common::internal_err;
 use datafusion_common::types::{NativeType, logical_float64};
+use datafusion_common::utils::memory::estimate_memory_size;
 use datafusion_functions_aggregate_common::noop_accumulator::NoopAccumulator;
 
 use crate::min_max::{max_udaf, min_udaf};
 use datafusion_common::{
-    Result, ScalarValue, internal_datafusion_err, utils::take_function_args,
+    Result, ScalarValue, exec_datafusion_err, internal_datafusion_err,
+    utils::{SingleRowListArrayBuilder, take_function_args},
 };
 use datafusion_expr::utils::format_state_name;
 use datafusion_expr::{
     Accumulator, AggregateUDFImpl, Coercion, Documentation, Expr, Signature,
-    TypeSignatureClass, Volatility,
+    TypeSignature, TypeSignatureClass, Volatility,
 };
 use datafusion_expr::{EmitTo, GroupsAccumulator};
 use datafusion_expr::{
@@ -53,12 +50,12 @@ use datafusion_expr::{
 };
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::accumulate::accumulate;
 use datafusion_functions_aggregate_common::aggregate::groups_accumulator::nulls::filtered_null_mask;
-use datafusion_functions_aggregate_common::utils::{GenericDistinctBuffer, Hashable};
+use datafusion_functions_aggregate_common::utils::Hashable;
 use datafusion_macros::user_doc;
 
-use crate::utils::validate_percentile_expr;
+use crate::utils::PercentileParam;
 
-/// Precision multiplier for linear interpolation calculations.
+/// Precision multiplier for decimal linear interpolation.
 ///
 /// This value of 1,000,000 was chosen to balance precision with overflow safety:
 /// - Provides 6 decimal places of precision for the fractional component
@@ -66,8 +63,14 @@ use crate::utils::validate_percentile_expr;
 /// - Sufficient precision for most statistical applications
 ///
 /// The interpolation formula: `lower + (upper - lower) * fraction`
-/// is computed as: `lower + ((upper - lower) * (fraction * PRECISION)) / PRECISION`
-/// to avoid floating-point operations on integer types while maintaining precision.
+/// is computed as: `lower + ((upper - lower) * round(fraction * PRECISION)) / PRECISION`
+/// in exact integer arithmetic, and the result is truncated toward zero once at the
+/// input's scale. Rounding the fraction recovers weights such as 0.2 from their f64
+/// approximation (0.19999999999999996).
+///
+/// Only decimal interpolation is quantized this way. Float interpolation uses the
+/// unquantized fraction in f64 and casts back to the native type, which avoids
+/// overflowing Float16 intermediates.
 const INTERPOLATION_PRECISION: usize = 1_000_000;
 
 create_func!(PercentileCont, percentile_cont_udaf);
@@ -93,11 +96,11 @@ pub fn percentile_cont(order_by: Sort, percentile: Expr) -> Expr {
     syntax_example = "percentile_cont(percentile) WITHIN GROUP (ORDER BY expression)",
     sql_example = r#"```sql
 > SELECT percentile_cont(0.75) WITHIN GROUP (ORDER BY column_name) FROM table_name;
-+----------------------------------------------------------+
++-----------------------------------------------------------+
 | percentile_cont(0.75) WITHIN GROUP (ORDER BY column_name) |
-+----------------------------------------------------------+
-| 45.5                                                     |
-+----------------------------------------------------------+
++-----------------------------------------------------------+
+| 45.5                                                      |
++-----------------------------------------------------------+
 ```
 
 An alternate syntax is also supported:
@@ -137,18 +140,30 @@ impl Default for PercentileCont {
 impl PercentileCont {
     pub fn new() -> Self {
         Self {
-            signature: Signature::coercible(
+            signature: Signature::one_of(
                 vec![
-                    Coercion::new_implicit(
-                        TypeSignatureClass::Float,
-                        vec![TypeSignatureClass::Numeric],
-                        NativeType::Float64,
-                    ),
-                    Coercion::new_implicit(
-                        TypeSignatureClass::Native(logical_float64()),
-                        vec![TypeSignatureClass::Numeric],
-                        NativeType::Float64,
-                    ),
+                    // Decimal signature: decimals, percentile
+                    TypeSignature::Coercible(vec![
+                        // value
+                        Coercion::new_exact(TypeSignatureClass::Decimal),
+                        // percentile
+                        Coercion::new_implicit_native(
+                            logical_float64(),
+                            vec![TypeSignatureClass::Numeric],
+                        ),
+                    ]),
+                    // Float signature: float, percentile
+                    TypeSignature::Coercible(vec![
+                        Coercion::new_implicit(
+                            TypeSignatureClass::Float,
+                            vec![TypeSignatureClass::Numeric],
+                            NativeType::Float64,
+                        ),
+                        Coercion::new_implicit_native(
+                            logical_float64(),
+                            vec![TypeSignatureClass::Numeric],
+                        ),
+                    ]),
                 ],
                 Volatility::Immutable,
             )
@@ -160,10 +175,6 @@ impl PercentileCont {
 }
 
 impl AggregateUDFImpl for PercentileCont {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
     fn name(&self) -> &str {
         "percentile_cont"
     }
@@ -177,10 +188,7 @@ impl AggregateUDFImpl for PercentileCont {
     }
 
     fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        match &arg_types[0] {
-            DataType::Null => Ok(DataType::Float64),
-            dt => Ok(dt.clone()),
-        }
+        Ok(arg_types[0].clone())
     }
 
     fn state_fields(&self, args: StateFieldsArgs) -> Result<Vec<FieldRef>> {
@@ -210,44 +218,24 @@ impl AggregateUDFImpl for PercentileCont {
                 true,
             )
             .into(),
+            Field::new(
+                format_state_name(args.name, "percentile"),
+                DataType::Float64,
+                true,
+            )
+            .into(),
         ])
     }
 
     fn accumulator(&self, args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
-        let percentile = get_percentile(&args)?;
-
-        let input_dt = args.expr_fields[0].data_type();
-        if input_dt.is_null() {
-            return Ok(Box::new(NoopAccumulator::new(ScalarValue::Float64(None))));
-        }
-
-        if args.is_distinct {
-            match input_dt {
-                DataType::Float16 => Ok(Box::new(DistinctPercentileContAccumulator::<
-                    Float16Type,
-                >::new(percentile))),
-                DataType::Float32 => Ok(Box::new(DistinctPercentileContAccumulator::<
-                    Float32Type,
-                >::new(percentile))),
-                DataType::Float64 => Ok(Box::new(DistinctPercentileContAccumulator::<
-                    Float64Type,
-                >::new(percentile))),
-                dt => internal_err!("Unsupported datatype for percentile cont: {dt}"),
-            }
-        } else {
-            match input_dt {
-                DataType::Float16 => Ok(Box::new(
-                    PercentileContAccumulator::<Float16Type>::new(percentile),
-                )),
-                DataType::Float32 => Ok(Box::new(
-                    PercentileContAccumulator::<Float32Type>::new(percentile),
-                )),
-                DataType::Float64 => Ok(Box::new(
-                    PercentileContAccumulator::<Float64Type>::new(percentile),
-                )),
-                dt => internal_err!("Unsupported datatype for percentile cont: {dt}"),
-            }
-        }
+        // Always verify percentiles
+        let percentile = get_percentile_param(&args)?;
+        create_percentile_accumulator(
+            self.name(),
+            percentile,
+            args.expr_fields[0].data_type(),
+            args.is_distinct,
+        )
     }
 
     fn groups_accumulator_supported(&self, args: AccumulatorArgs) -> bool {
@@ -258,21 +246,13 @@ impl AggregateUDFImpl for PercentileCont {
         &self,
         args: AccumulatorArgs,
     ) -> Result<Box<dyn GroupsAccumulator>> {
-        let percentile = get_percentile(&args)?;
-
-        let input_dt = args.expr_fields[0].data_type();
-        match input_dt {
-            DataType::Float16 => Ok(Box::new(PercentileContGroupsAccumulator::<
-                Float16Type,
-            >::new(percentile))),
-            DataType::Float32 => Ok(Box::new(PercentileContGroupsAccumulator::<
-                Float32Type,
-            >::new(percentile))),
-            DataType::Float64 => Ok(Box::new(PercentileContGroupsAccumulator::<
-                Float64Type,
-            >::new(percentile))),
-            dt => internal_err!("Unsupported datatype for percentile cont: {dt}"),
-        }
+        // Always verify percentiles
+        let percentile = get_percentile_param(&args)?;
+        create_percentile_groups_accumulator(
+            self.name(),
+            percentile,
+            args.expr_fields[0].data_type(),
+        )
     }
 
     fn simplify(&self) -> Option<AggregateFunctionSimplification> {
@@ -290,22 +270,95 @@ impl AggregateUDFImpl for PercentileCont {
     }
 }
 
-fn get_percentile(args: &AccumulatorArgs) -> Result<f64> {
-    let percentile = validate_percentile_expr(&args.exprs[1], "PERCENTILE_CONT")?;
-
+fn get_percentile_param(args: &AccumulatorArgs) -> Result<PercentileParam> {
     let is_descending = args
         .order_bys
         .first()
         .map(|sort_expr| sort_expr.options.descending)
         .unwrap_or(false);
 
-    let percentile = if is_descending {
-        1.0 - percentile
-    } else {
-        percentile
-    };
-
+    let percentile =
+        PercentileParam::try_new(&args.exprs[1], "PERCENTILE_CONT", is_descending)?;
     Ok(percentile)
+}
+
+pub fn create_percentile_accumulator(
+    name: &str,
+    percentile: PercentileParam,
+    input_dt: &DataType,
+    is_distinct: bool,
+) -> Result<Box<dyn Accumulator>> {
+    // Null input evaluates to null
+    if input_dt.is_null() {
+        return Ok(Box::new(NoopAccumulator::default()));
+    }
+
+    macro_rules! helper {
+        ($t:ty, $i:ty, $dt:expr) => {
+            if is_distinct {
+                Ok(Box::new(DistinctPercentileContAccumulator::<$t, $i>::new(
+                    percentile,
+                    $dt.clone(),
+                )))
+            } else {
+                Ok(Box::new(PercentileContAccumulator::<$t, $i>::new(
+                    percentile,
+                    $dt.clone(),
+                )))
+            }
+        };
+    }
+    match input_dt {
+        DataType::Float16 => helper!(Float16Type, FloatInterpolator, input_dt),
+        DataType::Float32 => helper!(Float32Type, FloatInterpolator, input_dt),
+        DataType::Float64 => helper!(Float64Type, FloatInterpolator, input_dt),
+        DataType::Decimal32(_, _) => {
+            helper!(Decimal32Type, DecimalInterpolator, input_dt)
+        }
+        DataType::Decimal64(_, _) => {
+            helper!(Decimal64Type, DecimalInterpolator, input_dt)
+        }
+        DataType::Decimal128(_, _) => {
+            helper!(Decimal128Type, DecimalInterpolator, input_dt)
+        }
+        DataType::Decimal256(_, _) => {
+            helper!(Decimal256Type, DecimalInterpolator, input_dt)
+        }
+        dt => internal_err!("Unsupported datatype for {} with {}", name, dt),
+    }
+}
+
+pub fn create_percentile_groups_accumulator(
+    name: &str,
+    percentile: PercentileParam,
+    input_dt: &DataType,
+) -> Result<Box<dyn GroupsAccumulator>> {
+    macro_rules! helper {
+        ($t:ty, $i:ty, $dt:expr) => {
+            Ok(Box::new(PercentileContGroupsAccumulator::<$t, $i>::new(
+                percentile,
+                $dt.clone(),
+            )))
+        };
+    }
+    match input_dt {
+        DataType::Float16 => helper!(Float16Type, FloatInterpolator, input_dt),
+        DataType::Float32 => helper!(Float32Type, FloatInterpolator, input_dt),
+        DataType::Float64 => helper!(Float64Type, FloatInterpolator, input_dt),
+        DataType::Decimal32(_, _) => {
+            helper!(Decimal32Type, DecimalInterpolator, input_dt)
+        }
+        DataType::Decimal64(_, _) => {
+            helper!(Decimal64Type, DecimalInterpolator, input_dt)
+        }
+        DataType::Decimal128(_, _) => {
+            helper!(Decimal128Type, DecimalInterpolator, input_dt)
+        }
+        DataType::Decimal256(_, _) => {
+            helper!(Decimal256Type, DecimalInterpolator, input_dt)
+        }
+        dt => internal_err!("Unsupported datatype for {} with {}", name, dt),
+    }
 }
 
 fn simplify_percentile_cont_aggregate(
@@ -375,21 +428,34 @@ fn simplify_percentile_cont_aggregate(
 /// in the final evaluation step so that we avoid expensive conversions and
 /// allocations during `update_batch`.
 #[derive(Debug)]
-struct PercentileContAccumulator<T: ArrowNumericType + Debug> {
+struct PercentileContAccumulator<
+    T: ArrowNumericType + Debug,
+    I: PercentileInterpolator<T>,
+> {
     all_values: Vec<T::Native>,
-    percentile: f64,
+    percentile: PercentileParam,
+    data_type: DataType,
+    _interpolator: PhantomData<I>,
 }
 
-impl<T: ArrowNumericType + Debug> PercentileContAccumulator<T> {
-    fn new(percentile: f64) -> Self {
+impl<T: ArrowNumericType + Debug, I: PercentileInterpolator<T>>
+    PercentileContAccumulator<T, I>
+{
+    fn new(percentile: PercentileParam, data_type: DataType) -> Self {
         Self {
             all_values: vec![],
             percentile,
+            data_type,
+            _interpolator: PhantomData,
         }
     }
 }
 
-impl<T: ArrowNumericType + Debug> Accumulator for PercentileContAccumulator<T> {
+impl<T, I> Accumulator for PercentileContAccumulator<T, I>
+where
+    T: ArrowNumericType + Debug,
+    I: PercentileInterpolator<T> + 'static,
+{
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
         // Convert `all_values` to `ListArray` and return a single List ScalarValue
 
@@ -401,35 +467,63 @@ impl<T: ArrowNumericType + Debug> Accumulator for PercentileContAccumulator<T> {
         let values_array = PrimitiveArray::<T>::new(
             ScalarBuffer::from(std::mem::take(&mut self.all_values)),
             None,
-        );
+        )
+        .with_data_type(self.data_type.clone());
 
         // Build the result list array
         let list_array = ListArray::new(
-            Arc::new(Field::new_list_field(T::DATA_TYPE, true)),
+            Arc::new(Field::new_list_field(self.data_type.clone(), true)),
             offsets,
             Arc::new(values_array),
             None,
         );
 
-        Ok(vec![ScalarValue::List(Arc::new(list_array))])
+        Ok(vec![
+            ScalarValue::List(Arc::new(list_array)),
+            ScalarValue::Float64(self.percentile.get().ok()),
+        ])
     }
 
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        if values.len() > 1 {
+            self.percentile.resolve(&values[1])?;
+        }
+
         let values = values[0].as_primitive::<T>();
-        self.all_values.reserve(values.len() - values.null_count());
-        self.all_values.extend(values.iter().flatten());
+        let additional = values.len() - values.null_count();
+        self.all_values.try_reserve(additional).map_err(|e| {
+            exec_datafusion_err!(
+                "failed to reserve {additional} values for percentile_cont accumulator: {e}"
+            )
+        })?;
+        if values.null_count() > 0 {
+            self.all_values.extend(values.iter().flatten());
+        } else {
+            // Fast path: no nulls, so the values buffer can be appended wholesale.
+            self.all_values.extend_from_slice(values.values());
+        }
         Ok(())
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        if let Some(percentile_array) = states.get(1) {
+            self.percentile.resolve(percentile_array)?;
+        }
         let array = states[0].as_list::<i32>();
-        self.update_batch(&[array.value(0)])?;
+        // Feed all list elements from a batch
+        for values in array.iter().flatten() {
+            self.update_batch(&[values])?;
+        }
         Ok(())
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        let value = calculate_percentile::<T>(&mut self.all_values, self.percentile);
-        ScalarValue::new_primitive::<T>(value, &T::DATA_TYPE)
+        if self.all_values.is_empty() {
+            return ScalarValue::new_primitive::<T>(None, &self.data_type);
+        }
+        let percentile = self.percentile.effective_percentile()?;
+        let value = calculate_percentile::<T, I>(&mut self.all_values, percentile)?;
+        ScalarValue::new_primitive::<T>(value, &self.data_type)
     }
 
     fn size(&self) -> usize {
@@ -437,18 +531,27 @@ impl<T: ArrowNumericType + Debug> Accumulator for PercentileContAccumulator<T> {
     }
 
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        let mut to_remove: HashMap<ScalarValue, usize> = HashMap::new();
-        for i in 0..values[0].len() {
-            let v = ScalarValue::try_from_array(&values[0], i)?;
-            if !v.is_null() {
-                *to_remove.entry(v).or_default() += 1;
+        let arr = values[0].as_primitive::<T>();
+        let mut to_remove: HashMap<Hashable<T::Native>, usize, RandomState> =
+            HashMap::with_capacity_and_hasher(
+                arr.len() - arr.null_count(),
+                RandomState::default(),
+            );
+
+        if arr.null_count() > 0 {
+            for value in arr.iter().flatten() {
+                *to_remove.entry(Hashable(value)).or_default() += 1;
+            }
+        } else {
+            // Fast path: no nulls, so skip the per-element validity check.
+            for value in arr.values().iter() {
+                *to_remove.entry(Hashable(*value)).or_default() += 1;
             }
         }
 
         let mut i = 0;
         while i < self.all_values.len() {
-            let k =
-                ScalarValue::new_primitive::<T>(Some(self.all_values[i]), &T::DATA_TYPE)?;
+            let k = Hashable(self.all_values[i]);
             if let Some(count) = to_remove.get_mut(&k)
                 && *count > 0
             {
@@ -463,6 +566,15 @@ impl<T: ArrowNumericType + Debug> Accumulator for PercentileContAccumulator<T> {
             } else {
                 i += 1;
             }
+        }
+
+        // Retracting values that are not tracked means the accumulator state
+        // has diverged from the window frame; continuing would silently
+        // produce wrong results, so surface it as an error.
+        if !to_remove.is_empty() {
+            return internal_err!(
+                "percentile_cont retract_batch: retracted value(s) not present in the window"
+            );
         }
         Ok(())
     }
@@ -479,22 +591,69 @@ impl<T: ArrowNumericType + Debug> Accumulator for PercentileContAccumulator<T> {
 /// So values in each group will be stored in a `Vec<T>`, and the total group values
 /// will be actually organized as a `Vec<Vec<T>>`.
 #[derive(Debug)]
-struct PercentileContGroupsAccumulator<T: ArrowNumericType + Send> {
+struct PercentileContGroupsAccumulator<
+    T: ArrowNumericType + Debug,
+    I: PercentileInterpolator<T>,
+> {
     group_values: Vec<Vec<T::Native>>,
-    percentile: f64,
+    percentile: PercentileParam,
+    /// Per-group percentiles, only used when the percentile is given as a
+    /// column reference: it then has to be constant within each group, but
+    /// may differ between groups.
+    group_percentiles: Option<Vec<Option<f64>>>,
+    data_type: DataType,
+    _interpolator: PhantomData<I>,
 }
 
-impl<T: ArrowNumericType + Send> PercentileContGroupsAccumulator<T> {
-    fn new(percentile: f64) -> Self {
+impl<T: ArrowNumericType + Debug, I: PercentileInterpolator<T>>
+    PercentileContGroupsAccumulator<T, I>
+{
+    fn new(percentile: PercentileParam, data_type: DataType) -> Self {
+        let group_percentiles = percentile.is_col_ref().then(Vec::new);
         Self {
             group_values: vec![],
             percentile,
+            group_percentiles,
+            data_type,
+            _interpolator: PhantomData,
         }
+    }
+
+    /// Resolves the percentile of each group from the `percentiles` argument,
+    /// either per group or, for a literal percentile, once for all groups.
+    fn resolve_percentiles(
+        &mut self,
+        percentiles: &ArrayRef,
+        group_indices: &[usize],
+        opt_filter: Option<&BooleanArray>,
+        total_num_groups: usize,
+    ) -> Result<()> {
+        let Some(group_percentiles) = self.group_percentiles.as_mut() else {
+            return self.percentile.resolve(percentiles);
+        };
+        group_percentiles.resize(total_num_groups, None);
+
+        let percentiles = self.percentile.to_float64_array(percentiles)?;
+        for (row, (&group_index, value)) in
+            group_indices.iter().zip(percentiles.iter()).enumerate()
+        {
+            let Some(value) = value else { continue };
+            if opt_filter.is_some_and(|f| !f.is_valid(row) || !f.value(row)) {
+                continue;
+            }
+            group_percentiles[group_index] = Some(
+                self.percentile
+                    .resolve_group_value(group_percentiles[group_index], value)?,
+            );
+        }
+        Ok(())
     }
 }
 
-impl<T: ArrowNumericType + Send> GroupsAccumulator
-    for PercentileContGroupsAccumulator<T>
+impl<T, I> GroupsAccumulator for PercentileContGroupsAccumulator<T, I>
+where
+    T: ArrowNumericType + Debug + Send,
+    I: PercentileInterpolator<T> + 'static,
 {
     fn update_batch(
         &mut self,
@@ -503,8 +662,14 @@ impl<T: ArrowNumericType + Send> GroupsAccumulator
         opt_filter: Option<&BooleanArray>,
         total_num_groups: usize,
     ) -> Result<()> {
-        // For ordered-set aggregates, we only care about the ORDER BY column (first element)
-        // The percentile parameter is already stored in self.percentile
+        if values.len() > 1 {
+            self.resolve_percentiles(
+                &values[1],
+                group_indices,
+                opt_filter,
+                total_num_groups,
+            )?;
+        }
 
         let values = values[0].as_primitive::<T>();
 
@@ -526,11 +691,16 @@ impl<T: ArrowNumericType + Send> GroupsAccumulator
         &mut self,
         values: &[ArrayRef],
         group_indices: &[usize],
-        // Since aggregate filter should be applied in partial stage, in final stage there should be no filter
-        _opt_filter: Option<&BooleanArray>,
         total_num_groups: usize,
     ) -> Result<()> {
-        assert_eq!(values.len(), 1, "one argument to merge_batch");
+        if let Some(percentile_array) = values.get(1) {
+            self.resolve_percentiles(
+                percentile_array,
+                group_indices,
+                None,
+                total_num_groups,
+            )?;
+        }
 
         let input_group_values = values[0].as_list::<i32>();
 
@@ -554,9 +724,10 @@ impl<T: ArrowNumericType + Send> GroupsAccumulator
     fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
         // Emit values
         let emit_group_values = emit_to.take_needed(&mut self.group_values);
+        let num_groups = emit_group_values.len();
 
         // Build offsets
-        let mut offsets = Vec::with_capacity(self.group_values.len() + 1);
+        let mut offsets = Vec::with_capacity(emit_group_values.len() + 1);
         offsets.push(0);
         let mut cur_len = 0_i32;
         for group_value in &emit_group_values {
@@ -566,20 +737,34 @@ impl<T: ArrowNumericType + Send> GroupsAccumulator
         let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
 
         // Build inner array
-        let flatten_group_values =
-            emit_group_values.into_iter().flatten().collect::<Vec<_>>();
+        let mut flatten_group_values: Vec<T::Native> =
+            Vec::with_capacity(cur_len as usize);
+        flatten_group_values.extend(emit_group_values.into_iter().flatten());
         let group_values_array =
-            PrimitiveArray::<T>::new(ScalarBuffer::from(flatten_group_values), None);
+            PrimitiveArray::<T>::new(ScalarBuffer::from(flatten_group_values), None)
+                .with_data_type(self.data_type.clone());
 
         // Build the result list array
         let result_list_array = ListArray::new(
-            Arc::new(Field::new_list_field(T::DATA_TYPE, true)),
+            Arc::new(Field::new_list_field(self.data_type.clone(), true)),
             offsets,
             Arc::new(group_values_array),
             None,
         );
 
-        Ok(vec![Arc::new(result_list_array)])
+        let percentile_array: ArrayRef = match self.group_percentiles.as_mut() {
+            Some(group_percentiles) => Arc::new(arrow::array::Float64Array::from(
+                emit_to.take_needed(group_percentiles),
+            )),
+            None => Arc::new(arrow::array::Float64Array::from(vec![
+                self.percentile
+                    .get()
+                    .ok();
+                num_groups
+            ])),
+        };
+
+        Ok(vec![Arc::new(result_list_array), percentile_array])
     }
 
     fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
@@ -588,10 +773,35 @@ impl<T: ArrowNumericType + Send> GroupsAccumulator
 
         // Calculate percentile for each group
         let mut evaluate_result_builder =
-            PrimitiveBuilder::<T>::with_capacity(emit_group_values.len());
-        for values in &mut emit_group_values {
-            let value = calculate_percentile::<T>(values.as_mut_slice(), self.percentile);
-            evaluate_result_builder.append_option(value);
+            PrimitiveBuilder::<T>::with_capacity(emit_group_values.len())
+                .with_data_type(self.data_type.clone());
+        match self.group_percentiles.as_mut() {
+            Some(group_percentiles) => {
+                let mut emit_group_percentiles = emit_to.take_needed(group_percentiles);
+                emit_group_percentiles.resize(emit_group_values.len(), None);
+                for (values, percentile) in
+                    emit_group_values.iter_mut().zip(emit_group_percentiles)
+                {
+                    if values.is_empty() {
+                        evaluate_result_builder.append_null();
+                        continue;
+                    }
+                    let percentile = self
+                        .percentile
+                        .apply_order(self.percentile.get_group_value(percentile)?);
+                    let value =
+                        calculate_percentile::<T, I>(values.as_mut_slice(), percentile)?;
+                    evaluate_result_builder.append_option(value);
+                }
+            }
+            None => {
+                let percentile = self.percentile.effective_percentile()?;
+                for values in &mut emit_group_values {
+                    let value =
+                        calculate_percentile::<T, I>(values.as_mut_slice(), percentile)?;
+                    evaluate_result_builder.append_option(value);
+                }
+            }
         }
 
         Ok(Arc::new(evaluate_result_builder.finish()))
@@ -602,8 +812,8 @@ impl<T: ArrowNumericType + Send> GroupsAccumulator
         values: &[ArrayRef],
         opt_filter: Option<&BooleanArray>,
     ) -> Result<Vec<ArrayRef>> {
-        assert_eq!(values.len(), 1, "one argument to merge_batch");
-
+        // As in `update_batch`, only the first element holds the values; the
+        // percentile parameter and the ORDER BY columns follow it
         let input_array = values[0].as_primitive::<T>();
 
         // Directly convert the input array to states, each row will be
@@ -613,8 +823,9 @@ impl<T: ArrowNumericType + Send> GroupsAccumulator
         // with only one element; otherwise, this row in `ListArray` will be set
         // to null.
 
-        // Reuse values buffer in `input_array` to build `values` in `ListArray`
-        let values = PrimitiveArray::<T>::new(input_array.values().clone(), None);
+        // Reuse values buffer in `input_array` to build `list_values` in `ListArray`
+        let list_values = PrimitiveArray::<T>::new(input_array.values().clone(), None)
+            .with_data_type(self.data_type.clone());
 
         // `offsets` in `ListArray`, each row as a list element
         let offset_end = i32::try_from(input_array.len()).map_err(|e| {
@@ -635,19 +846,35 @@ impl<T: ArrowNumericType + Send> GroupsAccumulator
         let nulls = filtered_null_mask(opt_filter, input_array);
 
         let converted_list_array = ListArray::new(
-            Arc::new(Field::new_list_field(T::DATA_TYPE, true)),
+            Arc::new(Field::new_list_field(self.data_type.clone(), true)),
             offsets,
-            Arc::new(values),
+            Arc::new(list_values),
             nulls,
         );
 
-        Ok(vec![Arc::new(converted_list_array)])
-    }
+        // `state_fields` always declares a second (percentile) state field, so
+        // `convert_to_state` must also produce one array per row to match it.
+        // When the percentile is given as a column reference, propagate its
+        // per-row values (nulled out for filtered rows); otherwise broadcast
+        // the resolved constant.
+        let percentile_array: ArrayRef = if let Some(percentile_values) = values.get(1) {
+            let percentile_values =
+                self.percentile.to_float64_array(percentile_values)?;
+            let nulls = filtered_null_mask(opt_filter, &percentile_values);
+            Arc::new(arrow::array::Float64Array::new(
+                percentile_values.values().clone(),
+                nulls,
+            ))
+        } else {
+            let percentile = self.percentile.get().ok();
+            Arc::new(arrow::array::Float64Array::from(vec![
+                percentile;
+                input_array.len()
+            ]))
+        };
 
-    fn supports_convert_to_state(&self) -> bool {
-        true
+        Ok(vec![Arc::new(converted_list_array), percentile_array])
     }
-
     fn size(&self) -> usize {
         self.group_values
             .iter()
@@ -655,46 +882,118 @@ impl<T: ArrowNumericType + Send> GroupsAccumulator
             .sum::<usize>()
             // account for size of self.group_values too
             + self.group_values.capacity() * size_of::<Vec<T::Native>>()
+            + self
+                .group_percentiles
+                .as_ref()
+                .map_or(0, |p| p.capacity() * size_of::<Option<f64>>())
     }
 }
 
+/// Sliding-window–capable accumulator for `percentile_cont(DISTINCT ...)`.
+///
+/// Distinct values are tracked with a per-value multiplicity count (how many
+/// rows currently in the window carry that value) rather than a plain set, so
+/// that `retract_batch` only drops a value once *all* of its occurrences have
+/// left the window frame. The percentile is then computed over the set of keys
+/// with a positive count.
 #[derive(Debug)]
-struct DistinctPercentileContAccumulator<T: ArrowNumericType> {
-    distinct_values: GenericDistinctBuffer<T>,
-    percentile: f64,
+struct DistinctPercentileContAccumulator<
+    T: ArrowNumericType,
+    I: PercentileInterpolator<T>,
+> {
+    /// Distinct value -> number of in-window rows carrying it.
+    ///
+    /// Uses the same fast (foldhash) `RandomState` as the shared
+    /// `GenericDistinctBuffer` rather than the standard library's default
+    /// SipHash, which is considerably slower for this hot path.
+    counts: HashMap<Hashable<T::Native>, usize, RandomState>,
+    percentile: PercentileParam,
+    data_type: DataType,
+    _interpolator: PhantomData<I>,
 }
 
-impl<T: ArrowNumericType + Debug> DistinctPercentileContAccumulator<T> {
-    fn new(percentile: f64) -> Self {
+impl<T: ArrowNumericType, I: PercentileInterpolator<T>>
+    DistinctPercentileContAccumulator<T, I>
+{
+    fn new(percentile: PercentileParam, data_type: DataType) -> Self {
         Self {
-            distinct_values: GenericDistinctBuffer::new(T::DATA_TYPE),
+            counts: HashMap::default(),
             percentile,
+            data_type,
+            _interpolator: PhantomData,
         }
     }
 }
 
-impl<T: ArrowNumericType + Debug> Accumulator for DistinctPercentileContAccumulator<T> {
+impl<T, I> Accumulator for DistinctPercentileContAccumulator<T, I>
+where
+    T: ArrowNumericType + Debug,
+    I: PercentileInterpolator<T> + 'static,
+{
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        self.distinct_values.state()
+        // Emit the distinct keys as a single List scalar, matching the state
+        // shape declared in `state_fields` (a List of the input type). Counts
+        // are window-local bookkeeping and are intentionally not serialized:
+        // cross-partition merges only need the distinct key set.
+        let arr = Arc::new(
+            PrimitiveArray::<T>::from_iter_values(self.counts.keys().map(|v| v.0))
+                .with_data_type(self.data_type.clone()),
+        );
+        Ok(vec![
+            SingleRowListArrayBuilder::new(arr).build_list_scalar(),
+            ScalarValue::Float64(self.percentile.get().ok()),
+        ])
     }
 
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
-        self.distinct_values.update_batch(values)
+        if values.len() > 1 {
+            self.percentile.resolve(&values[1])?;
+        }
+
+        let arr = values[0].as_primitive::<T>();
+        if arr.null_count() > 0 {
+            for value in arr.iter().flatten() {
+                *self.counts.entry(Hashable(value)).or_default() += 1;
+            }
+        } else {
+            // Fast path: no nulls, so skip the per-element validity check.
+            for value in arr.values().iter() {
+                *self.counts.entry(Hashable(*value)).or_default() += 1;
+            }
+        }
+        Ok(())
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
-        self.distinct_values.merge_batch(states)
+        if let Some(percentile_array) = states.get(1) {
+            self.percentile.resolve(percentile_array)?;
+        }
+        let list = states[0].as_list::<i32>();
+        for values in list.iter().flatten() {
+            let arr = values.as_primitive::<T>();
+            for value in arr.iter().flatten() {
+                *self.counts.entry(Hashable(value)).or_default() += 1;
+            }
+        }
+        Ok(())
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        let mut values: Vec<T::Native> =
-            self.distinct_values.values.iter().map(|v| v.0).collect();
-        let value = calculate_percentile::<T>(&mut values, self.percentile);
-        ScalarValue::new_primitive::<T>(value, &T::DATA_TYPE)
+        let mut values: Vec<T::Native> = self.counts.keys().map(|v| v.0).collect();
+        if values.is_empty() {
+            return ScalarValue::new_primitive::<T>(None, &self.data_type);
+        }
+        let percentile = self.percentile.effective_percentile()?;
+        let value = calculate_percentile::<T, I>(&mut values, percentile)?;
+        ScalarValue::new_primitive::<T>(value, &self.data_type)
     }
 
     fn size(&self) -> usize {
-        size_of_val(self) + self.distinct_values.size()
+        estimate_memory_size::<(Hashable<T::Native>, usize)>(
+            self.counts.capacity(),
+            size_of_val(self),
+        )
+        .unwrap()
     }
 
     fn retract_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
@@ -703,14 +1002,185 @@ impl<T: ArrowNumericType + Debug> Accumulator for DistinctPercentileContAccumula
         }
 
         let arr = values[0].as_primitive::<T>();
-        for value in arr.iter().flatten() {
-            self.distinct_values.values.remove(&Hashable(value));
+        let mut decrement = |value: T::Native| {
+            match self.counts.get_mut(&Hashable(value)) {
+                Some(count) => {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.counts.remove(&Hashable(value));
+                    }
+                    Ok(())
+                }
+                // Retracting a value that isn't tracked means the accumulator
+                // state has diverged from the window frame; continuing would
+                // silently produce wrong results, so surface it as an error.
+                None => internal_err!(
+                    "percentile_cont(DISTINCT) retract_batch: retracted a value not present in the window"
+                ),
+            }
+        };
+        if arr.null_count() > 0 {
+            for value in arr.iter().flatten() {
+                decrement(value)?;
+            }
+        } else {
+            // Fast path: no nulls, so skip the per-element validity check.
+            for value in arr.values().iter() {
+                decrement(*value)?;
+            }
         }
         Ok(())
     }
 
     fn supports_retract_batch(&self) -> bool {
         true
+    }
+}
+
+/// A trait to abstract interpolation logic for percentile calculation
+/// for floats and decimals.
+trait PercentileInterpolator<T: ArrowNumericType>: Debug + Sync + Send {
+    fn interpolate(
+        lower: T::Native,
+        upper: T::Native,
+        fraction: f64,
+    ) -> Result<T::Native>;
+}
+
+#[derive(Debug)]
+struct FloatInterpolator;
+
+/// The interpolation arithmetic for floats is performed in f64 and then cast back to the
+/// native type to avoid overflowing Float16 intermediates.
+impl<T> PercentileInterpolator<T> for FloatInterpolator
+where
+    T: ArrowNumericType,
+    T::Native: AsPrimitive<f64>,
+    f64: AsPrimitive<T::Native>,
+{
+    fn interpolate(
+        lower: T::Native,
+        upper: T::Native,
+        fraction: f64,
+    ) -> Result<T::Native> {
+        // Linear interpolation with the unquantized fraction. The arithmetic is done in f64
+        // and cast back to avoid overflowing Float16 intermediates.
+        let lower_f: f64 = lower.as_();
+        let upper_f: f64 = upper.as_();
+        let delta = upper_f - lower_f;
+        let interpolated_f =
+            if lower_f.is_finite() && upper_f.is_finite() && !delta.is_finite() {
+                // Finite values of opposite sign near the f64 limits can have an
+                // infinite difference, so weight each endpoint separately instead.
+                lower_f * (1.0 - fraction) + upper_f * fraction
+            } else {
+                lower_f + delta * fraction
+            };
+        Ok(interpolated_f.as_())
+    }
+}
+
+#[derive(Debug)]
+struct DecimalInterpolator;
+
+fn overflow_err(e: impl std::fmt::Display) -> datafusion_common::DataFusionError {
+    exec_datafusion_err!("Arithmetic overflow in percentile_cont: {e}")
+}
+
+/// Splits `x * num / den`, where `den` is [`INTERPOLATION_PRECISION`], into an
+/// integer part and the numerator of a remainder over `den` without overflowing:
+/// with `x = q * den + r`, returns `(q * num, r * num)`, so that
+/// `x * num / den == q * num + (r * num) / den` exactly.
+fn split_scaled<T>(x: T::Native, num: i64) -> Result<(T::Native, i64)>
+where
+    T: DecimalType,
+    T::Native: DecimalCast,
+{
+    let den = INTERPOLATION_PRECISION as i64;
+
+    debug_assert!(num >= 0);
+    debug_assert!(num <= den);
+    debug_assert!(den <= i32::MAX as i64);
+
+    let num_native = T::Native::usize_as(num as usize);
+    let den_native = T::Native::usize_as(den as usize);
+
+    // `|r| < den`, so it fits i32 (smallest Decimal32's native type) and i64
+    let q = x.div_wrapping(den_native);
+    let r = x.mod_wrapping(den_native);
+    let r_wide = ArrowNativeType::to_i64(r)
+        .ok_or_else(|| exec_datafusion_err!("Arithmetic overflow in percentile_cont"))?;
+
+    // `|q * num|` cannot exceed `|x|`
+    let int = q.mul_checked(num_native).map_err(overflow_err)?;
+    // `|r * num| < den^2`, which fits i64
+    let rem = r_wide.mul_checked(num)?;
+    Ok((int, rem))
+}
+
+/// Returns `int + rem / den` truncated toward zero, where `den` is
+/// [`INTERPOLATION_PRECISION`] and `|rem|` is less than `2 * den^2`.
+fn truncate_toward_zero<T>(int: T::Native, rem: i64) -> Result<T::Native>
+where
+    T: DecimalType,
+    T::Native: DecimalCast,
+{
+    let den = INTERPOLATION_PRECISION as i64;
+
+    // Normalize to `floor + rem / den` with `0 <= rem < den`, so `floor` is the floor
+    // of the exact value. The carry is less than `2 * den` in magnitude.
+    let carry = T::Native::from_decimal(rem.div_euclid(den))
+        .ok_or_else(|| exec_datafusion_err!("Arithmetic overflow in percentile_cont"))?;
+    let rem = rem.rem_euclid(den);
+    let floor = int.add_checked(carry).map_err(overflow_err)?;
+
+    if floor < T::Native::ZERO && rem != 0 {
+        // A negative value with a fractional part: its ceiling is closer to zero, and
+        // it does not exceed `upper` (an integer that is at least the exact value).
+        floor.add_checked(T::Native::ONE).map_err(overflow_err)
+    } else {
+        Ok(floor)
+    }
+}
+
+impl<T> PercentileInterpolator<T> for DecimalInterpolator
+where
+    T: DecimalType,
+    T::Native: DecimalCast,
+{
+    fn interpolate(
+        lower: T::Native,
+        upper: T::Native,
+        fraction: f64,
+    ) -> Result<T::Native> {
+        debug_assert!((0.0..=1.0).contains(&fraction));
+        debug_assert!(lower <= upper);
+
+        let den = INTERPOLATION_PRECISION as i64;
+        // `fraction` comes from `p * (n - 1)` in f64 and carries representation
+        // error, e.g. `0.3 * 4 - 1 = 0.19999999999999996`. Round it to the
+        // interpolation precision rather than truncating it, which would give
+        // 0.199999 instead of 0.2.
+        let num = ((fraction * den as f64).round() as i64).clamp(0, den);
+
+        // The exact interpolated value is `int + rem / den`; it is truncated toward
+        // zero once at the end, the same way in both branches.
+        let (int, rem) = if let Ok(delta) = upper.sub_checked(lower) {
+            // Happy path: `upper - lower` does not overflow
+            // `lower + (upper - lower) * num / den`, where `lower + q * num <= upper`
+            let (q, rem) = split_scaled::<T>(delta, num)?;
+            (lower.add_checked(q).map_err(overflow_err)?, rem)
+        } else {
+            // `upper - lower` overflows (could be a case for Decimal128 with max
+            // precision), so `lower < 0 < upper`. Split into two additive parts:
+            // `lower * (den - num) / den + upper * num / den`.
+            // The integer parts have opposite signs and add up without overflow.
+            let (qa, ra) = split_scaled::<T>(lower, den - num)?;
+            let (qb, rb) = split_scaled::<T>(upper, num)?;
+            (qa.add_checked(qb).map_err(overflow_err)?, ra + rb)
+        };
+
+        truncate_toward_zero::<T>(int, rem)
     }
 }
 
@@ -725,33 +1195,33 @@ impl<T: ArrowNumericType + Debug> Accumulator for DistinctPercentileContAccumula
 /// Note: This function takes a mutable slice and sorts it in place, but does not
 /// consume the data. This is important for window frame queries where evaluate()
 /// may be called multiple times on the same accumulator state.
-fn calculate_percentile<T: ArrowNumericType>(
+fn calculate_percentile<T: ArrowPrimitiveType, I: PercentileInterpolator<T>>(
     values: &mut [T::Native],
     percentile: f64,
-) -> Option<T::Native> {
+) -> Result<Option<T::Native>> {
     let cmp = |x: &T::Native, y: &T::Native| x.compare(*y);
 
     let len = values.len();
     if len == 0 {
-        None
+        Ok(None)
     } else if len == 1 {
-        Some(values[0])
+        Ok(Some(values[0]))
     } else if percentile == 0.0 {
         // Get minimum value
-        Some(
+        Ok(Some(
             *values
                 .iter()
                 .min_by(|a, b| cmp(a, b))
                 .expect("we checked for len > 0 a few lines above"),
-        )
+        ))
     } else if percentile == 1.0 {
         // Get maximum value
-        Some(
+        Ok(Some(
             *values
                 .iter()
                 .max_by(|a, b| cmp(a, b))
                 .expect("we checked for len > 0 a few lines above"),
-        )
+        ))
     } else {
         // Calculate the index using the formula: p * (n - 1)
         let index = percentile * ((len - 1) as f64);
@@ -761,7 +1231,7 @@ fn calculate_percentile<T: ArrowNumericType>(
         if lower_index == upper_index {
             // Exact index, return the value at that position
             let (_, value, _) = values.select_nth_unstable_by(lower_index, cmp);
-            Some(*value)
+            Ok(Some(*value))
         } else {
             // Need to interpolate between two values
             // First, partition at lower_index to get the lower value
@@ -772,22 +1242,266 @@ fn calculate_percentile<T: ArrowNumericType>(
             let (_, upper_value, _) = values.select_nth_unstable_by(upper_index, cmp);
             let upper_value = *upper_value;
 
-            // Linear interpolation using wrapping arithmetic
-            // We use wrapping operations here (matching the approach in median.rs) because:
-            // 1. Both values come from the input data, so diff is bounded by the value range
-            // 2. fraction is between 0 and 1, and INTERPOLATION_PRECISION is small enough
-            //    to prevent overflow when combined with typical numeric ranges
-            // 3. The result is guaranteed to be between lower_value and upper_value
-            // 4. For floating-point types, wrapping ops behave the same as standard ops
             let fraction = index - (lower_index as f64);
-            let diff = upper_value.sub_wrapping(lower_value);
-            let interpolated = lower_value.add_wrapping(
-                diff.mul_wrapping(T::Native::usize_as(
-                    (fraction * INTERPOLATION_PRECISION as f64) as usize,
-                ))
-                .div_wrapping(T::Native::usize_as(INTERPOLATION_PRECISION)),
-            );
-            Some(interpolated)
+
+            let interpolated = I::interpolate(lower_value, upper_value, fraction)?;
+
+            Ok(Some(interpolated))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::PercentileParamState;
+    use arrow::array::Float64Array;
+    use arrow::datatypes::{Decimal64Type, Decimal128Type, Float16Type, Float64Type};
+    use half::f16;
+
+    fn create_accumulator() -> PercentileContAccumulator<Float64Type, FloatInterpolator> {
+        PercentileContAccumulator::<Float64Type, FloatInterpolator>::new(
+            PercentileParam {
+                aggregate_fn_name: "PERCENTILE_CONT".to_string(),
+                state: PercentileParamState::Resolved(0.5),
+                is_desc: false,
+            },
+            DataType::Float64,
+        )
+    }
+
+    fn interpolate_f64(lower: f64, upper: f64, fraction: f64) -> f64 {
+        <FloatInterpolator as PercentileInterpolator<Float64Type>>::interpolate(
+            lower, upper, fraction,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn float_interpolation_keeps_small_fractions() {
+        // https://github.com/apache/datafusion/issues/25266
+        assert_eq!(interpolate_f64(0.0, 1.0, 5e-7), 5e-7);
+        assert_eq!(interpolate_f64(0.0, 1.0, 0.0), 0.0);
+        assert_eq!(interpolate_f64(0.0, 1.0, 1.0), 1.0);
+    }
+
+    #[test]
+    fn float_interpolation_does_not_overflow_for_finite_inputs() {
+        // https://github.com/apache/datafusion/issues/25267
+        assert_eq!(interpolate_f64(-f64::MAX, f64::MAX, 0.5), 0.0);
+        let p = 2.0_f64.powi(1023);
+        assert_eq!(interpolate_f64(-p, p, 0.25), -p / 2.0);
+        assert_eq!(interpolate_f64(-p, p, 0.75), p / 2.0);
+    }
+
+    fn interpolate_decimal128(lower: i128, upper: i128, fraction: f64) -> i128 {
+        <DecimalInterpolator as PercentileInterpolator<Decimal128Type>>::interpolate(
+            lower, upper, fraction,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn decimal_interpolation_rounds_the_weight() {
+        // For p = 0.3 and 5 values the index is 1.2, but the f64 fraction is just
+        // below 0.2; truncating it to 0.199999 gave 2199 (21.99 at scale 2).
+        let fraction = 0.3 * 4.0 - 1.0;
+        assert!(fraction < 0.2);
+        assert_eq!(interpolate_decimal128(2000, 3000, fraction), 2200);
+        assert_eq!(interpolate_decimal128(-4000, -3000, fraction), -3800);
+        assert_eq!(interpolate_decimal128(20, 30, fraction), 22);
+    }
+
+    #[test]
+    fn decimal_interpolation_truncates_toward_zero() {
+        assert_eq!(interpolate_decimal128(101, 102, 0.5), 101);
+        assert_eq!(interpolate_decimal128(-102, -101, 0.5), -101);
+        assert_eq!(interpolate_decimal128(-1, 0, 0.25), 0);
+        assert_eq!(interpolate_decimal128(-3, 2, 0.5), 0);
+        assert_eq!(interpolate_decimal128(-3, 2, 0.1), -2);
+    }
+
+    #[test]
+    fn decimal_interpolation_matches_exact_value() {
+        // Both branches (`upper - lower` fits i128 or not) compute the exact
+        // `(lower * (den - num) + upper * num) / den`, truncated toward zero.
+        use arrow::datatypes::i256;
+        let den = INTERPOLATION_PRECISION as i64;
+        let expected = |lower: i128, upper: i128, num: i64| -> i128 {
+            let value = i256::from_i128(lower) * i256::from_i128((den - num) as i128)
+                + i256::from_i128(upper) * i256::from_i128(num as i128);
+            (value / i256::from_i128(den as i128)).as_i128()
+        };
+
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let magnitudes = [10_i128, 1_000_000, i64::MAX as i128, i128::MAX];
+        for _ in 0..10_000 {
+            let bound = magnitudes[(next() % 4) as usize];
+            let draw = |r: u64| -> i128 {
+                let v = (((r as i128) << 64) | r as i128).rem_euclid(bound);
+                if r.is_multiple_of(2) { v } else { -v }
+            };
+            let (a, b) = (draw(next()), draw(next()));
+            let (lower, upper) = (a.min(b), a.max(b));
+            let num = (next() % (den as u64 + 1)) as i64;
+            let fraction = num as f64 / den as f64;
+            assert_eq!(
+                interpolate_decimal128(lower, upper, fraction),
+                expected(lower, upper, num),
+                "lower={lower} upper={upper} num={num}"
+            );
+        }
+    }
+
+    #[test]
+    fn retract_batch_errors_on_untracked_value() {
+        let mut acc = create_accumulator();
+        let values: ArrayRef = Arc::new(Float64Array::from(vec![1.0, 2.0]));
+        acc.update_batch(std::slice::from_ref(&values)).unwrap();
+
+        let retract: ArrayRef = Arc::new(Float64Array::from(vec![3.0]));
+        let err = acc
+            .retract_batch(std::slice::from_ref(&retract))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("not present in the window"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn update_batch_with_and_without_nulls_agree() {
+        // The null-free fast path must accumulate the same values as the
+        // general path.
+        let dense: ArrayRef = Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0]));
+        let sparse: ArrayRef = Arc::new(Float64Array::from(vec![
+            Some(1.0),
+            None,
+            Some(2.0),
+            None,
+            Some(3.0),
+        ]));
+
+        let mut dense_acc = create_accumulator();
+        dense_acc
+            .update_batch(std::slice::from_ref(&dense))
+            .unwrap();
+        let mut sparse_acc = create_accumulator();
+        sparse_acc
+            .update_batch(std::slice::from_ref(&sparse))
+            .unwrap();
+
+        assert_eq!(dense_acc.all_values, sparse_acc.all_values);
+    }
+
+    #[test]
+    fn f16_interpolation_does_not_overflow_to_nan() {
+        // Regression test for https://github.com/apache/datafusion/issues/18945
+        // Interpolating between 0 and the max finite f16 value previously overflowed
+        // intermediate f16 computations and produced NaN.
+        let mut values = vec![f16::from_f32(0.0), f16::from_f32(65504.0)];
+        let result =
+            calculate_percentile::<Float16Type, FloatInterpolator>(&mut values, 0.5)
+                .expect("non-empty input")
+                .expect("non-empty result");
+        let result_f = result.to_f32();
+        assert!(
+            !result_f.is_nan(),
+            "expected non-NaN result, got {result_f}"
+        );
+        // 0.5 percentile should be close to midpoint
+        assert!(
+            (result_f - 32752.0).abs() < 1.0,
+            "unexpected result {result_f}"
+        );
+    }
+
+    #[test]
+    fn percentile_cont_decimal64() {
+        // Test values: [100.00, 200.00, 300.00, 400.00, 500.00]
+        // These are stored as i64 values scaled by 10^2
+        let mut values = vec![
+            10000i64, // 100.00
+            20000i64, // 200.00
+            30000i64, // 300.00
+            40000i64, // 400.00
+            50000i64, // 500.00
+        ];
+
+        // Test 50th percentile (median)
+        // Should return 300.00 (30000)
+        let result =
+            calculate_percentile::<Decimal64Type, DecimalInterpolator>(&mut values, 0.5)
+                .expect("evaluate failed")
+                .expect("expected Some value");
+
+        assert_eq!(result, 30000i64, "50th percentile should be 300.00");
+
+        // Test 15th percentile
+        // Should return 160.00 (16000)
+        let result =
+            calculate_percentile::<Decimal64Type, DecimalInterpolator>(&mut values, 0.15)
+                .expect("evaluate failed")
+                .expect("expected Some value");
+
+        assert_eq!(result, 16000i64, "15th percentile should be 160.00");
+
+        // Test 0th percentile (minimum)
+        let mut values = vec![10000i64, 20000i64, 30000i64];
+        let result =
+            calculate_percentile::<Decimal64Type, DecimalInterpolator>(&mut values, 0.0)
+                .expect("evaluate failed")
+                .expect("expected Some value");
+
+        assert_eq!(
+            result, 10000i64,
+            "0th percentile should be minimum value 100.00"
+        );
+
+        // Test 100th percentile (maximum)
+        let mut values = vec![10000i64, 20000i64, 30000i64];
+        let result =
+            calculate_percentile::<Decimal64Type, DecimalInterpolator>(&mut values, 1.0)
+                .expect("evaluate failed")
+                .expect("expected Some value");
+
+        assert_eq!(
+            result, 30000i64,
+            "100th percentile should be maximum value 300.00"
+        );
+    }
+
+    #[test]
+    fn percentile_cont_decimal128_subtraction_overflow() {
+        // Case for interpolation overflow (upper - lower cannot fit i128),
+        // where `interpolate` takes the second branch
+        let boundary = 100_000_000_000_000_000_000_000_000_000_000_000_000i128;
+        let lower = -boundary;
+        let upper = boundary;
+        assert!(
+            upper.checked_sub(lower).is_none(),
+            "test premise: must overflow"
+        );
+
+        let mut values = vec![lower, upper];
+        let result = calculate_percentile::<Decimal128Type, DecimalInterpolator>(
+            &mut values,
+            0.25,
+        )
+        .expect("evaluate failed")
+        .expect("expected Some value");
+
+        assert_eq!(
+            result,
+            -boundary / 2,
+            "interpolation should split into two additive parts without overflowing"
+        );
     }
 }

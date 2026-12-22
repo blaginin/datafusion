@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use arrow::array::{Array, NullArray, UInt64Array};
 use arrow::array::{ArrayRef, BooleanArray};
@@ -26,15 +13,75 @@ use crate::stats::Precision;
 use crate::{Column, Statistics};
 use crate::{ColumnStatistics, ScalarValue};
 
-/// A source of runtime statistical information to [`PruningPredicate`]s.
+/// Statistics for a set of containers (such as files, row groups or pages),
+/// read by key, for [`PruningPredicate`]s.
+///
+/// # Keys
+///
+/// A key names the statistics of one expression of a predicate. The default
+/// key is a [`Column`], so `PruningStatistics` means
+/// `PruningStatistics<Column>`. A [`StatisticsResolver`] creates the keys of
+/// a predicate, and the predicate passes each key back to these statistics
+/// when it prunes. See the [`datafusion-pruning` crate documentation] for an
+/// overview.
+///
+/// Implement this trait for another key to provide statistics for
+/// expressions other than columns, such as the fields of a struct. One type
+/// can implement it for several keys. Then a caller must name the key for
+/// [`Self::num_containers`] and [`Self::row_counts`], because these methods
+/// take no key.
+///
+/// An implementation for the default key takes a [`Column`]:
+///
+/// ```
+/// # use std::collections::HashSet;
+/// # use std::sync::Arc;
+/// # use arrow::array::{ArrayRef, BooleanArray, Int32Array};
+/// # use datafusion_common::pruning::PruningStatistics;
+/// # use datafusion_common::{Column, ScalarValue};
+/// /// One container, in which column `a` has values from 1 to 5.
+/// struct Stats;
+///
+/// impl PruningStatistics for Stats {
+///     fn min_values(&self, column: &Column) -> Option<ArrayRef> {
+///         (column.name == "a").then(|| Arc::new(Int32Array::from(vec![1])) as _)
+///     }
+///     fn max_values(&self, column: &Column) -> Option<ArrayRef> {
+///         (column.name == "a").then(|| Arc::new(Int32Array::from(vec![5])) as _)
+///     }
+///     fn num_containers(&self) -> usize {
+///         1
+///     }
+///     fn null_counts(&self, _column: &Column) -> Option<ArrayRef> {
+///         None
+///     }
+///     fn row_counts(&self) -> Option<ArrayRef> {
+///         None
+///     }
+///     fn contained(
+///         &self,
+///         _column: &Column,
+///         _values: &HashSet<ScalarValue>,
+///     ) -> Option<BooleanArray> {
+///         None
+///     }
+/// }
+///
+/// fn containers(statistics: &dyn PruningStatistics) -> usize {
+///     statistics.num_containers()
+/// }
+/// assert_eq!(containers(&Stats), 1);
+/// let max = Stats.max_values(&Column::from_name("a")).unwrap();
+/// assert_eq!(max.as_ref(), &Int32Array::from(vec![5]));
+/// ```
 ///
 /// # Supported Information
 ///
-/// 1. Minimum and maximum values for columns
+/// 1. Minimum and maximum values for keys
 ///
-/// 2. Null counts and row counts for columns
+/// 2. Null counts for keys, and row counts for containers
 ///
-/// 3. Whether the values in a column are contained in a set of literals
+/// 3. Whether the values of a key are contained in a set of literals
 ///
 /// # Vectorized Interface
 ///
@@ -59,23 +106,36 @@ use crate::{ColumnStatistics, ScalarValue};
 /// min_values("X") -> None
 /// ```
 ///
-/// [`PruningPredicate`]: https://docs.rs/datafusion/latest/datafusion/physical_optimizer/pruning/struct.PruningPredicate.html
-pub trait PruningStatistics {
-    /// Return the minimum values for the named column, if known.
+/// [`PruningPredicate`]: https://docs.rs/datafusion-pruning/latest/datafusion_pruning/struct.PruningPredicate.html
+/// [`StatisticsResolver`]: https://docs.rs/datafusion-pruning/latest/datafusion_pruning/trait.StatisticsResolver.html
+/// [`datafusion-pruning` crate documentation]: https://docs.rs/datafusion-pruning/latest/datafusion_pruning/
+pub trait PruningStatistics<K = Column> {
+    /// Returns the minimum values of `key`, if known.
     ///
     /// If the minimum value for a particular container is not known, the
     /// returned array should have `null` in that row. If the minimum value is
     /// not known for any row, return `None`.
     ///
+    /// Each non-null entry must be a conservative lower bound for all non-null
+    /// values in its container, using Arrow's comparison order for the data
+    /// type. For strings, this is unsigned lexicographic UTF-8 byte order.
+    /// Bounds that cannot satisfy this contract must be reported as unknown.
+    /// Pruning relies on providers to uphold this contract; it does not validate
+    /// the ordering or bound guarantees of arbitrary statistics sources.
+    ///
     /// Note: the returned array must contain [`Self::num_containers`] rows
-    fn min_values(&self, column: &Column) -> Option<ArrayRef>;
+    fn min_values(&self, key: &K) -> Option<ArrayRef>;
 
-    /// Return the maximum values for the named column, if known.
+    /// Returns the maximum values of `key`, if known.
     ///
     /// See [`Self::min_values`] for when to return `None` and null values.
     ///
+    /// Each non-null entry must be a conservative upper bound for all non-null
+    /// values in its container, using the comparison order described in
+    /// [`Self::min_values`].
+    ///
     /// Note: the returned array must contain [`Self::num_containers`] rows
-    fn max_values(&self, column: &Column) -> Option<ArrayRef>;
+    fn max_values(&self, key: &K) -> Option<ArrayRef>;
 
     /// Return the number of containers (e.g. Row Groups) being pruned with
     /// these statistics.
@@ -85,7 +145,7 @@ pub trait PruningStatistics {
     /// and [`Self::row_counts`].
     fn num_containers(&self) -> usize;
 
-    /// Return the number of null values for the named column as an
+    /// Returns the number of rows for which `key` is null, as an
     /// [`UInt64Array`]
     ///
     /// See [`Self::min_values`] for when to return `None` and null values.
@@ -93,39 +153,37 @@ pub trait PruningStatistics {
     /// Note: the returned array must contain [`Self::num_containers`] rows
     ///
     /// [`UInt64Array`]: arrow::array::UInt64Array
-    fn null_counts(&self, column: &Column) -> Option<ArrayRef>;
+    fn null_counts(&self, key: &K) -> Option<ArrayRef>;
 
-    /// Return the number of rows for the named column in each container
-    /// as an [`UInt64Array`].
+    /// Return the number of rows in each container as an [`UInt64Array`].
+    ///
+    /// Row counts describe a container, not a key. So the value is the same
+    /// for every key.
     ///
     /// See [`Self::min_values`] for when to return `None` and null values.
     ///
     /// Note: the returned array must contain [`Self::num_containers`] rows
     ///
     /// [`UInt64Array`]: arrow::array::UInt64Array
-    fn row_counts(&self, column: &Column) -> Option<ArrayRef>;
+    fn row_counts(&self) -> Option<ArrayRef>;
 
     /// Returns [`BooleanArray`] where each row represents information known
-    /// about specific literal `values` in a column.
+    /// about specific literal `values` for `key`.
     ///
     /// For example, Parquet Bloom Filters implement this API to communicate
     /// that `values` are known not to be present in a Row Group.
     ///
     /// The returned array has one row for each container, with the following
     /// meanings:
-    /// * `true` if the values in `column`  ONLY contain values from `values`
-    /// * `false` if the values in `column` are NOT ANY of `values`
+    /// * `true` if the values of `key` ONLY contain values from `values`
+    /// * `false` if the values of `key` are NOT ANY of `values`
     /// * `null` if the neither of the above holds or is unknown.
     ///
-    /// If these statistics can not determine column membership for any
+    /// If these statistics can not determine membership for any
     /// container, return `None` (the default).
     ///
     /// Note: the returned array must contain [`Self::num_containers`] rows
-    fn contained(
-        &self,
-        column: &Column,
-        values: &HashSet<ScalarValue>,
-    ) -> Option<BooleanArray>;
+    fn contained(&self, key: &K, values: &HashSet<ScalarValue>) -> Option<BooleanArray>;
 }
 
 /// Prune files based on their partition values.
@@ -264,7 +322,7 @@ impl PruningStatistics for PartitionPruningStatistics {
         None
     }
 
-    fn row_counts(&self, _column: &Column) -> Option<ArrayRef> {
+    fn row_counts(&self) -> Option<ArrayRef> {
         None
     }
 
@@ -302,7 +360,7 @@ impl PruningStatistics for PartitionPruningStatistics {
 /// that has statistics of its columns.
 ///
 /// It is up to the caller to decide what each container represents. For
-/// example, they can come from a file (e.g. [`PartitionedFile`]) or a set of of
+/// example, they can come from a file (e.g. [`PartitionedFile`]) or a set of
 /// files (e.g. [`FileGroup`])
 ///
 /// [`PartitionedFile`]: https://docs.rs/datafusion/latest/datafusion/datasource/listing/struct.PartitionedFile.html
@@ -397,11 +455,7 @@ impl PruningStatistics for PrunableStatistics {
         }
     }
 
-    fn row_counts(&self, column: &Column) -> Option<ArrayRef> {
-        // If the column does not exist in the schema, return None
-        if self.schema.index_of(column.name()).is_err() {
-            return None;
-        }
+    fn row_counts(&self) -> Option<ArrayRef> {
         if self
             .statistics
             .iter()
@@ -501,9 +555,9 @@ impl PruningStatistics for CompositePruningStatistics {
         None
     }
 
-    fn row_counts(&self, column: &Column) -> Option<ArrayRef> {
+    fn row_counts(&self) -> Option<ArrayRef> {
         for stats in &self.statistics {
-            if let Some(array) = stats.row_counts(column) {
+            if let Some(array) = stats.row_counts() {
                 return Some(array);
             }
         }
@@ -564,9 +618,9 @@ mod tests {
 
         // Partition values don't know anything about nulls or row counts
         assert!(partition_stats.null_counts(&column_a).is_none());
-        assert!(partition_stats.row_counts(&column_a).is_none());
+        assert!(partition_stats.row_counts().is_none());
         assert!(partition_stats.null_counts(&column_b).is_none());
-        assert!(partition_stats.row_counts(&column_b).is_none());
+        assert!(partition_stats.row_counts().is_none());
 
         // Min/max values are the same as the partition values
         let min_values_a =
@@ -707,9 +761,9 @@ mod tests {
 
         // Partition values don't know anything about nulls or row counts
         assert!(partition_stats.null_counts(&column_a).is_none());
-        assert!(partition_stats.row_counts(&column_a).is_none());
+        assert!(partition_stats.row_counts().is_none());
         assert!(partition_stats.null_counts(&column_b).is_none());
-        assert!(partition_stats.row_counts(&column_b).is_none());
+        assert!(partition_stats.row_counts().is_none());
 
         // Min/max values are all missing
         assert!(partition_stats.min_values(&column_a).is_none());
@@ -812,13 +866,13 @@ mod tests {
         assert_eq!(null_counts_b, expected_null_counts_b);
 
         // Row counts are the same as the statistics
-        let row_counts_a = as_uint64_array(&pruning_stats.row_counts(&column_a).unwrap())
+        let row_counts_a = as_uint64_array(&pruning_stats.row_counts().unwrap())
             .unwrap()
             .into_iter()
             .collect::<Vec<_>>();
         let expected_row_counts_a = vec![Some(100), Some(200)];
         assert_eq!(row_counts_a, expected_row_counts_a);
-        let row_counts_b = as_uint64_array(&pruning_stats.row_counts(&column_b).unwrap())
+        let row_counts_b = as_uint64_array(&pruning_stats.row_counts().unwrap())
             .unwrap()
             .into_iter()
             .collect::<Vec<_>>();
@@ -843,7 +897,7 @@ mod tests {
         // This is debatable, personally I think `row_count` should not take a `Column` as an argument
         // at all since all columns should have the same number of rows.
         // But for now we just document the current behavior in this test.
-        let row_counts_c = as_uint64_array(&pruning_stats.row_counts(&column_c).unwrap())
+        let row_counts_c = as_uint64_array(&pruning_stats.row_counts().unwrap())
             .unwrap()
             .into_iter()
             .collect::<Vec<_>>();
@@ -851,12 +905,13 @@ mod tests {
         assert_eq!(row_counts_c, expected_row_counts_c);
         assert!(pruning_stats.contained(&column_c, &values).is_none());
 
-        // Test with a column that doesn't exist
+        // Test with a column that doesn't exist — column-specific stats
+        // return None, but row_counts is container-level and still available
         let column_d = Column::new_unqualified("d");
         assert!(pruning_stats.min_values(&column_d).is_none());
         assert!(pruning_stats.max_values(&column_d).is_none());
         assert!(pruning_stats.null_counts(&column_d).is_none());
-        assert!(pruning_stats.row_counts(&column_d).is_none());
+        assert!(pruning_stats.row_counts().is_some());
         assert!(pruning_stats.contained(&column_d, &values).is_none());
     }
 
@@ -884,8 +939,8 @@ mod tests {
         assert!(pruning_stats.null_counts(&column_b).is_none());
 
         // Row counts are all missing
-        assert!(pruning_stats.row_counts(&column_a).is_none());
-        assert!(pruning_stats.row_counts(&column_b).is_none());
+        assert!(pruning_stats.row_counts().is_none());
+        assert!(pruning_stats.row_counts().is_none());
 
         // Contained values are all empty
         let values = HashSet::from([ScalarValue::from(1i32)]);
@@ -1025,13 +1080,11 @@ mod tests {
         let expected_null_counts_col_x = vec![Some(0), Some(10)];
         assert_eq!(null_counts_col_x, expected_null_counts_col_x);
 
-        // Test row counts - only available from file statistics
-        assert!(composite_stats.row_counts(&part_a).is_none());
-        let row_counts_col_x =
-            as_uint64_array(&composite_stats.row_counts(&col_x).unwrap())
-                .unwrap()
-                .into_iter()
-                .collect::<Vec<_>>();
+        // Test row counts — container-level, available from file statistics
+        let row_counts_col_x = as_uint64_array(&composite_stats.row_counts().unwrap())
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>();
         let expected_row_counts = vec![Some(100), Some(200)];
         assert_eq!(row_counts_col_x, expected_row_counts);
 
@@ -1044,12 +1097,13 @@ mod tests {
         // File statistics don't implement contained
         assert!(composite_stats.contained(&col_x, &values).is_none());
 
-        // Non-existent column should return None for everything
+        // Non-existent column should return None for column-specific stats,
+        // but row_counts is container-level and still available
         let non_existent = Column::new_unqualified("non_existent");
         assert!(composite_stats.min_values(&non_existent).is_none());
         assert!(composite_stats.max_values(&non_existent).is_none());
         assert!(composite_stats.null_counts(&non_existent).is_none());
-        assert!(composite_stats.row_counts(&non_existent).is_none());
+        assert!(composite_stats.row_counts().is_some());
         assert!(composite_stats.contained(&non_existent, &values).is_none());
 
         // Verify num_containers matches
@@ -1153,7 +1207,7 @@ mod tests {
         let expected_null_counts = vec![Some(0), Some(5)];
         assert_eq!(null_counts, expected_null_counts);
 
-        let row_counts = as_uint64_array(&composite_stats.row_counts(&col_a).unwrap())
+        let row_counts = as_uint64_array(&composite_stats.row_counts().unwrap())
             .unwrap()
             .into_iter()
             .collect::<Vec<_>>();
@@ -1193,11 +1247,10 @@ mod tests {
         let expected_null_counts = vec![Some(10), Some(20)];
         assert_eq!(null_counts, expected_null_counts);
 
-        let row_counts =
-            as_uint64_array(&composite_stats_reversed.row_counts(&col_a).unwrap())
-                .unwrap()
-                .into_iter()
-                .collect::<Vec<_>>();
+        let row_counts = as_uint64_array(&composite_stats_reversed.row_counts().unwrap())
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>();
         let expected_row_counts = vec![Some(1000), Some(2000)];
         assert_eq!(row_counts, expected_row_counts);
     }

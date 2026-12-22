@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! The [`JoinSelection`] rule tries to modify a given plan so that it can
 //! accommodate infinite sources and utilize statistical information (if there
@@ -24,19 +11,28 @@
 //! `PartitionMode` and the build side using the available statistics for hash joins.
 
 use crate::PhysicalOptimizerRule;
+use crate::optimizer::{ConfigOnlyContext, PhysicalOptimizerContext};
+use crate::sanity_checker::check_input_requirements;
+use datafusion_common::Statistics;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::error::Result;
-use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion_common::{JoinSide, JoinType, internal_err};
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+};
+use datafusion_common::{JoinSide, JoinType, internal_err, plan_err};
 use datafusion_expr_common::sort_properties::SortProperties;
-use datafusion_physical_expr::LexOrdering;
 use datafusion_physical_expr::expressions::Column;
-use datafusion_physical_plan::execution_plan::EmissionType;
+use datafusion_physical_expr::{Distribution, LexOrdering, Partitioning};
+use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion_physical_plan::execution_plan::{
+    EmissionType, replace_children_if_necessary,
+};
 use datafusion_physical_plan::joins::utils::ColumnIndex;
 use datafusion_physical_plan::joins::{
-    CrossJoinExec, HashJoinExec, HashJoinExecBuilder, NestedLoopJoinExec, PartitionMode,
+    CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode,
     StreamJoinPartitionMode, SymmetricHashJoinExec,
 };
+use datafusion_physical_plan::statistics::StatisticsArgs;
 use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use std::sync::Arc;
 
@@ -53,20 +49,45 @@ impl JoinSelection {
     }
 }
 
+/// Get statistics for a plan node, consulting the registry's providers if one
+/// is available.
+fn get_stats(
+    plan: &Arc<dyn ExecutionPlan>,
+    context: &dyn PhysicalOptimizerContext,
+) -> Result<Arc<Statistics>> {
+    context.compute_statistics(plan, &StatisticsArgs::new())
+}
+
 // TODO: We need some performance test for Right Semi/Right Join swap to Left Semi/Left Join in case that the right side is smaller but not much smaller.
 // TODO: In PrestoSQL, the optimizer flips join sides only if one side is much smaller than the other by more than SIZE_DIFFERENCE_THRESHOLD times, by default is 8 times.
-/// Checks statistics for join swap.
+/// Checks whether join inputs should be swapped using available statistics.
+///
+/// It follows these steps:
+/// 1. If a [`datafusion_physical_plan::operator_statistics::StatisticsRegistry`] is
+///    provided, use it for cross-operator estimates
+///    (e.g., intermediate join outputs that would otherwise have `Absent` statistics).
+/// 2. Compare the in-memory sizes of both sides, and place the smaller side on
+///    the left (build) side.
+/// 3. If in-memory byte sizes are unavailable, fall back to row counts.
+/// 4. Do not reorder the join if neither statistic is available, or if
+///    `datafusion.optimizer.join_reordering` is disabled.
+///
+/// Used configurations
+/// - `optimizer.join_reordering`: allows or forbids statistics-driven join swapping
 pub(crate) fn should_swap_join_order(
-    left: &dyn ExecutionPlan,
-    right: &dyn ExecutionPlan,
+    left: &Arc<dyn ExecutionPlan>,
+    right: &Arc<dyn ExecutionPlan>,
+    context: &dyn PhysicalOptimizerContext,
 ) -> Result<bool> {
-    // Get the left and right table's total bytes
-    // If both the left and right tables contain total_byte_size statistics,
-    // use `total_byte_size` to determine `should_swap_join_order`, else use `num_rows`
-    let left_stats = left.partition_statistics(None)?;
-    let right_stats = right.partition_statistics(None)?;
-    // First compare `total_byte_size` of left and right side,
-    // if information in this field is insufficient fallback to the `num_rows`
+    if !context.config_options().optimizer.join_reordering {
+        return Ok(false);
+    }
+
+    let left_stats = get_stats(left, context)?;
+    let right_stats = get_stats(right, context)?;
+
+    // First compare total_byte_size, then fall back to num_rows if byte
+    // sizes are unavailable.
     match (
         left_stats.total_byte_size.get_value(),
         right_stats.total_byte_size.get_value(),
@@ -83,22 +104,37 @@ pub(crate) fn should_swap_join_order(
 }
 
 fn supports_collect_by_thresholds(
-    plan: &dyn ExecutionPlan,
+    plan: &Arc<dyn ExecutionPlan>,
     threshold_byte_size: usize,
     threshold_num_rows: usize,
+    context: &dyn PhysicalOptimizerContext,
 ) -> bool {
-    // Currently we do not trust the 0 value from stats, due to stats collection might have bug
-    // TODO check the logic in datasource::get_statistics_with_limit()
-    let Ok(stats) = plan.partition_statistics(None) else {
+    let Ok(stats) = get_stats(plan, context) else {
         return false;
     };
 
+    // Stats use `Precision<T>` to represent stats, where `Absent` means unknown.
+    // `Exact(0)` and `Inexact(0)` are both valid stats, and we should not treat
+    // them as unknown, `Absent` will return None (this is in regards to why
+    // `!=0` is not checked)
+    below_collect_thresholds(&stats, threshold_byte_size, threshold_num_rows)
+        .unwrap_or(false)
+}
+
+/// Whether `stats` is below the `CollectLeft` thresholds, comparing bytes when
+/// known and rows otherwise. `None` when the size is unknown.
+pub(crate) fn below_collect_thresholds(
+    stats: &Statistics,
+    threshold_byte_size: usize,
+    threshold_num_rows: usize,
+) -> Option<bool> {
     if let Some(byte_size) = stats.total_byte_size.get_value() {
-        *byte_size != 0 && *byte_size < threshold_byte_size
-    } else if let Some(num_rows) = stats.num_rows.get_value() {
-        *num_rows != 0 && *num_rows < threshold_num_rows
+        Some(*byte_size < threshold_byte_size)
     } else {
-        false
+        stats
+            .num_rows
+            .get_value()
+            .map(|num_rows| *num_rows < threshold_num_rows)
     }
 }
 
@@ -108,40 +144,23 @@ impl PhysicalOptimizerRule for JoinSelection {
         plan: Arc<dyn ExecutionPlan>,
         config: &ConfigOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        // First, we make pipeline-fixing modifications to joins so as to accommodate
-        // unbounded inputs. Each pipeline-fixing subrule, which is a function
-        // of type `PipelineFixerSubrule`, takes a single [`PipelineStatePropagator`]
-        // argument storing state variables that indicate the unboundedness status
-        // of the current [`ExecutionPlan`] as we traverse the plan tree.
+        self.optimize_with_context(plan, &ConfigOnlyContext::new(config))
+    }
+
+    fn optimize_with_context(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        context: &dyn PhysicalOptimizerContext,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
         let subrules: Vec<Box<PipelineFixerSubrule>> = vec![
             Box::new(hash_join_convert_symmetric_subrule),
             Box::new(hash_join_swap_subrule),
         ];
         let new_plan = plan
-            .transform_up(|p| apply_subrules(p, &subrules, config))
+            .transform_up(|p| apply_subrules(p, &subrules, context.config_options()))
             .data()?;
-        // Next, we apply another subrule that tries to optimize joins using any
-        // statistics their inputs might have.
-        // - For a hash join with partition mode [`PartitionMode::Auto`], we will
-        //   make a cost-based decision to select which `PartitionMode` mode
-        //   (`Partitioned`/`CollectLeft`) is optimal. If the statistics information
-        //   is not available, we will fall back to [`PartitionMode::Partitioned`].
-        // - We optimize/swap join sides so that the left (build) side of the join
-        //   is the small side. If the statistics information is not available, we
-        //   do not modify join sides.
-        // - We will also swap left and right sides for cross joins so that the left
-        //   side is the small side.
-        let config = &config.optimizer;
-        let collect_threshold_byte_size = config.hash_join_single_partition_threshold;
-        let collect_threshold_num_rows = config.hash_join_single_partition_threshold_rows;
         new_plan
-            .transform_up(|plan| {
-                statistical_join_selection_subrule(
-                    plan,
-                    collect_threshold_byte_size,
-                    collect_threshold_num_rows,
-                )
-            })
+            .transform_up(|plan| statistical_join_selection_subrule(plan, context))
             .data()
     }
 
@@ -154,58 +173,75 @@ impl PhysicalOptimizerRule for JoinSelection {
     }
 }
 
+/// Determines whether it is possible to swap inputs of a hash join. Of the
+/// null-aware joins only a `LeftAnti` can be swapped: the resulting `RightAnti`
+/// decides `NOT IN` per probe row, including multi-column and correlated
+/// (scope keys or a join filter) shapes. A null-aware `LeftMark` has no
+/// null-aware `RightMark` counterpart.
+fn can_swap_hash_join(hash_join: &HashJoinExec) -> bool {
+    hash_join.join_type().supports_swap()
+        && (!hash_join.null_aware || *hash_join.join_type() == JoinType::LeftAnti)
+}
+
 /// Tries to create a [`HashJoinExec`] in [`PartitionMode::CollectLeft`] when possible.
 ///
 /// This function will first consider the given join type and check whether the
 /// `CollectLeft` mode is applicable. Otherwise, it will try to swap the join sides.
 /// When the `ignore_threshold` is false, this function will also check left
 /// and right sizes in bytes or rows.
+///
+/// Used configurations
+/// - `optimizer.hash_join_single_partition_threshold`: byte threshold for `CollectLeft`
+/// - `optimizer.hash_join_single_partition_threshold_rows`: row threshold for `CollectLeft`
+/// - `optimizer.join_reordering`: allows or forbids input swapping
 pub(crate) fn try_collect_left(
     hash_join: &HashJoinExec,
     ignore_threshold: bool,
-    threshold_byte_size: usize,
-    threshold_num_rows: usize,
+    context: &dyn PhysicalOptimizerContext,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let left = hash_join.left();
     let right = hash_join.right();
+    let optimizer_config = &context.config_options().optimizer;
 
     let left_can_collect = ignore_threshold
         || supports_collect_by_thresholds(
-            &**left,
-            threshold_byte_size,
-            threshold_num_rows,
+            left,
+            optimizer_config.hash_join_single_partition_threshold,
+            optimizer_config.hash_join_single_partition_threshold_rows,
+            context,
         );
     let right_can_collect = ignore_threshold
         || supports_collect_by_thresholds(
-            &**right,
-            threshold_byte_size,
-            threshold_num_rows,
+            right,
+            optimizer_config.hash_join_single_partition_threshold,
+            optimizer_config.hash_join_single_partition_threshold_rows,
+            context,
         );
 
     match (left_can_collect, right_can_collect) {
         (true, true) => {
-            // Don't swap null-aware anti joins as they have specific side requirements
-            if hash_join.join_type().supports_swap()
-                && !hash_join.null_aware
-                && should_swap_join_order(&**left, &**right)?
+            // For null-aware joins, we only swap `LeftAnti` joins where the left side is > right side
+            if can_swap_hash_join(hash_join)
+                && should_swap_join_order(left, right, context)?
             {
                 Ok(Some(hash_join.swap_inputs(PartitionMode::CollectLeft)?))
             } else {
                 Ok(Some(Arc::new(
-                    HashJoinExecBuilder::from(hash_join)
+                    hash_join
+                        .builder()
                         .with_partition_mode(PartitionMode::CollectLeft)
                         .build()?,
                 )))
             }
         }
         (true, false) => Ok(Some(Arc::new(
-            HashJoinExecBuilder::from(hash_join)
+            hash_join
+                .builder()
                 .with_partition_mode(PartitionMode::CollectLeft)
                 .build()?,
         ))),
         (false, true) => {
-            // Don't swap null-aware anti joins as they have specific side requirements
-            if hash_join.join_type().supports_swap() && !hash_join.null_aware {
+            if optimizer_config.join_reordering && can_swap_hash_join(hash_join) {
                 hash_join.swap_inputs(PartitionMode::CollectLeft).map(Some)
             } else {
                 Ok(None)
@@ -220,30 +256,31 @@ pub(crate) fn try_collect_left(
 /// Checks if the join order should be swapped based on the join type and input statistics.
 /// If swapping is optimal and supported, creates a swapped partitioned hash join; otherwise,
 /// creates a standard partitioned hash join.
+///
+/// Used configurations
+/// - `optimizer.join_reordering`: allows or forbids statistics-driven join swapping
 pub(crate) fn partitioned_hash_join(
     hash_join: &HashJoinExec,
+    context: &dyn PhysicalOptimizerContext,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let left = hash_join.left();
     let right = hash_join.right();
-    // Don't swap null-aware anti joins as they have specific side requirements
-    if hash_join.join_type().supports_swap()
-        && !hash_join.null_aware
-        && should_swap_join_order(&**left, &**right)?
-    {
-        hash_join.swap_inputs(PartitionMode::Partitioned)
+    let partition_mode = if hash_join.null_aware {
+        PartitionMode::CollectLeft
+    } else {
+        PartitionMode::Partitioned
+    };
+    if can_swap_hash_join(hash_join) && should_swap_join_order(left, right, context)? {
+        hash_join.swap_inputs(partition_mode)
     } else {
         // Null-aware anti joins must use CollectLeft mode because they track probe-side state
         // (probe_side_non_empty, probe_side_has_null) per-partition, but need global knowledge
         // for correct null handling. With partitioning, a partition might not see probe rows
         // even if the probe side is globally non-empty, leading to incorrect NULL row handling.
-        let partition_mode = if hash_join.null_aware {
-            PartitionMode::CollectLeft
-        } else {
-            PartitionMode::Partitioned
-        };
 
         Ok(Arc::new(
-            HashJoinExecBuilder::from(hash_join)
+            hash_join
+                .builder()
                 .with_partition_mode(partition_mode)
                 .build()?,
         ))
@@ -251,38 +288,45 @@ pub(crate) fn partitioned_hash_join(
 }
 
 /// This subrule tries to modify a given plan so that it can
-/// optimize hash and cross joins in the plan according to available statistical information.
+/// optimize hash and cross joins in the plan according to available statistical
+/// information.
+///
+/// Used configurations
+/// - `optimizer.hash_join_single_partition_threshold`: byte threshold for `CollectLeft`
+/// - `optimizer.hash_join_single_partition_threshold_rows`: row threshold for `CollectLeft`
+/// - `optimizer.join_reordering`: allows or forbids input swapping
 fn statistical_join_selection_subrule(
     plan: Arc<dyn ExecutionPlan>,
-    collect_threshold_byte_size: usize,
-    collect_threshold_num_rows: usize,
+    context: &dyn PhysicalOptimizerContext,
 ) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
-    let transformed =
-        if let Some(hash_join) = plan.as_any().downcast_ref::<HashJoinExec>() {
+    let transformed = if let Some(hash_join) = plan.downcast_ref::<HashJoinExec>() {
+        if !hash_join.dynamic_expressions_produced().is_empty() {
+            // Once a HashJoinExec carries a dynamic filter, its build side
+            // has already been determined and the dynamic filter has been wired
+            // to the probe side. Reordering inputs would invalidate the dynamic
+            // filter, so skip this join and leave it unchanged.
+            None
+        } else {
             match hash_join.partition_mode() {
-                PartitionMode::Auto => try_collect_left(
-                    hash_join,
-                    false,
-                    collect_threshold_byte_size,
-                    collect_threshold_num_rows,
-                )?
-                .map_or_else(
-                    || partitioned_hash_join(hash_join).map(Some),
-                    |v| Ok(Some(v)),
-                )?,
-                PartitionMode::CollectLeft => try_collect_left(hash_join, true, 0, 0)?
+                PartitionMode::Auto => try_collect_left(hash_join, false, context)?
                     .map_or_else(
-                        || partitioned_hash_join(hash_join).map(Some),
+                        || partitioned_hash_join(hash_join, context).map(Some),
+                        |v| Ok(Some(v)),
+                    )?,
+                PartitionMode::CollectLeft => try_collect_left(hash_join, true, context)?
+                    .map_or_else(
+                        || partitioned_hash_join(hash_join, context).map(Some),
                         |v| Ok(Some(v)),
                     )?,
                 PartitionMode::Partitioned => {
                     let left = hash_join.left();
                     let right = hash_join.right();
-                    // Don't swap null-aware anti joins as they have specific side requirements
-                    if hash_join.join_type().supports_swap()
-                        && !hash_join.null_aware
-                        && should_swap_join_order(&**left, &**right)?
+                    if can_swap_hash_join(hash_join)
+                        && should_swap_join_order(left, right, context)?
                     {
+                        // A null-aware join is never in `Partitioned` mode
+                        // (`NotIn::try_new` rejects it), so the swap
+                        // keeps the mode this arm matched on.
                         hash_join
                             .swap_inputs(PartitionMode::Partitioned)
                             .map(Some)?
@@ -291,33 +335,169 @@ fn statistical_join_selection_subrule(
                     }
                 }
             }
-        } else if let Some(cross_join) = plan.as_any().downcast_ref::<CrossJoinExec>() {
-            let left = cross_join.left();
-            let right = cross_join.right();
-            if should_swap_join_order(&**left, &**right)? {
-                cross_join.swap_inputs().map(Some)?
-            } else {
-                None
-            }
-        } else if let Some(nl_join) = plan.as_any().downcast_ref::<NestedLoopJoinExec>() {
-            let left = nl_join.left();
-            let right = nl_join.right();
-            if nl_join.join_type().supports_swap()
-                && should_swap_join_order(&**left, &**right)?
-            {
-                nl_join.swap_inputs().map(Some)?
-            } else {
-                None
-            }
+        }
+    } else if let Some(cross_join) = plan.downcast_ref::<CrossJoinExec>() {
+        let left = cross_join.left();
+        let right = cross_join.right();
+        if should_swap_join_order(left, right, context)? {
+            cross_join.swap_inputs().map(Some)?
         } else {
             None
-        };
-
-    Ok(if let Some(transformed) = transformed {
-        Transformed::yes(transformed)
+        }
+    } else if let Some(nl_join) = plan.downcast_ref::<NestedLoopJoinExec>() {
+        let left = nl_join.left();
+        let right = nl_join.right();
+        if nl_join.join_type().supports_swap()
+            && should_swap_join_order(left, right, context)?
+        {
+            nl_join.swap_inputs().map(Some)?
+        } else {
+            None
+        }
     } else {
-        Transformed::no(plan)
+        None
+    };
+
+    Ok(match transformed {
+        Some(transformed) => match keep_satisfied_requirements(&plan, transformed)? {
+            Some(transformed) => Transformed::yes(transformed),
+            None => Transformed::no(plan),
+        },
+        None => Transformed::no(plan),
     })
+}
+
+/// Returns `new`, the rewrite of the join `old` over the same inputs, adjusted
+/// so that its inputs still satisfy the order and distribution requirements
+/// that `old`'s inputs satisfied, or `None` when that is not possible and `old`
+/// should be kept. Once `EnsureRequirements` has run, nothing repairs a
+/// requirement that stops holding.
+///
+/// When a swap makes an input with several partitions the build side, which
+/// needs one partition, that input gets a [`CoalescePartitionsExec`]. If
+/// `EnsureRequirements` runs later, it replaces this merge with the ones the
+/// plan needs. The merge the old build side had moves to the probe side, which
+/// needs none, and is dropped when `old`'s output had several partitions and no
+/// key, which nothing above the join can rely on. `old` is also kept when `new`
+/// would lose the key `old`'s output was partitioned on.
+///
+/// Returns `new` unchanged when `old`'s inputs did not satisfy its requirements
+/// to begin with, usually because `EnsureRequirements` has not run yet, or when
+/// `old` is a hash join in [`PartitionMode::Auto`], whose mode and requirements
+/// `EnsureRequirements` chooses later.
+fn keep_satisfied_requirements(
+    old: &Arc<dyn ExecutionPlan>,
+    new: Arc<dyn ExecutionPlan>,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let mode_undecided = old
+        .downcast_ref::<HashJoinExec>()
+        .is_some_and(|join| join.partition_mode() == &PartitionMode::Auto);
+    if mode_undecided || check_input_requirements(old).is_err() {
+        return Ok(Some(new));
+    }
+    let inputs = old.children();
+    let is_input = |node: &Arc<dyn ExecutionPlan>| {
+        inputs.iter().any(|input| Arc::ptr_eq(input, node))
+    };
+    let is_unchanged = |node: &Arc<dyn ExecutionPlan>| {
+        is_input(node)
+            || inputs.iter().any(|input| {
+                input
+                    .downcast_ref::<CoalescePartitionsExec>()
+                    .is_some_and(|merge| Arc::ptr_eq(merge.input(), node))
+            })
+    };
+    // Several partitions without a key satisfy only an unspecified distribution.
+    let output_has_no_key = matches!(
+        old.output_partitioning(),
+        Partitioning::RoundRobinBatch(n) | Partitioning::UnknownPartitioning(n) if *n > 1
+    );
+    let merged = new
+        .transform_down(|node| {
+            if is_unchanged(&node) {
+                return Ok(Transformed::new(node, false, TreeNodeRecursion::Jump));
+            }
+            let requirements = node.input_distribution_requirements();
+            let mut changed = false;
+            let children = node
+                .children()
+                .into_iter()
+                .enumerate()
+                .map(|(idx, child)| {
+                    let distribution = requirements.child_distribution(idx);
+                    if matches!(distribution, Some(Distribution::SinglePartition))
+                        && child.output_partitioning().partition_count() > 1
+                    {
+                        changed = true;
+                        return Arc::new(CoalescePartitionsExec::new(Arc::clone(child)))
+                            as _;
+                    }
+                    if output_has_no_key
+                        && is_input(child)
+                        && matches!(
+                            distribution,
+                            Some(Distribution::UnspecifiedDistribution)
+                        )
+                        && let Some(merge) =
+                            child.downcast_ref::<CoalescePartitionsExec>()
+                        && merge.fetch().is_none()
+                    {
+                        changed = true;
+                        return Arc::clone(merge.input());
+                    }
+                    Arc::clone(child)
+                })
+                .collect();
+            Ok(if changed {
+                Transformed::yes(replace_children_if_necessary(node, children)?)
+            } else {
+                Transformed::no(node)
+            })
+        })?
+        .data;
+    let mut broken = false;
+    merged.apply(|node| {
+        if is_unchanged(node) {
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        broken = check_input_requirements(node).is_err();
+        Ok(if broken {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    Ok((!broken && keeps_output_key(old, &merged)).then_some(merged))
+}
+
+/// Returns whether `new`'s output is partitioned on the hash or range key of
+/// `old`'s output, if it had one, into as many partitions. A node above the
+/// join, such as a partitioned join, may rely on that key. A swapped
+/// partitioned join keeps it through its equal join columns, but an
+/// [`InterleaveExec`](datafusion_physical_plan::union::InterleaveExec) above
+/// needs the same columns, and only a later `EnsureRequirements` repairs it.
+fn keeps_output_key(old: &Arc<dyn ExecutionPlan>, new: &Arc<dyn ExecutionPlan>) -> bool {
+    let partitioning = old.output_partitioning();
+    let key = match partitioning {
+        Partitioning::Hash(exprs, _) => exprs.clone(),
+        Partitioning::Range(range) => range
+            .ordering()
+            .iter()
+            .map(|sort_expr| Arc::clone(&sort_expr.expr))
+            .collect(),
+        Partitioning::RoundRobinBatch(_) | Partitioning::UnknownPartitioning(_) => {
+            return true;
+        }
+    };
+    let new_partitioning = new.output_partitioning();
+    new_partitioning.partition_count() == partitioning.partition_count()
+        && new_partitioning
+            .satisfaction(
+                &Distribution::KeyPartitioned(key),
+                new.equivalence_properties(),
+                false,
+            )
+            .is_satisfied()
 }
 
 /// Pipeline-fixing join selection subrule.
@@ -340,12 +520,17 @@ pub type PipelineFixerSubrule =
 /// An `Option` that contains the `Result` of the transformation. If the transformation is not applicable,
 /// it returns `None`. If applicable, it returns `Some(Ok(...))` with the modified pipeline state,
 /// or `Some(Err(...))` if an error occurs during the transformation.
+///
+/// # Errors
+/// Returns a planning error if both inputs are unbounded and emit incrementally,
+/// and the join is null-aware. The symmetric hash join used for these inputs
+/// does not support null-aware semantics.
 fn hash_join_convert_symmetric_subrule(
     input: Arc<dyn ExecutionPlan>,
     config_options: &ConfigOptions,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     // Check if the current plan node is a HashJoinExec.
-    if let Some(hash_join) = input.as_any().downcast_ref::<HashJoinExec>() {
+    if let Some(hash_join) = input.downcast_ref::<HashJoinExec>() {
         let left_unbounded = hash_join.left.boundedness().is_unbounded();
         let left_incremental = matches!(
             hash_join.left.pipeline_behavior(),
@@ -358,6 +543,12 @@ fn hash_join_convert_symmetric_subrule(
         );
         // Process only if both left and right sides are unbounded and incrementally emit.
         if left_unbounded && right_unbounded & left_incremental & right_incremental {
+            if hash_join.null_aware {
+                return plan_err!(
+                    "Cannot execute a null-aware join with two unbounded inputs: \
+                     SymmetricHashJoinExec does not support null-aware semantics."
+                );
+            }
             // Determine the partition mode based on configuration.
             let mode = if config_options.optimizer.repartition_joins {
                 StreamJoinPartitionMode::Partitioned
@@ -484,7 +675,8 @@ pub fn hash_join_swap_subrule(
     mut input: Arc<dyn ExecutionPlan>,
     _config_options: &ConfigOptions,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    if let Some(hash_join) = input.as_any().downcast_ref::<HashJoinExec>()
+    if let Some(hash_join) = input.downcast_ref::<HashJoinExec>()
+        && hash_join.dynamic_expressions_produced().is_empty()
         && hash_join.left.boundedness().is_unbounded()
         && !hash_join.right.boundedness().is_unbounded()
         && !hash_join.null_aware // Don't swap null-aware anti joins
@@ -539,10 +731,14 @@ fn apply_subrules(
     subrules: &Vec<Box<PipelineFixerSubrule>>,
     config_options: &ConfigOptions,
 ) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    let original = Arc::clone(&input);
     for subrule in subrules {
         input = subrule(input, config_options)?;
     }
-    Ok(Transformed::yes(input))
+
+    let transformed = !Arc::ptr_eq(&original, &input);
+
+    Ok(Transformed::new_transformed(input, transformed))
 }
 
 // See tests in datafusion/core/tests/physical_optimizer

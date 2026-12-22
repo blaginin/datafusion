@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`ScalarUDFImpl`] definitions for array_resize function.
 
@@ -24,20 +11,19 @@ use arrow::array::{
 };
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::DataType;
-use arrow::datatypes::{ArrowNativeType, Field};
-use arrow::datatypes::{
-    DataType::{LargeList, List},
-    FieldRef,
-};
+use arrow::datatypes::DataType::{LargeList, List};
+use arrow::datatypes::Field;
 use datafusion_common::cast::{as_int64_array, as_large_list_array, as_list_array};
 use datafusion_common::utils::ListCoercion;
-use datafusion_common::{Result, ScalarValue, exec_err, internal_datafusion_err};
+use datafusion_common::{
+    Result, ScalarValue, assert_or_internal_err, exec_datafusion_err, exec_err,
+    internal_datafusion_err,
+};
 use datafusion_expr::{
     ArrayFunctionArgument, ArrayFunctionSignature, ColumnarValue, Documentation,
-    ScalarUDFImpl, Signature, TypeSignature, Volatility,
+    ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature, Volatility,
 };
 use datafusion_macros::user_doc;
-use std::any::Any;
 use std::sync::Arc;
 
 make_udf_expr_and_func!(
@@ -50,8 +36,8 @@ make_udf_expr_and_func!(
 
 #[user_doc(
     doc_section(label = "Array Functions"),
-    description = "Resizes the list to contain size elements. Initializes new elements with value or empty if value is not set.",
-    syntax_example = "array_resize(array, size, value)",
+    description = "Resizes the list to contain size elements.",
+    syntax_example = "array_resize(array, size[, value])",
     sql_example = r#"```sql
 > select array_resize([1, 2, 3], 5, 0);
 +-------------------------------------+
@@ -67,7 +53,7 @@ make_udf_expr_and_func!(
     argument(name = "size", description = "New size of given array."),
     argument(
         name = "value",
-        description = "Defines new elements' value or empty if value is not set."
+        description = "If expanding the array, defines the values to fill in. Defaults to null."
     )
 )]
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -111,10 +97,6 @@ impl ArrayResize {
 }
 
 impl ScalarUDFImpl for ArrayResize {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn name(&self) -> &str {
         "array_resize"
     }
@@ -136,10 +118,7 @@ impl ScalarUDFImpl for ArrayResize {
         }
     }
 
-    fn invoke_with_args(
-        &self,
-        args: datafusion_expr::ScalarFunctionArgs,
-    ) -> Result<ColumnarValue> {
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         make_scalar_function(array_resize_inner)(&args.args)
     }
 
@@ -182,23 +161,29 @@ fn array_resize_inner(arg: &[ArrayRef]) -> Result<ArrayRef> {
     };
 
     match &arg[0].data_type() {
-        List(field) => {
+        List(_) => {
             let array = as_list_array(&arg[0])?;
-            general_list_resize::<i32>(array, new_len, field, new_element)
+            general_list_resize::<i32>(array, new_len, new_element)
         }
-        LargeList(field) => {
+        LargeList(_) => {
             let array = as_large_list_array(&arg[0])?;
-            general_list_resize::<i64>(array, new_len, field, new_element)
+            general_list_resize::<i64>(array, new_len, new_element)
         }
         array_type => exec_err!("array_resize does not support type '{array_type}'."),
     }
+}
+
+fn resize_count(count_array: &Int64Array, idx: usize) -> Result<usize> {
+    let c = count_array.value(idx);
+    usize::try_from(c).map_err(|_| {
+        exec_datafusion_err!("array_resize: size must not be negative, got {c}")
+    })
 }
 
 /// array_resize keep the original array and append the default element to the end
 fn general_list_resize<O: OffsetSizeTrait + TryInto<i64>>(
     array: &GenericListArray<O>,
     count_array: &Int64Array,
-    field: &FieldRef,
     default_element: Option<ArrayRef>,
 ) -> Result<ArrayRef> {
     let data_type = array.value_type();
@@ -206,65 +191,326 @@ fn general_list_resize<O: OffsetSizeTrait + TryInto<i64>>(
     let values = array.values();
     let original_data = values.to_data();
 
-    // create default element array
-    let default_element = if let Some(default_element) = default_element {
-        default_element
+    // Track the largest per-row growth so the uniform-fill fast path can
+    // materialize one reusable fill buffer of the required size.
+    let mut max_extra: usize = 0;
+    let mut output_values_len: usize = 0;
+    for (row_index, offset_window) in array.offsets().windows(2).enumerate() {
+        if array.is_null(row_index) || count_array.is_null(row_index) {
+            continue;
+        }
+        let target_count = resize_count(count_array, row_index)?;
+        output_values_len =
+            output_values_len.checked_add(target_count).ok_or_else(|| {
+                internal_datafusion_err!("array_resize: output size overflow")
+            })?;
+        let current_len = (offset_window[1] - offset_window[0]).to_usize().unwrap();
+        if target_count > current_len {
+            max_extra = max_extra.max(target_count - current_len);
+        }
+    }
+
+    if output_values_len > max_resize_values(&data_type)
+        || O::from_usize(output_values_len).is_none()
+    {
+        return exec_err!(
+            "array_resize: resulting array of {output_values_len} elements exceeds the maximum array size"
+        );
+    }
+
+    // The fast path is valid when at least one row grows and every row would
+    // use the same fill value.
+    let use_bulk_fill = max_extra > 0
+        && match &default_element {
+            None => true,
+            Some(fill_array) => {
+                let len = fill_array.len();
+                let null_count = fill_array.logical_null_count();
+
+                len <= 1
+                    || null_count == len
+                    || (null_count == 0 && {
+                        let first = fill_array.slice(0, 1);
+                        (1..len)
+                            .all(|i| fill_array.slice(i, 1).as_ref() == first.as_ref())
+                    })
+            }
+        };
+
+    if use_bulk_fill {
+        // Fast path: materialize one reusable fill buffer for all grown rows.
+        let fill_scalar = match &default_element {
+            None => ScalarValue::try_from(&data_type)?,
+            Some(fill_array) if fill_array.logical_null_count() == fill_array.len() => {
+                ScalarValue::try_from(&data_type)?
+            }
+            Some(fill_array) => ScalarValue::try_from_array(fill_array.as_ref(), 0)?,
+        };
+        let fill_values = fill_scalar.to_array_of_size(max_extra)?;
+        let default_value_data = fill_values.to_data();
+        build_resized_list(
+            array,
+            count_array,
+            &original_data,
+            Some(&default_value_data),
+            output_values_len,
+            |mutable, _, extra_count| Ok(mutable.try_extend(1, 0, extra_count)?),
+        )
     } else {
-        let null_scalar = ScalarValue::try_from(&data_type)?;
-        null_scalar.to_array_of_size(original_data.len())?
+        // Handle batches with no growth or with different fill values per row.
+        // Growing rows repeat the fill value from their corresponding input slot.
+        // Growth without a fill argument always takes the bulk path above, so
+        // `default_element` is present whenever a row grows here.
+        let default_value_data = if max_extra > 0 {
+            default_element.map(|fill_values| fill_values.to_data())
+        } else {
+            None
+        };
+        build_resized_list(
+            array,
+            count_array,
+            &original_data,
+            default_value_data.as_ref(),
+            output_values_len,
+            |mutable, row_index, extra_count| {
+                for _ in 0..extra_count {
+                    mutable.try_extend(1, row_index, row_index + 1)?;
+                }
+                Ok(())
+            },
+        )
+    }
+}
+
+/// Copies the retained prefix of each row from `original_data` (source 0) and
+/// calls `append_fill_values(mutable, row_index, extra_count)` for each row
+/// that grows. `default_value_data` is registered as source 1 for that
+/// callback to read; it may be `None` only when no row grows.
+fn build_resized_list<O, F>(
+    array: &GenericListArray<O>,
+    count_array: &Int64Array,
+    original_data: &arrow::array::ArrayData,
+    default_value_data: Option<&arrow::array::ArrayData>,
+    output_values_len: usize,
+    mut append_fill_values: F,
+) -> Result<ArrayRef>
+where
+    O: OffsetSizeTrait + TryInto<i64>,
+    F: FnMut(&mut MutableArrayData, usize, usize) -> Result<()>,
+{
+    let capacity = Capacities::Array(output_values_len);
+    let mut offsets = Vec::with_capacity(array.len() + 1);
+    offsets.push(O::usize_as(0));
+    let sources = match default_value_data {
+        Some(default_value_data) => vec![original_data, default_value_data],
+        None => vec![original_data],
     };
-    let default_value_data = default_element.to_data();
-
-    // create a mutable array to store the original data
-    let capacity = Capacities::Array(original_data.len() + default_value_data.len());
-    let mut offsets = vec![O::usize_as(0)];
-    let mut mutable = MutableArrayData::with_capacities(
-        vec![&original_data, &default_value_data],
-        false,
-        capacity,
-    );
-
+    let mut mutable = MutableArrayData::with_capacities(sources, false, capacity);
     let mut null_builder = NullBufferBuilder::new(array.len());
 
     for (row_index, offset_window) in array.offsets().windows(2).enumerate() {
-        if array.is_null(row_index) {
+        if array.is_null(row_index) || count_array.is_null(row_index) {
             null_builder.append_null();
             offsets.push(offsets[row_index]);
             continue;
         }
         null_builder.append_non_null();
 
-        let count = count_array.value(row_index).to_usize().ok_or_else(|| {
-            internal_datafusion_err!("array_resize: failed to convert size to usize")
-        })?;
+        let count = resize_count(count_array, row_index)?;
         let count = O::usize_as(count);
         let start = offset_window[0];
         if start + count > offset_window[1] {
-            let extra_count =
-                (start + count - offset_window[1]).try_into().map_err(|_| {
-                    internal_datafusion_err!(
-                        "array_resize: failed to convert size to i64"
-                    )
-                })?;
+            assert_or_internal_err!(
+                default_value_data.is_some(),
+                "fill values are required when growing a list"
+            );
+            let extra_count = (start + count - offset_window[1]).to_usize().unwrap();
             let end = offset_window[1];
-            mutable.extend(0, (start).to_usize().unwrap(), (end).to_usize().unwrap());
-            // append default element
-            for _ in 0..extra_count {
-                mutable.extend(1, row_index, row_index + 1);
-            }
+            mutable.try_extend(0, start.to_usize().unwrap(), end.to_usize().unwrap())?;
+            append_fill_values(&mut mutable, row_index, extra_count)?;
         } else {
             let end = start + count;
-            mutable.extend(0, (start).to_usize().unwrap(), (end).to_usize().unwrap());
-        };
+            mutable.try_extend(0, start.to_usize().unwrap(), end.to_usize().unwrap())?;
+        }
         offsets.push(offsets[row_index] + count);
     }
 
     let data = mutable.freeze();
 
     Ok(Arc::new(GenericListArray::<O>::try_new(
-        Arc::clone(field),
+        Arc::clone(array.value_field()),
         OffsetBuffer::<O>::new(offsets.into()),
         arrow::array::make_array(data),
         null_builder.finish(),
     )?))
+}
+
+/// Largest element count whose eager value buffer stays within `isize::MAX`
+/// bytes, so `array_resize` rejects oversized results instead of panicking.
+/// Only primitive and `FixedSizeBinary` leaves are byte-exact.
+fn max_resize_values(value_type: &DataType) -> usize {
+    let element_width = match value_type {
+        DataType::FixedSizeBinary(size) if *size > 0 => *size as usize,
+        _ => value_type.primitive_width().unwrap_or(size_of::<u128>()),
+    };
+
+    (isize::MAX as usize) / element_width.max(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::array_resize_inner;
+    use arrow::array::{
+        ArrayRef, AsArray, FixedSizeBinaryArray, GenericListArray, Int32Array,
+        Int64Array, LargeListArray, ListArray, OffsetSizeTrait,
+    };
+    use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+    use arrow::datatypes::{DataType, Field, Int32Type, Int64Type};
+    use datafusion_common::Result;
+    use std::sync::Arc;
+
+    #[test]
+    fn test_array_resize_sliced_no_growth() -> Result<()> {
+        fn check<O: OffsetSizeTrait>() -> Result<()> {
+            let array =
+                GenericListArray::<O>::from_iter_primitive::<Int32Type, _, _>(vec![
+                    Some(vec![Some(90), Some(91), Some(92)]),
+                    Some(vec![Some(1), None, Some(3)]),
+                    Some(vec![Some(4), Some(5)]),
+                    Some(vec![Some(6)]),
+                    Some(vec![]),
+                    None,
+                    Some(vec![Some(7), Some(8)]),
+                    Some(vec![Some(93), Some(94), Some(95)]),
+                ]);
+            // Retain the full child array, with unused values before and after
+            // the visible rows. None of the valid rows needs a fill value.
+            let array: ArrayRef = Arc::new(array.slice(1, 6));
+            let size: ArrayRef = Arc::new(Int64Array::from(vec![
+                Some(2),
+                Some(2),
+                Some(0),
+                Some(0),
+                // The list in this row is NULL, so the size is ignored.
+                Some(20),
+                None,
+            ]));
+
+            let expected =
+                GenericListArray::<O>::from_iter_primitive::<Int32Type, _, _>(vec![
+                    Some(vec![Some(1), None]),
+                    Some(vec![Some(4), Some(5)]),
+                    Some(vec![]),
+                    Some(vec![]),
+                    None,
+                    None,
+                ]);
+            // The result is the same with or without a fill argument, because
+            // no row reads a fill value.
+            let fill: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30, 40, 50, 60]));
+            for args in [
+                vec![Arc::clone(&array), Arc::clone(&size)],
+                vec![array, size, fill],
+            ] {
+                let result = array_resize_inner(&args)?;
+                assert_eq!(result.as_list::<O>(), &expected);
+            }
+
+            Ok(())
+        }
+        check::<i32>()?;
+        check::<i64>()
+    }
+
+    #[test]
+    fn test_array_resize_null_size_returns_null() -> Result<()> {
+        let array: ArrayRef =
+            Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(vec![
+                Some(vec![Some(1), Some(2), Some(3)]),
+                Some(vec![Some(4), Some(5)]),
+            ]));
+        let size: ArrayRef = Arc::new(Int64Array::new(
+            ScalarBuffer::from(vec![2, 1]),
+            Some(NullBuffer::from(vec![true, false])),
+        ));
+
+        let result = array_resize_inner(&[array, size])?;
+        let expected = ListArray::from_iter_primitive::<Int32Type, _, _>(vec![
+            Some(vec![Some(1), Some(2)]),
+            None,
+        ]);
+
+        assert_eq!(result.as_list::<i32>(), &expected);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_array_resize_large_size_errors_without_panicking() {
+        let array: ArrayRef =
+            Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(vec![
+                Some(vec![Some(1)]),
+            ]));
+        let size: ArrayRef = Arc::new(Int64Array::from(vec![i64::MAX]));
+        let fill: ArrayRef = Arc::new(Int64Array::from(vec![0]));
+
+        let err = array_resize_inner(&[array, size, fill]).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds the maximum array size"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_array_resize_fixed_size_binary_large_size_errors_without_panicking() {
+        let values =
+            FixedSizeBinaryArray::try_from_iter(vec![vec![0u8; 32]].into_iter()).unwrap();
+        let elem_field =
+            Arc::new(Field::new_list_field(DataType::FixedSizeBinary(32), true));
+        let offsets = OffsetBuffer::<i64>::new(vec![0i64, 1].into());
+        let array: ArrayRef = Arc::new(LargeListArray::new(
+            elem_field,
+            offsets,
+            Arc::new(values) as ArrayRef,
+            None,
+        ));
+        // Passes the width-16 bound (isize::MAX / 16) but overflows at width 32.
+        let size: ArrayRef = Arc::new(Int64Array::from(vec![400_000_000_000_000_000i64]));
+
+        let err = array_resize_inner(&[array, size]).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds the maximum array size"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_array_resize_accumulates_values_across_rows() {
+        // Each row's target (6e17) is individually under the width-8 cap
+        // (isize::MAX / 8), but their sum (1.2e18) exceeds it, so the guard
+        // must reject based on the accumulated total rather than per row.
+        let values = Int64Array::from(vec![1, 2]);
+        let offsets = OffsetBuffer::<i64>::new(vec![0i64, 1, 2].into());
+        let elem_field = Arc::new(Field::new_list_field(DataType::Int64, true));
+        let array: ArrayRef = Arc::new(LargeListArray::new(
+            elem_field,
+            offsets,
+            Arc::new(values) as ArrayRef,
+            None,
+        ));
+        let size: ArrayRef = Arc::new(Int64Array::from(vec![
+            600_000_000_000_000_000i64,
+            600_000_000_000_000_000i64,
+        ]));
+
+        let err = array_resize_inner(&[array, size]).unwrap_err();
+        assert!(
+            err.to_string().contains("1200000000000000000"),
+            "expected accumulated total in error: {err}"
+        );
+        assert!(
+            err.to_string().contains("exceeds the maximum array size"),
+            "unexpected error: {err}"
+        );
+    }
 }

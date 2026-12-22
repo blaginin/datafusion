@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! # PIVOT and UNPIVOT Example
 //!
@@ -64,16 +51,16 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, Int64Array, StringArray};
 use arrow::record_batch::RecordBatch;
-use datafusion::prelude::*;
-use datafusion_common::{Result, ScalarValue, plan_datafusion_err};
-use datafusion_expr::{
+use datafusion::common::{Result, ScalarValue, plan_datafusion_err};
+use datafusion::logical_expr::{
     Expr, case, col, lit,
     logical_plan::builder::LogicalPlanBuilder,
     planner::{
         PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning,
     },
 };
-use datafusion_sql::sqlparser::ast::{NullInclusion, PivotValueSource, TableFactor};
+use datafusion::prelude::*;
+use datafusion::sql::sqlparser::ast::{NullInclusion, PivotValueSource, TableFactor};
 use insta::assert_snapshot;
 
 // ============================================================================
@@ -217,6 +204,25 @@ async fn run_examples(ctx: &SessionContext) -> Result<()> {
     +--------+
     ");
 
+    // Example 7: PIVOT on a quoted mixed-case column
+    // Reuses the parsed column expression so quoted identifiers keep their case.
+    let results = run_example(
+        ctx,
+        "Example 7: PIVOT with quoted mixed-case column",
+        r#"SELECT * FROM point_stats
+           PIVOT (MAX(max_value) FOR "pointNumber" IN ('16951' AS p16951, '16952' AS p16952)) AS p
+           ORDER BY ts"#,
+    )
+    .await?;
+    assert_snapshot!(results, @r"
+    +----------------------+------+--------+--------+
+    | ts                   | port | p16951 | p16952 |
+    +----------------------+------+--------+--------+
+    | 2024-09-01T10:00:00Z | 2411 | 10     | 20     |
+    | 2024-09-01T10:01:00Z | 2411 | 30     | 40     |
+    +----------------------+------+--------+--------+
+    ");
+
     Ok(())
 }
 
@@ -288,6 +294,34 @@ fn register_sample_data(ctx: &SessionContext) -> Result<()> {
         ])?,
     )?;
 
+    // point_stats: grouped data with a quoted mixed-case pivot column.
+    ctx.register_batch(
+        "point_stats",
+        RecordBatch::try_from_iter(vec![
+            (
+                "ts",
+                Arc::new(StringArray::from(vec![
+                    "2024-09-01T10:00:00Z",
+                    "2024-09-01T10:00:00Z",
+                    "2024-09-01T10:01:00Z",
+                    "2024-09-01T10:01:00Z",
+                ])) as ArrayRef,
+            ),
+            (
+                "pointNumber",
+                Arc::new(StringArray::from(vec!["16951", "16952", "16951", "16952"])),
+            ),
+            (
+                "port",
+                Arc::new(StringArray::from(vec!["2411", "2411", "2411", "2411"])),
+            ),
+            (
+                "max_value",
+                Arc::new(Int64Array::from(vec![10, 20, 30, 40])),
+            ),
+        ])?,
+    )?;
+
     Ok(())
 }
 
@@ -352,10 +386,10 @@ impl RelationPlanner for PivotUnpivotPlanner {
 fn plan_pivot(
     ctx: &mut dyn RelationPlannerContext,
     table: TableFactor,
-    aggregate_functions: &[datafusion_sql::sqlparser::ast::ExprWithAlias],
-    value_column: &[datafusion_sql::sqlparser::ast::Expr],
+    aggregate_functions: &[datafusion::sql::sqlparser::ast::ExprWithAlias],
+    value_column: &[datafusion::sql::sqlparser::ast::Expr],
     value_source: PivotValueSource,
-    alias: Option<datafusion_sql::sqlparser::ast::TableAlias>,
+    alias: Option<datafusion::sql::sqlparser::ast::TableAlias>,
 ) -> Result<RelationPlanning> {
     // Plan the input table
     let input = ctx.plan(table)?;
@@ -415,11 +449,12 @@ fn plan_pivot(
         .collect();
 
     let group_by_cols: Vec<Expr> = schema
-        .fields()
         .iter()
-        .map(|f| f.name().as_str())
-        .filter(|name| *name != pivot_col_name.as_str() && !agg_input_cols.contains(name))
-        .map(col)
+        .filter(|(_, field)| {
+            let name = field.name();
+            name != pivot_col_name.as_str() && !agg_input_cols.contains(&name.as_str())
+        })
+        .map(Expr::from)
         .collect();
 
     // Build CASE expressions for each (aggregate, pivot_value) pair
@@ -434,7 +469,7 @@ fn plan_pivot(
 
         for (value_alias, pivot_value) in &pivot_values {
             // CASE pivot_col WHEN pivot_value THEN agg_input END
-            let case_expr = case(col(&pivot_col_name))
+            let case_expr = case(pivot_col.clone())
                 .when(pivot_value.clone(), agg_input.clone())
                 .end()?;
 
@@ -472,11 +507,11 @@ fn plan_pivot(
 fn plan_unpivot(
     ctx: &mut dyn RelationPlannerContext,
     table: TableFactor,
-    value: &datafusion_sql::sqlparser::ast::Expr,
-    name: datafusion_sql::sqlparser::ast::Ident,
-    columns: &[datafusion_sql::sqlparser::ast::ExprWithAlias],
+    value: &datafusion::sql::sqlparser::ast::Expr,
+    name: datafusion::sql::sqlparser::ast::Ident,
+    columns: &[datafusion::sql::sqlparser::ast::ExprWithAlias],
     null_inclusion: Option<&NullInclusion>,
-    alias: Option<datafusion_sql::sqlparser::ast::TableAlias>,
+    alias: Option<datafusion::sql::sqlparser::ast::TableAlias>,
 ) -> Result<RelationPlanning> {
     // Plan the input table
     let input = ctx.plan(table)?;

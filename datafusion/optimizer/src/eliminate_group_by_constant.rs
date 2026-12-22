@@ -1,27 +1,18 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! [`EliminateGroupByConstant`] removes constant expressions from `GROUP BY` clause
+//! [`EliminateGroupByConstant`] removes constant and functionally redundant
+//! expressions from `GROUP BY` clause
 use crate::optimizer::ApplyOrder;
 use crate::{OptimizerConfig, OptimizerRule};
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use datafusion_common::Result;
 use datafusion_common::tree_node::Transformed;
-use datafusion_expr::{Aggregate, Expr, LogicalPlan, LogicalPlanBuilder, Volatility};
+use datafusion_expr::{Aggregate, Expr, LogicalPlan, Projection, Volatility};
 
 /// Optimizer rule that removes constant expressions from `GROUP BY` clause
 /// and places additional projection on top of aggregation, to preserve
@@ -36,10 +27,6 @@ impl EliminateGroupByConstant {
 }
 
 impl OptimizerRule for EliminateGroupByConstant {
-    fn supports_rewrite(&self) -> bool {
-        true
-    }
-
     fn rewrite(
         &self,
         plan: LogicalPlan,
@@ -47,34 +34,88 @@ impl OptimizerRule for EliminateGroupByConstant {
     ) -> Result<Transformed<LogicalPlan>> {
         match plan {
             LogicalPlan::Aggregate(aggregate) => {
-                let (const_group_expr, nonconst_group_expr): (Vec<_>, Vec<_>) = aggregate
+                // Collect bare column references in GROUP BY
+                let group_by_columns: HashSet<&datafusion_common::Column> = aggregate
                     .group_expr
                     .iter()
-                    .partition(|expr| is_constant_expression(expr));
+                    .filter_map(|expr| match expr {
+                        Expr::Column(c) => Some(c),
+                        _ => None,
+                    })
+                    .collect();
 
-                // If no constant expressions found (nothing to optimize) or
-                // constant expression is the only expression in aggregate,
-                // optimization is skipped
-                if const_group_expr.is_empty()
-                    || (!const_group_expr.is_empty()
-                        && nonconst_group_expr.is_empty()
-                        && aggregate.aggr_expr.is_empty())
-                {
+                let is_redundant: Vec<bool> = aggregate
+                    .group_expr
+                    .iter()
+                    .map(|expr| is_redundant_group_expr(expr, &group_by_columns))
+                    .collect();
+                let redundant_count = is_redundant.iter().filter(|r| **r).count();
+                // Return now if no simplification can be done. We also bail out
+                // if applying the optimization would eliminate all of the
+                // grouping expressions (e.g., GROUP BY on only constant
+                // expressions): this would turn a grouped aggregate into an
+                // ungrouped aggregate, which changes query semantics (grouped
+                // aggregates produce an empty result set on an empty input,
+                // whereas ungrouped aggregates return a single row).
+                if redundant_count == 0 || redundant_count == aggregate.group_expr.len() {
                     return Ok(Transformed::no(LogicalPlan::Aggregate(aggregate)));
                 }
 
-                let simplified_aggregate = LogicalPlan::Aggregate(Aggregate::try_new(
-                    aggregate.input,
-                    nonconst_group_expr.into_iter().cloned().collect(),
-                    aggregate.aggr_expr.clone(),
+                let original_schema = Arc::clone(&aggregate.schema);
+                let required = aggregate
+                    .group_expr
+                    .iter()
+                    .zip(&is_redundant)
+                    .filter(|(_, redundant)| !**redundant)
+                    .map(|(expr, _)| expr.clone())
+                    .collect();
+                let simplified_aggregate =
+                    Aggregate::try_new(aggregate.input, required, aggregate.aggr_expr)?;
+                let simplified_schema = Arc::clone(&simplified_aggregate.schema);
+
+                // Refer to the output columns of the simplified aggregate by
+                // position. Do not re-plan the original group expressions on top
+                // of it: an expression can refer to an input column through a
+                // name that the aggregate output does not carry, so a rebuilt
+                // projection does not always resolve. A redundant expression
+                // refers only to bare GROUP BY columns, which the simplified
+                // aggregate outputs unchanged.
+                let mut projection_expr =
+                    Vec::with_capacity(original_schema.fields().len());
+                let mut next_output = 0;
+                for (i, (expr, redundant)) in aggregate
+                    .group_expr
+                    .into_iter()
+                    .zip(is_redundant)
+                    .enumerate()
+                {
+                    let (qualifier, field) = original_schema.qualified_field(i);
+                    let expr = if redundant {
+                        expr
+                    } else {
+                        let column =
+                            Expr::from(simplified_schema.qualified_field(next_output));
+                        next_output += 1;
+                        column
+                    };
+                    let expr = if expr.qualified_name()
+                        == (qualifier.cloned(), field.name().clone())
+                    {
+                        expr
+                    } else {
+                        expr.alias_qualified(qualifier.cloned(), field.name())
+                    };
+                    projection_expr.push(expr);
+                }
+                for i in next_output..simplified_schema.fields().len() {
+                    projection_expr
+                        .push(Expr::from(simplified_schema.qualified_field(i)));
+                }
+
+                let projection = LogicalPlan::Projection(Projection::try_new(
+                    projection_expr,
+                    Arc::new(LogicalPlan::Aggregate(simplified_aggregate)),
                 )?);
-
-                let projection_expr =
-                    aggregate.group_expr.into_iter().chain(aggregate.aggr_expr);
-
-                let projection = LogicalPlanBuilder::from(simplified_aggregate)
-                    .project(projection_expr)?
-                    .build()?;
 
                 Ok(Transformed::yes(projection))
             }
@@ -91,23 +132,47 @@ impl OptimizerRule for EliminateGroupByConstant {
     }
 }
 
-/// Checks if expression is constant, and can be eliminated from group by.
-///
-/// Intended to be used only within this rule, helper function, which heavily
-/// relies on `SimplifyExpressions` result.
-fn is_constant_expression(expr: &Expr) -> bool {
+/// Checks if a GROUP BY expression is redundant (can be removed without
+/// changing grouping semantics). An expression is redundant if it is a
+/// deterministic function of constants and columns already present as bare
+/// column references in the GROUP BY.
+fn is_redundant_group_expr(
+    expr: &Expr,
+    group_by_columns: &HashSet<&datafusion_common::Column>,
+) -> bool {
+    // Bare column references are never redundant - they define the grouping
+    if matches!(expr, Expr::Column(_)) {
+        return false;
+    }
+    is_deterministic_of(expr, group_by_columns)
+}
+
+/// Returns true if `expr` is a deterministic expression whose only column
+/// references are contained in `known_columns`.
+fn is_deterministic_of(
+    expr: &Expr,
+    known_columns: &HashSet<&datafusion_common::Column>,
+) -> bool {
     match expr {
-        Expr::Alias(e) => is_constant_expression(&e.expr),
-        Expr::BinaryExpr(e) => {
-            is_constant_expression(&e.left) && is_constant_expression(&e.right)
-        }
+        Expr::Alias(e) => is_deterministic_of(&e.expr, known_columns),
+        Expr::Column(c) => known_columns.contains(c),
         Expr::Literal(_, _) => true,
+        Expr::BinaryExpr(e) => {
+            is_deterministic_of(&e.left, known_columns)
+                && is_deterministic_of(&e.right, known_columns)
+        }
         Expr::ScalarFunction(e) => {
             matches!(
                 e.func.signature().volatility,
                 Volatility::Immutable | Volatility::Stable
-            ) && e.args.iter().all(is_constant_expression)
+            ) && e
+                .args
+                .iter()
+                .all(|arg| is_deterministic_of(arg, known_columns))
         }
+        Expr::Cast(e) => is_deterministic_of(&e.expr, known_columns),
+        Expr::TryCast(e) => is_deterministic_of(&e.expr, known_columns),
+        Expr::Negative(e) => is_deterministic_of(e, known_columns),
         _ => false,
     }
 }
@@ -120,7 +185,6 @@ mod tests {
     use crate::test::*;
 
     use arrow::datatypes::DataType;
-    use datafusion_common::Result;
     use datafusion_expr::expr::ScalarFunction;
     use datafusion_expr::{
         ColumnarValue, LogicalPlanBuilder, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
@@ -161,9 +225,6 @@ mod tests {
     }
 
     impl ScalarUDFImpl for ScalarUDFMock {
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
         fn name(&self) -> &str {
             "scalar_fn_mock"
         }
@@ -192,17 +253,43 @@ mod tests {
         ")
     }
 
+    /// A required GROUP BY expression refers to an input column without the
+    /// qualifier that the input schema gives it. `ExtractLeafExpressions`
+    /// creates such references when it moves an extraction projection below a
+    /// `SubqueryAlias`. The rule must keep the plan valid.
     #[test]
-    fn test_eliminate_constant() -> Result<()> {
+    fn test_eliminate_with_unqualified_reference_to_qualified_input() -> Result<()> {
+        let input = LogicalPlanBuilder::from(test_table_scan()?)
+            .alias("m")?
+            .build()?;
+        let plan = LogicalPlan::Aggregate(Aggregate::try_new(
+            Arc::new(input),
+            vec![
+                Expr::Column(datafusion_common::Column::new_unqualified("b")).alias("k"),
+                col("m.a"),
+                col("m.a") + lit(1u32),
+            ],
+            vec![count(col("m.c"))],
+        )?);
+
+        assert_optimized_plan_equal!(plan, @r"
+        Projection: k, m.a, m.a + UInt32(1), count(m.c)
+          Aggregate: groupBy=[[b AS k, m.a]], aggr=[[count(m.c)]]
+            SubqueryAlias: m
+              TableScan: test
+        ")
+    }
+
+    #[test]
+    fn test_no_op_only_constant_with_aggregate() -> Result<()> {
         let scan = test_table_scan()?;
         let plan = LogicalPlanBuilder::from(scan)
             .aggregate(vec![lit("test"), lit(123u32)], vec![count(col("c"))])?
             .build()?;
 
         assert_optimized_plan_equal!(plan, @r#"
-        Projection: Utf8("test"), UInt32(123), count(test.c)
-          Aggregate: groupBy=[[]], aggr=[[count(test.c)]]
-            TableScan: test
+        Aggregate: groupBy=[[Utf8("test"), UInt32(123)]], aggr=[[count(test.c)]]
+          TableScan: test
         "#)
     }
 
@@ -265,6 +352,43 @@ mod tests {
         Projection: scalar_fn_mock(UInt32(123)), test.a, count(test.c)
           Aggregate: groupBy=[[test.a]], aggr=[[count(test.c)]]
             TableScan: test
+        ")
+    }
+
+    #[test]
+    fn test_eliminate_deterministic_expr_of_group_by_column() -> Result<()> {
+        let scan = test_table_scan()?;
+        // GROUP BY a, a - 1, a - 2, a - 3  ->  GROUP BY a
+        let plan = LogicalPlanBuilder::from(scan)
+            .aggregate(
+                vec![
+                    col("a"),
+                    col("a") - lit(1u32),
+                    col("a") - lit(2u32),
+                    col("a") - lit(3u32),
+                ],
+                vec![count(col("c"))],
+            )?
+            .build()?;
+
+        assert_optimized_plan_equal!(plan, @r"
+        Projection: test.a, test.a - UInt32(1), test.a - UInt32(2), test.a - UInt32(3), count(test.c)
+          Aggregate: groupBy=[[test.a]], aggr=[[count(test.c)]]
+            TableScan: test
+        ")
+    }
+
+    #[test]
+    fn test_no_eliminate_independent_columns() -> Result<()> {
+        // GROUP BY a, b - 1 should NOT eliminate b - 1 (b is not a group by column)
+        let scan = test_table_scan()?;
+        let plan = LogicalPlanBuilder::from(scan)
+            .aggregate(vec![col("a"), col("b") - lit(1u32)], vec![count(col("c"))])?
+            .build()?;
+
+        assert_optimized_plan_equal!(plan, @r"
+        Aggregate: groupBy=[[test.a, test.b - UInt32(1)]], aggr=[[count(test.c)]]
+          TableScan: test
         ")
     }
 

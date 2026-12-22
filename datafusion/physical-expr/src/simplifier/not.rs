@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Simplify NOT expressions in physical expressions
 //!
@@ -43,35 +30,38 @@ use crate::expressions::{BinaryExpr, InListExpr, Literal, NotExpr, in_list, lit}
 /// This function applies a single simplification rule and returns. When used with
 /// TreeNodeRewriter, multiple passes will automatically be applied until no more
 /// transformations are possible.
+#[deprecated(
+    since = "53.0.0",
+    note = "This function will be made private in a future release, please file an issue if you have a reason for keeping it public."
+)]
 pub fn simplify_not_expr(
     expr: Arc<dyn PhysicalExpr>,
     schema: &Schema,
 ) -> Result<Transformed<Arc<dyn PhysicalExpr>>> {
     // Check if this is a NOT expression
-    let not_expr = match expr.as_any().downcast_ref::<NotExpr>() {
-        Some(not_expr) => not_expr,
-        None => return Ok(Transformed::no(expr)),
+    let Some(not_expr) = expr.downcast_ref::<NotExpr>() else {
+        return Ok(Transformed::no(expr));
     };
 
     let inner_expr = not_expr.arg();
 
     // Handle NOT(NOT(expr)) -> expr (double negation elimination)
-    if let Some(inner_not) = inner_expr.as_any().downcast_ref::<NotExpr>() {
+    if let Some(inner_not) = inner_expr.downcast_ref::<NotExpr>() {
         return Ok(Transformed::yes(Arc::clone(inner_not.arg())));
     }
 
     // Handle NOT(literal) -> !literal
-    if let Some(literal) = inner_expr.as_any().downcast_ref::<Literal>() {
+    if let Some(literal) = inner_expr.downcast_ref::<Literal>() {
         if let ScalarValue::Boolean(Some(val)) = literal.value() {
             return Ok(Transformed::yes(lit(ScalarValue::Boolean(Some(!val)))));
         }
-        if let ScalarValue::Boolean(None) = literal.value() {
+        if matches!(literal.value(), ScalarValue::Boolean(None)) {
             return Ok(Transformed::yes(lit(ScalarValue::Boolean(None))));
         }
     }
 
     // Handle NOT(IN list) -> NOT IN list
-    if let Some(in_list_expr) = inner_expr.as_any().downcast_ref::<InListExpr>() {
+    if let Some(in_list_expr) = inner_expr.downcast_ref::<InListExpr>() {
         let negated = !in_list_expr.negated();
         let new_in_list = in_list(
             Arc::clone(in_list_expr.expr()),
@@ -83,7 +73,7 @@ pub fn simplify_not_expr(
     }
 
     // Handle NOT(binary_expr)
-    if let Some(binary_expr) = inner_expr.as_any().downcast_ref::<BinaryExpr>() {
+    if let Some(binary_expr) = inner_expr.downcast_ref::<BinaryExpr>() {
         if let Some(negated_op) = binary_expr.op().negate() {
             let new_binary = Arc::new(BinaryExpr::new(
                 Arc::clone(binary_expr.left()),

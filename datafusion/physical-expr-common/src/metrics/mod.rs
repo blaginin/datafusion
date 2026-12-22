@@ -1,34 +1,28 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Metrics for recording information about execution
 
 mod baseline;
 mod builder;
 mod custom;
+mod elapsed_compute;
 mod expression;
+mod snapshot;
 mod value;
 
 use datafusion_common::HashMap;
+pub use datafusion_common::format::{MetricCategory, MetricType};
+use datafusion_common::human_readable_size;
 use parking_lot::Mutex;
+use snapshot::{Registry, Snapshot};
 use std::{
     borrow::Cow,
-    fmt::{Debug, Display},
+    fmt::{self, Debug, Display},
+    hash::{Hash, Hasher},
     sync::Arc,
+    vec::IntoIter,
 };
 
 // public exports
@@ -36,6 +30,7 @@ use std::{
 pub use baseline::{BaselineMetrics, RecordOutput, SpillMetrics, SplitMetrics};
 pub use builder::MetricBuilder;
 pub use custom::CustomMetricValue;
+pub use elapsed_compute::{ElapsedComputeFuture, ElapsedComputeFutureExt};
 pub use expression::ExpressionEvaluatorMetrics;
 pub use value::{
     Count, Gauge, MetricValue, PruningMetrics, RatioMergeStrategy, RatioMetrics,
@@ -81,60 +76,49 @@ pub struct Metric {
     partition: Option<usize>,
 
     metric_type: MetricType,
-}
 
-/// Categorizes metrics so the display layer can choose the desired verbosity.
-///
-/// # How is it used:
-/// The `datafusion.explain.analyze_level` configuration controls which category is shown.
-/// - When set to `dev`, all metrics with type `MetricType::Summary` or `MetricType::DEV`
-///   will be shown.
-/// - When set to `summary`, only metrics with type `MetricType::Summary` are shown.
-///
-/// # Difference from `EXPLAIN ANALYZE VERBOSE`:  
-/// The `VERBOSE` keyword controls whether per-partition metrics are shown (when specified),  
-/// or aggregated metrics are displayed (when omitted).  
-/// In contrast, the `analyze_level` configuration determines which categories or
-/// levels of metrics are displayed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum MetricType {
-    /// Common metrics for high-level insights (answering which operator is slow)
-    SUMMARY,
-    /// For deep operator-level introspection for developers
-    DEV,
+    /// Optional semantic category (rows / bytes / timing).
+    ///
+    /// When `None` (the default for custom metrics), the metric is
+    /// **always included** unless the user sets
+    /// `analyze_categories = 'none'`.
+    metric_category: Option<MetricCategory>,
 }
 
 impl Display for Metric {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{}", self.value.name())?;
 
-        let mut iter = self
-            .partition
-            .iter()
-            .map(|partition| Label::new("partition", partition.to_string()))
-            .chain(self.labels().iter().cloned())
-            .peekable();
-
-        // print out the labels specially
-        if iter.peek().is_some() {
-            write!(f, "{{")?;
-
-            let mut is_first = true;
-            for i in iter {
-                if !is_first {
-                    write!(f, ", ")?;
-                } else {
-                    is_first = false;
-                }
-
-                write!(f, "{i}")?;
-            }
-
+        let mut is_first = true;
+        if let Some(partition) = self.partition {
+            write!(f, "{{partition={partition}")?;
+            is_first = false;
+        }
+        for label in &self.labels {
+            f.write_str(if is_first { "{" } else { ", " })?;
+            is_first = false;
+            write!(f, "{label}")?;
+        }
+        if !is_first {
             write!(f, "}}")?;
         }
 
         // and now the value
-        write!(f, "={}", self.value)
+        write!(f, "=")?;
+
+        if self.metric_category == Some(MetricCategory::Bytes) {
+            match &self.value {
+                MetricValue::Count { count, .. } => {
+                    return write!(f, "{}", human_readable_size(count.value()));
+                }
+                MetricValue::Gauge { gauge, .. } => {
+                    return write!(f, "{}", human_readable_size(gauge.value()));
+                }
+                _ => {}
+            }
+        }
+
+        write!(f, "{}", self.value)
     }
 }
 
@@ -146,7 +130,8 @@ impl Metric {
             value,
             labels: vec![],
             partition,
-            metric_type: MetricType::DEV,
+            metric_type: MetricType::Dev,
+            metric_category: None,
         }
     }
 
@@ -161,13 +146,23 @@ impl Metric {
             value,
             labels,
             partition,
-            metric_type: MetricType::DEV,
+            metric_type: MetricType::Dev,
+            metric_category: None,
         }
     }
 
-    /// Set the type for this metric. Defaults to [`MetricType::DEV`]
+    /// Set the type for this metric. Defaults to [`MetricType::Dev`]
     pub fn with_type(mut self, metric_type: MetricType) -> Self {
         self.metric_type = metric_type;
+        self
+    }
+
+    /// Set the semantic category for this metric.
+    ///
+    /// See [`MetricCategory`] for details on the determinism properties
+    /// of each category.
+    pub fn with_category(mut self, category: MetricCategory) -> Self {
+        self.metric_category = Some(category);
         self
     }
 
@@ -201,12 +196,23 @@ impl Metric {
     pub fn metric_type(&self) -> MetricType {
         self.metric_type
     }
+
+    /// Return the metric category, if one was declared.
+    ///
+    /// `None` means the metric is always included (except in `none` mode).
+    pub fn metric_category(&self) -> Option<MetricCategory> {
+        self.metric_category
+    }
 }
 
 /// A snapshot of the metrics for a particular execution plan.
+///
+/// The set's members remain fixed as execution registers more metrics, but their
+/// values continue to reflect execution progress. Use [`Self::for_partition`] to
+/// select the metrics belonging to one partition.
 #[derive(Default, Debug, Clone)]
 pub struct MetricsSet {
-    metrics: Vec<Arc<Metric>>,
+    metrics: Snapshot,
 }
 
 impl MetricsSet {
@@ -215,9 +221,37 @@ impl MetricsSet {
         Default::default()
     }
 
-    /// Add the specified metric
+    /// Add the specified metric without changing other snapshots.
     pub fn push(&mut self, metric: Arc<Metric>) {
         self.metrics.push(metric)
+    }
+
+    /// Returns this set with the derived `output_rows_skew` metric appended,
+    /// or unchanged if no partition reported `output_rows` yet.
+    ///
+    /// This is typically used in `ExecutionPlan::metrics` of operators that
+    /// execute in multiple partitions (e.g. repartitions, partitioned joins and
+    /// aggregations), where it shows how evenly their output rows are spread
+    /// across partitions. With a single partition the skew is always `0%`.
+    ///
+    /// See [`BaselineMetrics::output_rows_skew_metric`] for how skew is computed.
+    pub fn with_output_rows_skew(mut self) -> Self {
+        if let Some(output_rows_skew) = BaselineMetrics::output_rows_skew_metric(&self) {
+            self.push(output_rows_skew);
+        }
+        self
+    }
+
+    /// Return the metrics whose partition ID equals `partition`.
+    ///
+    /// Unpartitioned metrics are excluded; an unknown partition yields an empty
+    /// set. Registration order and duplicates are preserved. Selected metrics
+    /// share their current values with this set, but changes to either set's
+    /// membership do not affect the other.
+    pub fn for_partition(&self, partition: usize) -> Self {
+        Self {
+            metrics: self.metrics.for_partition(partition),
+        }
     }
 
     /// Returns an iterator across all metrics
@@ -300,11 +334,12 @@ impl MetricsSet {
             MetricValue::SpilledRows(_) => false,
             MetricValue::CurrentMemoryUsage(_) => false,
             MetricValue::Gauge { name, .. } => name == metric_name,
+            MetricValue::PeakMemoryUsage { name, .. } => name == metric_name,
             MetricValue::StartTimestamp(_) => false,
             MetricValue::EndTimestamp(_) => false,
             MetricValue::PruningMetrics { name, .. } => name == metric_name,
             MetricValue::Ratio { name, .. } => name == metric_name,
-            MetricValue::Custom { .. } => false,
+            MetricValue::Custom { name, .. } => name == metric_name,
         })
     }
 
@@ -327,15 +362,15 @@ impl MetricsSet {
                     let partition = None;
                     let mut accum = Metric::new(metric.value().new_empty(), partition)
                         .with_type(metric.metric_type());
+                    if let Some(cat) = metric.metric_category() {
+                        accum = accum.with_category(cat);
+                    }
                     accum.value_mut().aggregate(metric.value());
                     accum
                 });
         }
 
-        let new_metrics = map
-            .into_iter()
-            .map(|(_k, v)| Arc::new(v))
-            .collect::<Vec<_>>();
+        let new_metrics = map.into_iter().map(|(_k, v)| Arc::new(v)).collect();
 
         Self {
             metrics: new_metrics,
@@ -343,14 +378,15 @@ impl MetricsSet {
     }
 
     /// Sort the order of metrics so the "most useful" show up first
-    pub fn sorted_for_display(mut self) -> Self {
-        self.metrics.sort_unstable_by_key(|metric| {
+    pub fn sorted_for_display(self) -> Self {
+        let mut metrics: Vec<_> = self.into_iter().collect();
+        metrics.sort_unstable_by_key(|metric| {
             (
                 metric.value().display_sort_key(),
                 metric.value().name().to_owned(),
             )
         });
-        self
+        metrics.into_iter().collect()
     }
 
     /// Remove all timestamp metrics (for more compact display)
@@ -360,7 +396,7 @@ impl MetricsSet {
         let metrics = metrics
             .into_iter()
             .filter(|m| !m.value.is_timestamp())
-            .collect::<Vec<_>>();
+            .collect();
 
         Self { metrics }
     }
@@ -369,21 +405,62 @@ impl MetricsSet {
     /// [`MetricType`] appears in `allowed`.
     pub fn filter_by_metric_types(self, allowed: &[MetricType]) -> Self {
         if allowed.is_empty() {
-            return Self { metrics: vec![] };
+            return Self::new();
         }
 
         let metrics = self
             .metrics
             .into_iter()
             .filter(|metric| allowed.contains(&metric.metric_type()))
-            .collect::<Vec<_>>();
+            .collect();
+        Self { metrics }
+    }
+
+    /// Returns a new `MetricsSet` filtered by [`MetricCategory`].
+    ///
+    /// - Metrics that declared a category are kept only when that
+    ///   category appears in `allowed`.
+    /// - Metrics with **no** declared category are treated as
+    ///   [`Uncategorized`](MetricCategory::Uncategorized) for filtering.
+    /// - An **empty** `allowed` slice means "plan only": all metrics are
+    ///   removed.
+    pub fn filter_by_categories(self, allowed: &[MetricCategory]) -> Self {
+        if allowed.is_empty() {
+            return Self::new();
+        }
+
+        let metrics = self
+            .metrics
+            .into_iter()
+            .filter(|metric| {
+                let cat = metric
+                    .metric_category()
+                    .unwrap_or(MetricCategory::Uncategorized);
+                allowed.contains(&cat)
+            })
+            .collect();
+        Self { metrics }
+    }
+
+    /// Returns a new `MetricsSet` filtered by metric name.
+    /// Only metrics with the names appearing the list will be kept.
+    pub fn filter_by_names(self, names: &[String]) -> Self {
+        if names.is_empty() {
+            return Self::new();
+        }
+
+        let metrics = self
+            .metrics
+            .into_iter()
+            .filter(|metric| names.iter().any(|name| name == metric.value().name()))
+            .collect();
         Self { metrics }
     }
 }
 
 impl Display for MetricsSet {
     /// Format the [`MetricsSet`] as a single string
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let mut is_first = true;
         for i in self.metrics.iter() {
             if !is_first {
@@ -398,6 +475,38 @@ impl Display for MetricsSet {
     }
 }
 
+impl IntoIterator for MetricsSet {
+    type Item = Arc<Metric>;
+    type IntoIter = IntoIter<Self::Item>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.metrics.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a MetricsSet {
+    type Item = &'a Arc<Metric>;
+    type IntoIter = std::slice::Iter<'a, Arc<Metric>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.metrics.iter()
+    }
+}
+
+impl Extend<Arc<Metric>> for MetricsSet {
+    fn extend<I: IntoIterator<Item = Arc<Metric>>>(&mut self, iter: I) {
+        self.metrics.extend(iter);
+    }
+}
+
+impl FromIterator<Arc<Metric>> for MetricsSet {
+    fn from_iter<T: IntoIterator<Item = Arc<Metric>>>(iter: T) -> Self {
+        Self {
+            metrics: iter.into_iter().collect(),
+        }
+    }
+}
+
 /// A set of [`Metric`]s for an individual operator.
 ///
 /// This structure is intended as a convenience for execution plan
@@ -408,26 +517,36 @@ impl Display for MetricsSet {
 /// underlying metrics set
 #[derive(Default, Debug, Clone)]
 pub struct ExecutionPlanMetricsSet {
-    inner: Arc<Mutex<MetricsSet>>,
+    inner: Arc<Mutex<Registry>>,
 }
 
 impl ExecutionPlanMetricsSet {
     /// Create a new empty shared metrics set
     pub fn new() -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(MetricsSet::new())),
-        }
+        Self::default()
     }
 
     /// Add the specified metric to the underlying metric set
     pub fn register(&self, metric: Arc<Metric>) {
-        self.inner.lock().push(metric)
+        self.inner.lock().register(metric)
     }
 
-    /// Return a clone of the inner [`MetricsSet`]
+    /// Return a snapshot of the currently registered metrics.
+    ///
+    /// Later registrations do not appear in this snapshot, but changes to the
+    /// values of existing metrics remain visible.
     pub fn clone_inner(&self) -> MetricsSet {
-        let guard = self.inner.lock();
-        (*guard).clone()
+        MetricsSet {
+            metrics: Snapshot::new(Arc::clone(&self.inner)),
+        }
+    }
+}
+
+impl From<MetricsSet> for ExecutionPlanMetricsSet {
+    fn from(metrics: MetricsSet) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Registry::new(metrics.into_iter().collect()))),
+        }
     }
 }
 
@@ -442,20 +561,19 @@ impl ExecutionPlanMetricsSet {
 /// telemetry]<https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/metrics/data-model.md>,
 /// etc.
 ///
-/// As the name and value are expected to mostly be constant strings,
-/// use a [`Cow`] to avoid copying / allocations in this common case.
+/// As the name and value are expected to often be constant strings, borrowed
+/// static strings avoid allocations in that common case. Dynamic strings are
+/// stored behind [`Arc<str>`] so cloning labels does not copy the underlying
+/// string data.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Label {
-    name: Cow<'static, str>,
-    value: Cow<'static, str>,
+    name: LabelValue,
+    value: LabelValue,
 }
 
 impl Label {
     /// Create a new [`Label`]
-    pub fn new(
-        name: impl Into<Cow<'static, str>>,
-        value: impl Into<Cow<'static, str>>,
-    ) -> Self {
+    pub fn new(name: impl Into<LabelValue>, value: impl Into<LabelValue>) -> Self {
         let name = name.into();
         let value = value.into();
         Self { name, value }
@@ -463,23 +581,129 @@ impl Label {
 
     /// Returns the name of this label
     pub fn name(&self) -> &str {
-        self.name.as_ref()
+        self.name.as_str()
     }
 
     /// Returns the value of this label
     pub fn value(&self) -> &str {
-        self.value.as_ref()
+        self.value.as_str()
     }
 }
 
 impl Display for Label {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{}={}", self.name, self.value)
+    }
+}
+
+/// A label name or value.
+///
+/// String literals preserve the existing allocation-free path. Short integer
+/// values are stored inline, and dynamic strings are stored behind [`Arc<str>`],
+/// so cloning a [`Label`] does not allocate or copy the underlying string data.
+#[derive(Clone)]
+pub struct LabelValue(LabelValueInner);
+
+/// Internal representation for label names and values.
+///
+/// `LabelValue` is public because `Label::new` accepts it, but these storage
+/// variants are implementation details. Keeping them private prevents external
+/// code from constructing or matching on `Static` and `Shared` directly.
+#[derive(Clone)]
+enum LabelValueInner {
+    Static(&'static str),
+    Shared(Arc<str>),
+    Inline { len: u8, buf: [u8; 22] },
+}
+
+impl LabelValue {
+    fn from_u64(value: u64) -> Self {
+        use std::io::Write;
+
+        let mut buf = [0; 22];
+        let mut unused = &mut buf[..];
+        // u64::MAX has 20 digits, so the write always fits
+        write!(unused, "{value}").expect("integer label fits inline");
+        let len = (22 - unused.len()) as u8;
+        Self(LabelValueInner::Inline { len, buf })
+    }
+
+    /// Return this label value as a string slice.
+    pub fn as_str(&self) -> &str {
+        match &self.0 {
+            LabelValueInner::Static(value) => value,
+            LabelValueInner::Shared(value) => value.as_ref(),
+            LabelValueInner::Inline { len, buf } => {
+                std::str::from_utf8(&buf[..usize::from(*len)])
+                    .expect("inline label values contain only ASCII digits")
+            }
+        }
+    }
+}
+
+impl From<&'static str> for LabelValue {
+    fn from(value: &'static str) -> Self {
+        Self(LabelValueInner::Static(value))
+    }
+}
+
+impl From<String> for LabelValue {
+    fn from(value: String) -> Self {
+        Self(LabelValueInner::Shared(Arc::from(value)))
+    }
+}
+
+impl From<Arc<str>> for LabelValue {
+    fn from(value: Arc<str>) -> Self {
+        Self(LabelValueInner::Shared(value))
+    }
+}
+
+impl From<usize> for LabelValue {
+    fn from(value: usize) -> Self {
+        Self::from_u64(value as u64)
+    }
+}
+
+impl From<Cow<'static, str>> for LabelValue {
+    fn from(value: Cow<'static, str>) -> Self {
+        match value {
+            Cow::Borrowed(value) => value.into(),
+            Cow::Owned(value) => value.into(),
+        }
+    }
+}
+
+impl PartialEq for LabelValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for LabelValue {}
+
+impl Hash for LabelValue {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl Debug for LabelValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl Display for LabelValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Display::fmt(self.as_str(), f)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use chrono::{TimeZone, Utc};
@@ -533,6 +757,159 @@ mod tests {
     }
 
     #[test]
+    fn test_label_owned_and_borrowed_values_are_equal() {
+        let borrowed = Label::new("foo", "bar");
+        let owned = Label::new("foo".to_string(), "bar".to_string());
+        let shared = Label::new("foo", Arc::<str>::from("bar"));
+
+        assert_eq!(borrowed, owned);
+        assert_eq!(borrowed, shared);
+        assert_eq!(borrowed.to_string(), owned.to_string());
+        assert_eq!(borrowed.to_string(), shared.to_string());
+    }
+
+    #[test]
+    fn test_label_integer_values_are_inline_and_string_compatible() {
+        let zero = Label::new("partition", 0usize);
+        let max = Label::new("partition", usize::MAX);
+        let string = Label::new("partition", usize::MAX.to_string());
+
+        assert!(matches!(max.value.0, LabelValueInner::Inline { .. }));
+        assert_eq!(zero.value(), "0");
+        assert_eq!(max.value(), usize::MAX.to_string());
+        assert_eq!(max, string);
+        assert_eq!(max.to_string(), format!("partition={}", usize::MAX));
+    }
+
+    #[test]
+    fn selected_snapshot_mutations_are_independent() {
+        let registry = ExecutionPlanMetricsSet::new();
+        MetricBuilder::new(&registry).output_rows(0).add(3);
+        MetricBuilder::new(&registry).output_rows(1).add(7);
+        MetricBuilder::new(&registry)
+            .global_counter("global")
+            .add(11);
+        let full = registry.clone_inner();
+        let selected = full.for_partition(0);
+        assert_eq!(selected.for_partition(0).output_rows(), Some(3));
+        assert_eq!(selected.for_partition(1).iter().count(), 0);
+        let mut modified = selected.clone();
+        let count = Count::new();
+        count.add(13);
+        modified.push(Arc::new(Metric::new(
+            MetricValue::OutputRows(count),
+            Some(1),
+        )));
+        assert_eq!(modified.output_rows(), Some(16));
+        assert_eq!(modified.for_partition(1).output_rows(), Some(13));
+        assert_eq!(selected.output_rows(), Some(3));
+        assert_eq!(full.output_rows(), Some(10));
+        assert_eq!(registry.clone_inner().iter().count(), 3);
+        assert_eq!(modified.clone().into_iter().count(), 2);
+        assert_eq!(
+            modified.sorted_for_display().for_partition(0).output_rows(),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn partition_snapshots_preserve_registration_and_shared_values() {
+        let metrics = ExecutionPlanMetricsSet::new();
+        assert_eq!(metrics.clone_inner().for_partition(0).iter().count(), 0);
+        let first = MetricBuilder::new(&metrics).output_rows(0);
+        first.add(11);
+        MetricBuilder::new(&metrics).global_counter("global").add(7);
+        MetricBuilder::new(&metrics).output_rows(usize::MAX).add(99);
+        // Same name and partition must not overwrite the earlier metric.
+        MetricBuilder::new(&metrics).output_rows(0).add(13);
+        let snapshot = metrics.clone_inner().for_partition(0);
+        assert_eq!(snapshot.output_rows(), Some(24));
+        assert_eq!(snapshot.iter().count(), 2);
+        assert_eq!(snapshot.aggregate_by_name().output_rows(), Some(24));
+        assert_eq!(
+            metrics
+                .clone_inner()
+                .for_partition(usize::MAX)
+                .output_rows(),
+            Some(99)
+        );
+        assert_eq!(metrics.clone_inner().for_partition(1).iter().count(), 0);
+
+        let shared = metrics.clone();
+        first.add(1);
+        MetricBuilder::new(&shared).output_rows(0).add(17);
+        assert_eq!(snapshot.output_rows(), Some(25));
+        assert_eq!(
+            shared.clone_inner().for_partition(0).output_rows(),
+            Some(42)
+        );
+        assert_eq!(
+            metrics.clone_inner().for_partition(0).output_rows(),
+            Some(42)
+        );
+
+        let full = metrics.clone_inner();
+        let imported = ExecutionPlanMetricsSet::from(full.clone());
+        for (original, copied) in full.iter().zip(imported.clone_inner().iter()) {
+            assert!(Arc::ptr_eq(original, copied));
+        }
+        for partition in [0, 1, usize::MAX] {
+            let expected: Vec<_> = full
+                .iter()
+                .filter(|metric| metric.partition() == Some(partition))
+                .collect();
+            let selected = imported.clone_inner().for_partition(partition);
+            assert_eq!(expected.len(), selected.iter().count());
+            for (original, copied) in expected.into_iter().zip(selected.iter()) {
+                assert!(Arc::ptr_eq(original, copied));
+            }
+        }
+        // From shares metric values, but creates an independent registration set.
+        MetricBuilder::new(&imported).output_rows(0).add(3);
+        assert_eq!(
+            imported.clone_inner().for_partition(0).output_rows(),
+            Some(45)
+        );
+        assert_eq!(
+            metrics.clone_inner().for_partition(0).output_rows(),
+            Some(42)
+        );
+        assert_eq!(full.iter().filter(|m| m.partition().is_none()).count(), 1);
+    }
+
+    #[test]
+    fn partition_snapshots_during_registration() {
+        let metrics = ExecutionPlanMetricsSet::new();
+        let barrier = std::sync::Barrier::new(5);
+        std::thread::scope(|scope| {
+            for partition in 0..4 {
+                let metrics = &metrics;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..1000 {
+                        MetricBuilder::new(metrics).output_rows(partition).add(1);
+                    }
+                });
+            }
+            barrier.wait();
+            for _ in 0..1000 {
+                for partition in 0..4 {
+                    let selected = metrics.clone_inner().for_partition(partition);
+                    assert!(selected.iter().all(|m| m.partition() == Some(partition)));
+                    assert!(selected.iter().count() <= 1000);
+                }
+            }
+        });
+        for partition in 0..4 {
+            let selected = metrics.clone_inner().for_partition(partition);
+            assert_eq!(selected.iter().count(), 1000);
+            assert_eq!(selected.output_rows(), Some(1000));
+        }
+        assert_eq!(metrics.clone_inner().output_rows(), Some(4000));
+    }
+
+    #[test]
     fn test_output_rows() {
         let metrics = ExecutionPlanMetricsSet::new();
         assert!(metrics.clone_inner().output_rows().is_none());
@@ -583,6 +960,138 @@ mod tests {
         };
 
         assert_eq!(metrics.sum(|_| true), Some(expected_sum));
+    }
+
+    #[test]
+    fn test_bytes_counter_and_gauge_use_byte_units() {
+        let metrics = ExecutionPlanMetricsSet::new();
+
+        // A dedicated byte counter/gauge (like `bytes_scanned` or
+        // `stream_memory_usage`) must render with human_readable_size's
+        // 1024-based units (KB/MB/GB), not human_readable_count's 1000-based
+        // units (K/M/B) - see #24203. 3 GiB, chosen to clear
+        // human_readable_size's >= 2x-tier threshold for GB (below that it
+        // falls back to a large MB value).
+        let three_gib = 3 * 1024 * 1024 * 1024;
+        let bytes_scanned =
+            MetricBuilder::new(&metrics).bytes_counter("bytes_scanned", 0);
+        bytes_scanned.add(three_gib);
+
+        let stream_memory_usage =
+            MetricBuilder::new(&metrics).bytes_gauge("stream_memory_usage", 0);
+        stream_memory_usage.add(three_gib);
+
+        // ParquetSink uses the global (non-partitioned) builder for
+        // `bytes_written`, distinct from `bytes_scanned`'s partitioned
+        // `bytes_counter` above - cover that path too.
+        let bytes_written =
+            MetricBuilder::new(&metrics).global_bytes_counter("bytes_written");
+        bytes_written.add(three_gib);
+
+        // A generic Count/Gauge explicitly tagged Bytes must ALSO be
+        // byte-formatted at Display time - see #24203. `MetricValue` is a
+        // public, already-released exhaustive enum, so dedicated
+        // BytesCount/BytesGauge variants would be a SemVer break; instead
+        // `Display for Metric` reinterprets any Bytes-category Count/Gauge.
+        let generic_bytes_gauge = MetricBuilder::new(&metrics)
+            .with_category(MetricCategory::Bytes)
+            .gauge("right_input_bytes", 0);
+        generic_bytes_gauge.add(three_gib);
+
+        // A generic Count/Gauge with NO Bytes category must keep
+        // count-formatting (human_readable_count), not byte-formatting.
+        let generic_rows_gauge =
+            MetricBuilder::new(&metrics).gauge("right_input_rows", 0);
+        generic_rows_gauge.add(three_gib);
+
+        let rendered: Vec<String> = metrics
+            .clone_inner()
+            .iter()
+            .map(|m| m.to_string())
+            .collect();
+
+        assert!(
+            rendered
+                .iter()
+                .any(|s| s == "bytes_scanned{partition=0}=3.0 GB"),
+            "bytes_scanned should be byte-formatted, got: {rendered:?}"
+        );
+        assert!(
+            rendered
+                .iter()
+                .any(|s| s == "stream_memory_usage{partition=0}=3.0 GB"),
+            "stream_memory_usage should be byte-formatted, got: {rendered:?}"
+        );
+        assert!(
+            rendered.iter().any(|s| s == "bytes_written=3.0 GB"),
+            "bytes_written (global_bytes_counter, no partition) should be byte-formatted, got: {rendered:?}"
+        );
+        assert!(
+            rendered
+                .iter()
+                .any(|s| s == "right_input_bytes{partition=0}=3.0 GB"),
+            "a generic Gauge tagged Bytes should be byte-formatted, got: {rendered:?}"
+        );
+        assert!(
+            rendered
+                .iter()
+                .any(|s| s == "right_input_rows{partition=0}=3.22 B"),
+            "a generic Gauge with no Bytes category must keep count-formatting, got: {rendered:?}"
+        );
+    }
+
+    #[test]
+    fn test_sum_by_name_custom_metric() {
+        #[derive(Debug)]
+        struct CustomCount(AtomicUsize);
+
+        impl Display for CustomCount {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}", self.0.load(Ordering::Relaxed))
+            }
+        }
+
+        impl CustomMetricValue for CustomCount {
+            fn new_empty(&self) -> Arc<dyn CustomMetricValue> {
+                Arc::new(Self(AtomicUsize::new(0)))
+            }
+
+            fn aggregate(&self, other: Arc<dyn CustomMetricValue + 'static>) {
+                let other = other.as_any().downcast_ref::<Self>().unwrap();
+                self.0
+                    .fetch_add(other.0.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+
+            fn as_usize(&self) -> usize {
+                self.0.load(Ordering::Relaxed)
+            }
+
+            fn is_eq(&self, other: &Arc<dyn CustomMetricValue>) -> bool {
+                other.as_any().downcast_ref::<Self>().is_some_and(|other| {
+                    self.0.load(Ordering::Relaxed) == other.0.load(Ordering::Relaxed)
+                })
+            }
+        }
+
+        let metrics = ExecutionPlanMetricsSet::new();
+        for (name, value) in [("custom_count", 1), ("custom_count", 2), ("other", 4)] {
+            MetricBuilder::new(&metrics).build(MetricValue::Custom {
+                name: name.into(),
+                value: Arc::new(CustomCount(AtomicUsize::new(value))),
+            });
+        }
+
+        assert_eq!(
+            metrics
+                .clone_inner()
+                .sum_by_name("custom_count")
+                .map(|metric| metric.as_usize()),
+            Some(3)
+        );
     }
 
     #[test]
@@ -697,7 +1206,7 @@ mod tests {
             _ => {
                 panic!("Not a timestamp");
             }
-        };
+        }
 
         let mut ts = aggregated
             .iter()
@@ -715,7 +1224,53 @@ mod tests {
             _ => {
                 panic!("Not a timestamp");
             }
-        };
+        }
+    }
+
+    #[test]
+    fn test_extend() {
+        let mut metrics = MetricsSet::new();
+        let m1 = Arc::new(Metric::new(MetricValue::OutputRows(Count::new()), None));
+        let m2 = Arc::new(Metric::new(MetricValue::SpillCount(Count::new()), None));
+
+        metrics.extend([Arc::clone(&m1), Arc::clone(&m2)]);
+        assert_eq!(metrics.iter().count(), 2);
+
+        let m3 = Arc::new(Metric::new(MetricValue::SpilledBytes(Count::new()), None));
+        metrics.extend(std::iter::once(Arc::clone(&m3)));
+        assert_eq!(metrics.iter().count(), 3);
+    }
+
+    #[test]
+    fn test_collect() {
+        let m1 = Arc::new(Metric::new(MetricValue::OutputRows(Count::new()), None));
+        let m2 = Arc::new(Metric::new(MetricValue::SpillCount(Count::new()), None));
+
+        let metrics: MetricsSet =
+            vec![Arc::clone(&m1), Arc::clone(&m2)].into_iter().collect();
+        assert_eq!(metrics.iter().count(), 2);
+
+        let empty: MetricsSet = std::iter::empty().collect();
+        assert_eq!(empty.iter().count(), 0);
+    }
+
+    #[test]
+    fn test_into_iterator_by_ref() {
+        let mut metrics = MetricsSet::new();
+        metrics.push(Arc::new(Metric::new(
+            MetricValue::OutputRows(Count::new()),
+            None,
+        )));
+        metrics.push(Arc::new(Metric::new(
+            MetricValue::SpillCount(Count::new()),
+            None,
+        )));
+
+        let mut count = 0;
+        for _m in &metrics {
+            count += 1;
+        }
+        assert_eq!(count, 2);
     }
 
     #[test]
@@ -745,6 +1300,31 @@ mod tests {
         assert_eq!(
             "output_rows, elapsed_compute, the_counter, the_second_counter, the_third_counter, the_time, start_timestamp, end_timestamp",
             metric_names(&metrics)
+        );
+    }
+
+    #[test]
+    fn test_filter_by_names() {
+        let metrics = ExecutionPlanMetricsSet::new();
+        MetricBuilder::new(&metrics).output_rows(0);
+        MetricBuilder::new(&metrics).counter("custom_counter", 0);
+
+        assert!(
+            metrics
+                .clone_inner()
+                .filter_by_names(&[])
+                .iter()
+                .next()
+                .is_none()
+        );
+
+        let names = vec!["output_rows".to_string()];
+        let filtered = metrics.clone_inner().filter_by_names(&names);
+
+        assert_eq!(filtered.iter().count(), 1);
+        assert_eq!(
+            filtered.iter().next().unwrap().value().name(),
+            "output_rows"
         );
     }
 }

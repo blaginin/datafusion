@@ -1,77 +1,16 @@
-<!---
-  Licensed to the Apache Software Foundation (ASF) under one
-  or more contributor license agreements.  See the NOTICE file
-  distributed with this work for additional information
-  regarding copyright ownership.  The ASF licenses this file
-  to you under the Apache License, Version 2.0 (the
-  "License"); you may not use this file except in compliance
-  with the License.  You may obtain a copy of the License at
-
-    http://www.apache.org/licenses/LICENSE-2.0
-
-  Unless required by applicable law or agreed to in writing,
-  software distributed under the License is distributed on an
-  "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-  KIND, either express or implied.  See the License for the
-  specific language governing permissions and limitations
-  under the License.
+<!--
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 -->
 
 # Release Process
 
-DataFusion typically has major releases around once per month, including breaking API changes.
+For contributor-facing guidance on release branches and backports, see the
+[Contributor Guide Release Management page](../../docs/source/contributor-guide/release_management.md).
 
-Patch releases are made on an adhoc basis, but we try and avoid them given the frequent major releases.
-
-## Release Process Overview
-
-New development happens on the `main` branch.
-Releases are made from branches, e.g. `branch-50` for the `50.x.y` release series.
-
-To prepare for a new release series, we:
-
-- Create a new branch from `main`, such as `branch-50` in the Apache repository (not in a fork)
-- Continue merging new features changes to `main` branch
-- Prepare the release branch for release:
-  - Update version numbers in `Cargo.toml` files and create `CHANGELOG.md`
-  - Add additional changes to the release branch as needed
-- When the code is ready, create GitHub tags release candidate (rc) artifacts from the release branch.
-- After the release is approved, publish to [crates.io], the ASF distribution servers, and GitHub tags.
-
-To add changes to the release branch, depending on the change we either:
-
-- Fix the issue on `main` and then backport the change to the release branch (e.g. [#18129])
-- Fix the issue on the release branch and then forward-port the change back to `main` (e.g.[#18057])
-
-[crates.io]: https://crates.io/crates/datafusion
-[#18129]: https://github.com/apache/datafusion/pull/18129
-[#18057]: https://github.com/apache/datafusion/pull/18057
-
-## Backporting (add changes) to `branch-*` branch
-
-If you would like to propose your change for inclusion in a patch release, the
-change must be applied to the relevant release branch. To do so please follow
-these steps:
-
-1. Find (or create) the issue for the incremental release ([example release issue]) and discuss the proposed change there with the maintainers.
-2. Follow normal workflow to create PR to `main` branch and wait for its approval and merge.
-3. After PR is squash merged to `main`, branch from most recent release branch (e.g. `branch-50`), cherry-pick the commit and create a PR targeting the release branch [example backport PR].
-
-For example, to backport commit `12345` from `main` to `branch-50`:
-
-```shell
-git checkout branch-50
-git checkout -b backport_to_50
-git cherry-pick 12345 # your git commit hash
-git push -u <your fork>
-# make a PR as normal targeting branch-50, prefixed with [branch-50]
-```
-
-It is also acceptable to fix the issue directly on the release branch first
-and then cherry-pick the change back to `main` branch in a new PR.
-
-[example release issue]: https://github.com/apache/datafusion/issues/18072
-[example backport pr]: https://github.com/apache/datafusion/pull/18131
+This guide is for maintainers to create release candidates and run the release
+process.
 
 ## Release Prerequisites
 
@@ -125,68 +64,104 @@ We then publish the code in the approved artifacts to crates.io.
 
 ### 1. Create Release Branch
 
-First create a new release branch from `main` in the apache repository.
+First create a new release branch from `main` in the `apache` repository.
 
-For example, to create the `branch-50` branch for the `50.x.y` release series:
+For example, to create the `branch-56` branch for the `56.x.y` release series:
 
 ```shell
 git fetch apache             # make sure we are up to date
 git checkout apache/main     # checkout current latest development branch
-git checkout -b branch-50    # create local branch
-git push -u apache branch-50 # push branch to apache remote
+git checkout -b branch-56    # create local branch
+git push -u apache branch-56 # push branch to apache remote
 ```
 
-### 2. Add a protection to release candidate branch
+### 2. Bump Version on main
 
-To protect a release candidate branch from accidental merges, run:
+After creating a new major release branch, open a "version bump PR"
+against `main` that bumps the version to the next development version.
+
+For example, after creating `branch-56` from `main`, bump `main` to `57.0.0-dev`:
 
 ```shell
-./dev/release/add-branch-protection.sh 50
+python3 dev/update_datafusion_versions.py 57.0.0-dev
+cargo update --workspace       # updates Cargo.lock
+# reformat the docs (version is updated)
+./ci/scripts/doc_prettier_check.sh --write --allow-dirty
+```
+
+### 3. Prepare PR to Update the Release Version
+
+On the release branch, update the DataFusion version using the following
+Python script:
+
+```shell
+# replace NEW_VERSION before executing (e.g., 56.0.0)
+python3 dev/update_datafusion_versions.py NEW_VERSION
+```
+
+This updates the DataFusion version across all files, including documentation.
+The only extra steps required are to update the `Cargo.lock` file and
+regenerate the configuration docs, using the following commands:
+
+```shell
+cargo update --workspace
+./dev/update_config_docs.sh    # regenerates docs/source/user-guide/configs.md
+```
+
+Then commit the changes and create a PR targeting the release branch `branch-N`.
+
+```shell
+git commit -a -m 'Update version'
+```
+
+### 4. Protect Release Branch
+
+To protect a release candidate branch from accidental merges, create PR against `main`:
+
+```shell
+git fetch apache && git checkout -b protect_branch_55
+./dev/release/add-branch-protection.sh 55
 ```
 
 The script will modify `.asf.yaml` and add following block:
 
 ```yaml
-branch-50:
+branch-55:
   required_pull_request_reviews:
     required_approving_review_count: 1
 ```
 
-- Create a PR.
+- Commit changes
+- Push to `origin/protect_branch_55`
+- Create a PR against `main`.
 - Merge to `main`.
+- Notify community in Discord/Slack that release branch is created
 
-### 3. Prepare PR to Update Changelog and the Release Version
+### 5. Backporting urgent changes
 
-First, prepare a PR to update the changelog and versions to reflect the planned
-release. See [#18173](https://github.com/apache/datafusion/pull/18173) for an example.
+After release branch `branch-N` created, protected and got its version updated, please check if there are any backports expected from the community.
+Please refer to [Backport Flow](../../docs/source/contributor-guide/release_management.md#backport-workflow) for more details.
 
-#### Update Version Numbers
+Backports are important and sometimes unexpected, so please proceed to next release steps once all expected backports are applied.
 
-Manually update the DataFusion version in the root `Cargo.toml` to reflect the new release version.
+### 6. Prepare PR to Update Changelog
 
-Ensure Cargo.lock is updated accordingly by running:
+Update the changelog in `dev/changelog/`. Each release has its
+own file, such as `dev/changelog/55.2.0.md`, which should include all changes
+since the previous release.
 
-```shell
-cargo check -p datafusion
-```
-
-#### Changelog Generation
-
-We maintain a [changelog] so our users know what has been changed between releases.
-
-[changelog]: ../changelog
-
-The changelog is generated using a Python script.
-
-To run the script, you will need a GitHub Personal Access Token (described in the prerequisites section) and the `PyGitHub` library. First install the `PyGitHub` dependency via `pip`:
+The changelog is generated using a Python script, which requires a GitHub
+Personal Access Token (described in the prerequisites section) and the
+`PyGitHub` library. First install the dev dependencies via `uv`:
 
 ```shell
-pip3 install PyGitHub
+uv sync
 ```
 
-To generate the changelog, set the `GITHUB_TOKEN` environment variable and then run `./dev/release/generate-changelog.py`
-providing two commit ids or tags followed by the version number of the release being created. For example,
-to generate a change log of all changes between the `50.3.0` tag and `branch-51`, in preparation for release `51.0.0`:
+To generate the changelog, set the `GITHUB_TOKEN` environment variable and run
+`./dev/release/generate-changelog.py` with two commit IDs or tags followed by
+the release version. For example, to generate a changelog of all changes
+between the `55.1.0` tag and `branch-55` for release `55.2.0`:
 
 > [!NOTE]
 >
@@ -199,110 +174,107 @@ to generate a change log of all changes between the `50.3.0` tag and `branch-51`
 
 ```shell
 export GITHUB_TOKEN=<your-token-here>
-./dev/release/generate-changelog.py 50.3.0 branch-51 51.0.0 > dev/changelog/51.0.0.md
+uv run ./dev/release/generate-changelog.py 55.1.0 branch-55 55.2.0 > dev/changelog/55.2.0.md
 ```
 
 This script creates a changelog from GitHub PRs based on the labels associated with them as well as looking for
 titles starting with `feat:`, `fix:`, or `docs:`.
 
-Once the change log is generated, run `prettier` to format the document:
+Once the changelog is generated, run `prettier` to format the document:
 
 ```shell
-prettier -w dev/changelog/51.0.0.md
+prettier -w dev/changelog/55.2.0.md
 ```
-
-#### Commit and PR
 
 Then commit the changes and create a PR targeting the release branch.
 
 ```shell
-git commit -a -m 'Update version'
+git commit -a -m 'Update changelog'
 ```
 
-Remember to merge any fixes back to `main` branch as well.
+### 7. Prepare Release Candidate Artifacts
 
-### 4. Prepare Release Candidate Artifacts
-
-After the PR gets merged, you are ready to create release artifacts based off the
+After the changelog updates merged to `branch-N`, you are ready to create release artifacts based off the
 merged commit.
 
-(Note you need to be a committer to run these scripts as they upload to the apache svn distribution servers)
+- You must be a committer to run these scripts because they upload to the
+  Apache SVN distribution servers.
+- If there are code changes between RCs, create and merge a changelog PR before
+  creating the next RC.
 
 #### Pick a Release Candidate (RC) number
 
 Pick numbers in sequential order, with `1` for `rc1`, `2` for `rc2`, etc.
 
-#### Create git Tag for the Release:
+#### Create Git tag for the Release Candidate
 
 While the official release artifacts are signed tarballs and zip files, we also
-tag the commit it was created for convenience and code archaeology. Release tags
-have the format `<version>` (e.g. `38.0.0`), and release candidates have the
-format `<version>-rc<rc>` (e.g. `38.0.0-rc0`). See [the list of existing
+tag the commit it was created from for convenience and code archaeology. Release tags
+look like `55.2.0`, and release candidate tags look like `55.2.0-rc1`. See [the list of existing
 tags].
 
 [the list of existing tags]: https://github.com/apache/datafusion/tags
 
-Using a string such as `38.0.0` as the `<version>`, create and push the rc tag by running these commands:
+Create and push the RC tag, for example, to create the `55.2.0-rc1` tag from `branch-55`, use:
 
 ```shell
 git fetch apache
-git tag <version>-<rc> apache/branch-X # create tag from the release branch
-git push apache <version>-<rc>         # push tag to Github remote
+git tag 55.2.0-rc1 apache/branch-55
+git push apache 55.2.0-rc1
 ```
 
-For example, to create the `50.3.0-rc1 tag from `branch-50`:
-
-```shell
-git fetch apache
-git tag 50.3.0-rc1 apache/branch-50
-git push apache 50.3.0-rc1
-```
+Please make sure the format is correct, tools like Homebrew listens for tags and in case of malformed tags users would be notified for non-existent version
 
 #### Create, Sign, and Upload Artifacts
 
-Run the `create-tarball.sh` script with the `<version>` tag and `<rc>` and you determined in previous steps:
+Run the `create-tarball.sh` script with the `<version>` tag and `<rc>` number you determined in previous steps:
 
-For example, to create the `50.3.0-rc1` artifacts:
+For example, to create the `55.2.0-rc1` artifacts:
 
 ```shell
-GH_TOKEN=<TOKEN> ./dev/release/create-tarball.sh 50.3.0 1
+GITHUB_TOKEN=<TOKEN> ./dev/release/create-tarball.sh 55.2.0 1
 ```
 
 The `create-tarball.sh` script
 
 1. Creates and uploads all release candidate artifacts to the [datafusion
    dev](https://dist.apache.org/repos/dist/dev/datafusion) location on the
-   apache distribution SVN server
+   Apache distribution SVN server
 
 2. Provides you an email template to
-   send to dev@datafusion.apache.org for release voting.
+   send to `dev@datafusion.apache.org` for release voting.
 
-### 5. Vote on Release Candidate Artifacts
+Check that the artifacts were uploaded to SVN:
 
-Send the email output from the script to dev@datafusion.apache.org.
+```shell
+svn ls https://dist.apache.org/repos/dist/dev/datafusion/apache-datafusion-55.2.0-rc1/
+```
 
-In order to publish the release on crates.io, it must be "official". To become
-official it needs at least three PMC members to vote +1 on it.
+### 8. Vote on Release Candidate Artifacts
+
+Send the email output from the script to `dev@datafusion.apache.org`.
+
+In order to publish the release on crates.io, it must be "official." To become
+official, it needs at least three PMC members to vote +1 on it and no -1 votes.
+The vote must remain open for at least 72 hours to give everyone a chance to
+review the release candidate.
 
 #### Verifying Release Candidates
 
-The `dev/release/verify-release-candidate.sh` is a script in this repository that can assist in the verification process. Run it like:
+`dev/release/verify-release-candidate.sh` is a script in this repository that can assist in the verification process. Run it like this:
 
 ```shell
-./dev/release/verify-release-candidate.sh 50.3.0 1
+./dev/release/verify-release-candidate.sh 55.2.0 1
 ```
 
-#### If the Release is not Approved
+#### If Changes Are Requested
 
-If the release is not approved, fix whatever the problem is, merge changelog
-changes into the release branch and try again with the next RC number.
+If the release is not approved or urgent backports requested, please start over from [here](#5-backporting-urgent-changes)
 
-Remember to merge any fixes back to `main` branch as well.
+#### If the Vote Passes: Announce the Result
 
-#### If the Release is Approved: Call the Vote
-
-Call the vote on the Arrow dev list by replying to the RC voting thread. The
-reply should have a new subject constructed by adding `[RESULT]` prefix to the
+Call the vote on the Datafusion dev list by replying to the RC voting thread. The
+reply should have a new subject constructed by adding the `[RESULT]` prefix to the
 old subject line.
 
 Sample announcement template:
@@ -312,99 +284,213 @@ The vote has passed with <NUMBER> +1 votes. Thank you to all who helped
 with the release verification.
 ```
 
-### 6. Finalize the Release
+### 9. Finalize the Release
 
-NOTE: steps in this section can only be done by PMC members.
-
-#### After the release is approved
+NOTE: steps in this section can only be done by PMC members after release is approved.
 
 Move artifacts to the release location in SVN, e.g.
-https://dist.apache.org/repos/dist/release/datafusion/datafusion-50.3.0/, using
+https://dist.apache.org/repos/dist/release/datafusion/datafusion-55.2.0/, using
 the `release-tarball.sh` script:
 
 ```shell
-./dev/release/release-tarball.sh 50.3.0 1
+./dev/release/release-tarball.sh 55.2.0 1
+```
+
+Check that the artifacts are in the release location:
+
+```shell
+svn ls https://dist.apache.org/repos/dist/release/datafusion/datafusion-55.2.0/
 ```
 
 Congratulations! The release is now official!
 
-### 7. Create Release git tags
+### 10. Create Release git tags
 
 Tag the same release candidate commit with the final release tag
 
 ```shell
-git co apache/50.3.0-rc1
-git tag 50.3.0
-git push apache 50.3.0
+git checkout 55.2.0-rc1
+git tag 55.2.0
+git push apache 55.2.0
 ```
 
-### 8. Publish on Crates.io
+#### Publish the versioned documentation
+
+Open a PR against `main` that adds the release to
+`docs/source/_static/versions.json` immediately after the `Development (main)`
+entry and marks it with `"preferred": true` (remove `"preferred"` from the
+previous release).
+
+The version picker only lists the most recent release of each major version.
+If the new release is a minor or patch release (e.g. `55.2.0`), move the
+previous release of the same major version (e.g. `55.1.0`) from `versions.json`
+to `docs/source/_static/old_versions.json`. Releases in `old_versions.json`
+are still built and published under `/versions/<version>/`, so existing links
+keep working, but they are not shown in the version picker.
+
+Once the PR is merged, the
+[Deploy DataFusion versioned docs](../../.github/workflows/docs_versions.yaml)
+workflow builds the documentation for each release and
+pushes the result to the `asf-site` branch.
+
+To preview a release locally before opening the PR, build the current site
+and then the release with `docs/scripts/build_versions.sh <version>` and serve
+`docs/build/html` over HTTP:
+
+```shell
+cd docs
+uv run --package datafusion-docs ./build.sh
+scripts/build_versions.sh 55.2.0
+python3 -m http.server --directory build/html 8000
+```
+
+Then open http://localhost:8000/ and check the version picker in the navigation bar.
+
+### 11. Publish on Crates.io
 
 Only approved releases of the tarball should be published to
 crates.io, in order to conform to Apache Software Foundation
 governance standards.
 
-An Arrow committer can publish this crate after an official project release has
-been made to crates.io using the following instructions.
+A DataFusion PMC member who owns the crates on crates.io can publish them after
+an official project release has been made, using the following instructions.
 
 Follow [these
 instructions](https://doc.rust-lang.org/cargo/reference/publishing.html) to
 create an account and login to crates.io before asking to be added as an owner
 to all DataFusion crates.
 
-Download and unpack the official release tarball
+Download and unpack the official release tarball:
+
+```shell
+svn export https://dist.apache.org/repos/dist/release/datafusion/datafusion-55.2.0
+cd datafusion-55.2.0
+tar xzf apache-datafusion-55.2.0.tar.gz
+cd apache-datafusion-55.2.0
+```
 
 Verify that the Cargo.toml in the tarball contains the correct version
-(e.g. `version = "38.0.0"`) and then publish the crates by running the following commands
+(e.g. `version = "55.2.0"`) and then publish the crates by running the following commands
 
 ```shell
 (cd datafusion/common && cargo publish)
+(cd datafusion/common-runtime && cargo publish)
+(cd datafusion/doc && cargo publish)
 (cd datafusion/expr-common && cargo publish)
+(cd datafusion/macros && cargo publish)
+(cd datafusion/proto-common && cargo publish)
+(cd datafusion/proto-models && cargo publish)
 (cd datafusion/physical-expr-common && cargo publish)
 (cd datafusion/functions-aggregate-common && cargo publish)
 (cd datafusion/functions-window-common && cargo publish)
-(cd datafusion/doc && cargo publish)
 (cd datafusion/expr && cargo publish)
-(cd datafusion/macros && cargo publish)
 (cd datafusion/execution && cargo publish)
 (cd datafusion/functions && cargo publish)
 (cd datafusion/physical-expr && cargo publish)
-(cd datafusion/physical-expr-adapter && cargo publish)
 (cd datafusion/functions-aggregate && cargo publish)
 (cd datafusion/functions-window && cargo publish)
+(cd datafusion/physical-expr-adapter && cargo publish)
 (cd datafusion/functions-nested && cargo publish)
-(cd datafusion/sql && cargo publish)
-(cd datafusion/optimizer && cargo publish)
-(cd datafusion/common-runtime && cargo publish)
 (cd datafusion/physical-plan && cargo publish)
-(cd datafusion/pruning && cargo publish)
-(cd datafusion/physical-optimizer && cargo publish)
 (cd datafusion/session && cargo publish)
+(cd datafusion/sql && cargo publish)
 (cd datafusion/datasource && cargo publish)
+(cd datafusion/optimizer && cargo publish)
 (cd datafusion/catalog && cargo publish)
-(cd datafusion/catalog-listing && cargo publish)
-(cd datafusion/functions-table && cargo publish)
 (cd datafusion/datasource-arrow && cargo publish)
+(cd datafusion/datasource-avro && cargo publish)
 (cd datafusion/datasource-csv && cargo publish)
 (cd datafusion/datasource-json && cargo publish)
+(cd datafusion/pruning && cargo publish)
 (cd datafusion/datasource-parquet && cargo publish)
+(cd datafusion/functions-table && cargo publish)
+(cd datafusion/physical-optimizer && cargo publish)
+(cd datafusion/catalog-listing && cargo publish)
 (cd datafusion/core && cargo publish)
-(cd datafusion/proto-common && cargo publish)
+(cd datafusion-cli && cargo publish)
 (cd datafusion/proto && cargo publish)
-(cd datafusion/datasource-avro && cargo publish)
 (cd datafusion/substrait && cargo publish)
 (cd datafusion/ffi && cargo publish)
-(cd datafusion-cli && cargo publish)
-(cd datafusion/spark && cargo publish)
 (cd datafusion/sqllogictest && cargo publish)
 ```
+
+Crates.io publishing depends on crates dependency tree, this list might contain wrong order.
+If it happens crates.io fails with wrong dependency message like below, just rerun all publishing commands.
+
+```shell
+error: failed to prepare local package for uploading
+
+Caused by:
+  failed to select a version for the requirement `datafusion-proto = "^55.2.0"`
+  candidate versions found which didn't match: 55.1.0, 55.0.0, 54.1.0, ...
+  location searched: crates.io index
+  required by package `datafusion-ffi v55.2.0 (/private/tmp/apache-datafusion-55.2.0/datafusion/ffi)`
+```
+
+#### Add Owners to New Crates
+
+`cargo publish` makes the publisher the only owner of a crate that is published
+for the first time. When a release introduces a new crate, the release manager
+must add all [DataFusion PMC members](https://projects.apache.org/committee.html?datafusion)
+as owners, so that every crate has the same owners.
+
+Before publishing, list the crates that are not on crates.io yet:
+
+```shell
+./dev/release/list-new-crates.sh
+```
+
+After publishing, add the owners to each new crate. Owners are identified by
+their GitHub login. `cargo owner --list datafusion-common` shows the logins of
+the current owners.
+
+```shell
+cargo owner --add <github-login> <new-crate>
+```
+
+Each new owner gets an email invitation and must accept it on
+[crates.io](https://crates.io/me/pending-invites).
 
 ### Publish datafusion-cli on Homebrew
 
 Note: [`datafusion` formula](https://formulae.brew.sh/formula/datafusion) is [updated automatically](https://github.com/Homebrew/homebrew-core/pulls?q=is%3Apr+datafusion+is%3Aclosed),
 so no action is needed.
 
-### 9: Add the release to Apache Reporter
+### 12. Sync Changelog and Documentation to main
+
+The crate version is **not** synced back to `main`: `main` already carries the
+next development version (such as `57.0.0-dev`) from
+[Bump Version on main](#2-bump-version-on-main), and the released version
+must never appear on `main`.
+
+Instead, create a PR against `main` that syncs the changelog and updates the
+user-facing documentation to reference the new release:
+
+```shell
+git fetch apache && git checkout -b sync_change_log apache/main
+```
+
+- Cherry-pick or patch the changelog updates from step 6
+- If the release is the newest DataFusion release, update the crate version in
+  the user-facing examples and the release links on the download page
+  (`docs/source/download.md`) to it, for example `56.0.0`:
+
+  ```shell
+  python3 dev/update_datafusion_versions.py --user-facing-docs-only 56.0.0
+  ```
+
+  The download page also lists the latest release of each subproject without
+  its own download page. Each subproject's release guide updates its entry.
+
+- Commit changes, `git commit -a -m 'Sync changelog and docs for 56.0.0 to main'`
+- Push to `origin/sync_change_log`
+- Create a PR against `main`.
+- Merge to `main`.
+
+The version picker for the published documentation is updated separately, see
+[Publish the versioned documentation](#publish-the-versioned-documentation).
+
+### 13. Add the release to Apache Reporter
 
 When you have published the release, please help the project by adding the release to
 [Apache Reporter](https://reporter.apache.org/). The reporter system should
@@ -415,39 +501,37 @@ the examples from previous releases.
 The release information is used to generate a template for a board report (see example from Apache Arrow project
 [here](https://github.com/apache/arrow/pull/14357)).
 
-### 10: Delete old RCs and Releases
+### 14. Delete Old RCs and Releases
 
 See the ASF documentation on [when to archive](https://www.apache.org/legal/release-policy.html#when-to-archive)
 for more information.
 
-#### Deleting old release candidates from `dev` svn
-
 Release candidates should be deleted once the release is published.
 
-Get a list of DataFusion release candidates:
+To get a list of DataFusion release candidates:
 
 ```shell
 svn ls https://dist.apache.org/repos/dist/dev/datafusion
 ```
 
-Delete a release candidate:
+To delete a release candidate:
 
 ```shell
-svn delete -m "delete old DataFusion RC" https://dist.apache.org/repos/dist/dev/datafusion/apache-datafusion-50.0.0-rc1/
+svn delete -m "delete old DataFusion RC" https://dist.apache.org/repos/dist/dev/datafusion/apache-datafusion-55.2.0-rc1/
 ```
 
-#### Deleting old releases from `release` svn
+#### Delete old releases from `release` SVN
 
-Only the latest release should be available. Delete old releases after publishing the new release.
+Keep the last major release (`X.0.0`) and the releases after it. Delete older releases after
+publishing the new release. For example, after publishing 55.2.0 keep `datafusion-55.0.0`,
+`datafusion-55.1.0` and `datafusion-55.2.0`, and delete every 54.x release.
 
-Get a list of DataFusion releases:
-
-```shell
-svn ls https://dist.apache.org/repos/dist/release/datafusion
-```
-
-Delete a release:
+The following prints, but does not run, the `svn delete` commands for all releases that do not
+belong to the `major` version. Check the printed commands and then run them:
 
 ```shell
-svn delete -m "delete old DataFusion release" https://dist.apache.org/repos/dist/release/datafusion/datafusion-50.0.0
+major=55
+for release in $(svn ls https://dist.apache.org/repos/dist/release/datafusion | grep -E "^datafusion-[0-9]+\." | grep -v "^datafusion-$major\."); do
+  echo "svn delete -m 'delete old DataFusion release' https://dist.apache.org/repos/dist/release/datafusion/$release"
+done
 ```

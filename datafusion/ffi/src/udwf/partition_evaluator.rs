@@ -1,25 +1,11 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::any::Any;
 use std::ffi::c_void;
 use std::ops::Range;
 
-use abi_stable::StableAbi;
-use abi_stable::std_types::{RResult, RVec};
 use arrow::array::ArrayRef;
 use arrow::error::ArrowError;
 use datafusion_common::scalar::ScalarValue;
@@ -28,40 +14,42 @@ use datafusion_expr::PartitionEvaluator;
 use datafusion_expr::window_state::WindowAggState;
 use prost::Message;
 
+use stabby::vec::Vec as SVec;
+
 use super::range::FFI_Range;
 use crate::arrow_wrappers::WrappedArray;
-use crate::util::FFIResult;
-use crate::{df_result, rresult, rresult_return};
+use crate::util::FFI_Result;
+use crate::{df_result, sresult, sresult_return};
 
 /// A stable struct for sharing [`PartitionEvaluator`] across FFI boundaries.
 /// For an explanation of each field, see the corresponding function
 /// defined in [`PartitionEvaluator`].
 #[repr(C)]
-#[derive(Debug, StableAbi)]
+#[derive(Debug)]
 pub struct FFI_PartitionEvaluator {
     pub evaluate_all: unsafe extern "C" fn(
         evaluator: &mut Self,
-        values: RVec<WrappedArray>,
+        values: SVec<WrappedArray>,
         num_rows: usize,
-    ) -> FFIResult<WrappedArray>,
+    ) -> FFI_Result<WrappedArray>,
 
     pub evaluate: unsafe extern "C" fn(
         evaluator: &mut Self,
-        values: RVec<WrappedArray>,
+        values: SVec<WrappedArray>,
         range: FFI_Range,
-    ) -> FFIResult<RVec<u8>>,
+    ) -> FFI_Result<SVec<u8>>,
 
     pub evaluate_all_with_rank: unsafe extern "C" fn(
         evaluator: &Self,
         num_rows: usize,
-        ranks_in_partition: RVec<FFI_Range>,
-    ) -> FFIResult<WrappedArray>,
+        ranks_in_partition: SVec<FFI_Range>,
+    ) -> FFI_Result<WrappedArray>,
 
     pub get_range: unsafe extern "C" fn(
         evaluator: &Self,
         idx: usize,
         n_rows: usize,
-    ) -> FFIResult<FFI_Range>,
+    ) -> FFI_Result<FFI_Range>,
 
     pub is_causal: bool,
 
@@ -92,14 +80,14 @@ pub struct PartitionEvaluatorPrivateData {
 impl FFI_PartitionEvaluator {
     unsafe fn inner_mut(&mut self) -> &mut Box<dyn PartitionEvaluator + 'static> {
         unsafe {
-            let private_data = self.private_data as *mut PartitionEvaluatorPrivateData;
+            let private_data = self.private_data.cast::<PartitionEvaluatorPrivateData>();
             &mut (*private_data).evaluator
         }
     }
 
     unsafe fn inner(&self) -> &(dyn PartitionEvaluator + 'static) {
         unsafe {
-            let private_data = self.private_data as *mut PartitionEvaluatorPrivateData;
+            let private_data = self.private_data.cast::<PartitionEvaluatorPrivateData>();
             (*private_data).evaluator.as_ref()
         }
     }
@@ -107,9 +95,9 @@ impl FFI_PartitionEvaluator {
 
 unsafe extern "C" fn evaluate_all_fn_wrapper(
     evaluator: &mut FFI_PartitionEvaluator,
-    values: RVec<WrappedArray>,
+    values: SVec<WrappedArray>,
     num_rows: usize,
-) -> FFIResult<WrappedArray> {
+) -> FFI_Result<WrappedArray> {
     unsafe {
         let inner = evaluator.inner_mut();
 
@@ -117,7 +105,7 @@ unsafe extern "C" fn evaluate_all_fn_wrapper(
             .into_iter()
             .map(|v| v.try_into().map_err(DataFusionError::from))
             .collect::<Result<Vec<ArrayRef>>>();
-        let values_arrays = rresult_return!(values_arrays);
+        let values_arrays = sresult_return!(values_arrays);
 
         let return_array =
             inner
@@ -126,15 +114,15 @@ unsafe extern "C" fn evaluate_all_fn_wrapper(
                     WrappedArray::try_from(&array).map_err(DataFusionError::from)
                 });
 
-        rresult!(return_array)
+        sresult!(return_array)
     }
 }
 
 unsafe extern "C" fn evaluate_fn_wrapper(
     evaluator: &mut FFI_PartitionEvaluator,
-    values: RVec<WrappedArray>,
+    values: SVec<WrappedArray>,
     range: FFI_Range,
-) -> FFIResult<RVec<u8>> {
+) -> FFI_Result<SVec<u8>> {
     unsafe {
         let inner = evaluator.inner_mut();
 
@@ -142,24 +130,24 @@ unsafe extern "C" fn evaluate_fn_wrapper(
             .into_iter()
             .map(|v| v.try_into().map_err(DataFusionError::from))
             .collect::<Result<Vec<ArrayRef>>>();
-        let values_arrays = rresult_return!(values_arrays);
+        let values_arrays = sresult_return!(values_arrays);
 
         // let return_array = (inner.evaluate(&values_arrays, &range.into()));
         // .and_then(|array| WrappedArray::try_from(&array).map_err(DataFusionError::from));
         let scalar_result =
-            rresult_return!(inner.evaluate(&values_arrays, &range.into()));
+            sresult_return!(inner.evaluate(&values_arrays, &range.into()));
         let proto_result: datafusion_proto::protobuf::ScalarValue =
-            rresult_return!((&scalar_result).try_into());
+            sresult_return!((&scalar_result).try_into());
 
-        RResult::ROk(proto_result.encode_to_vec().into())
+        FFI_Result::Ok(proto_result.encode_to_vec().into_iter().collect())
     }
 }
 
 unsafe extern "C" fn evaluate_all_with_rank_fn_wrapper(
     evaluator: &FFI_PartitionEvaluator,
     num_rows: usize,
-    ranks_in_partition: RVec<FFI_Range>,
-) -> FFIResult<WrappedArray> {
+    ranks_in_partition: SVec<FFI_Range>,
+) -> FFI_Result<WrappedArray> {
     unsafe {
         let inner = evaluator.inner();
 
@@ -174,7 +162,7 @@ unsafe extern "C" fn evaluate_all_with_rank_fn_wrapper(
                 WrappedArray::try_from(&array).map_err(DataFusionError::from)
             });
 
-        rresult!(return_array)
+        sresult!(return_array)
     }
 }
 
@@ -182,12 +170,12 @@ unsafe extern "C" fn get_range_fn_wrapper(
     evaluator: &FFI_PartitionEvaluator,
     idx: usize,
     n_rows: usize,
-) -> FFIResult<FFI_Range> {
+) -> FFI_Result<FFI_Range> {
     unsafe {
         let inner = evaluator.inner();
         let range = inner.get_range(idx, n_rows).map(FFI_Range::from);
 
-        rresult!(range)
+        sresult!(range)
     }
 }
 
@@ -195,7 +183,9 @@ unsafe extern "C" fn release_fn_wrapper(evaluator: &mut FFI_PartitionEvaluator) 
     unsafe {
         if !evaluator.private_data.is_null() {
             let private_data = Box::from_raw(
-                evaluator.private_data as *mut PartitionEvaluatorPrivateData,
+                evaluator
+                    .private_data
+                    .cast::<PartitionEvaluatorPrivateData>(),
             );
             drop(private_data);
             evaluator.private_data = std::ptr::null_mut();
@@ -205,6 +195,13 @@ unsafe extern "C" fn release_fn_wrapper(evaluator: &mut FFI_PartitionEvaluator) 
 
 impl From<Box<dyn PartitionEvaluator>> for FFI_PartitionEvaluator {
     fn from(evaluator: Box<dyn PartitionEvaluator>) -> Self {
+        if (evaluator.as_ref() as &dyn Any).is::<ForeignPartitionEvaluator>() {
+            let evaluator = (evaluator as Box<dyn Any>)
+                .downcast::<ForeignPartitionEvaluator>()
+                .expect("already checked type");
+            return evaluator.evaluator;
+        }
+
         let is_causal = evaluator.is_causal();
         let supports_bounded_execution = evaluator.supports_bounded_execution();
         let include_rank = evaluator.include_rank();
@@ -222,7 +219,7 @@ impl From<Box<dyn PartitionEvaluator>> for FFI_PartitionEvaluator {
             include_rank,
             uses_window_frame,
             release: release_fn_wrapper,
-            private_data: Box::into_raw(Box::new(private_data)) as *mut c_void,
+            private_data: Box::into_raw(Box::new(private_data)).cast::<c_void>(),
             library_marker_id: crate::get_library_marker_id,
         }
     }
@@ -250,7 +247,9 @@ impl From<FFI_PartitionEvaluator> for Box<dyn PartitionEvaluator> {
         if (evaluator.library_marker_id)() == crate::get_library_marker_id() {
             unsafe {
                 let private_data = Box::from_raw(
-                    evaluator.private_data as *mut PartitionEvaluatorPrivateData,
+                    evaluator
+                        .private_data
+                        .cast::<PartitionEvaluatorPrivateData>(),
                 );
                 // We must set this to null to avoid a double free
                 evaluator.private_data = std::ptr::null_mut();
@@ -284,7 +283,7 @@ impl PartitionEvaluator for ForeignPartitionEvaluator {
             let values = values
                 .iter()
                 .map(WrappedArray::try_from)
-                .collect::<std::result::Result<RVec<_>, ArrowError>>()?;
+                .collect::<std::result::Result<SVec<_>, ArrowError>>()?;
             (self.evaluator.evaluate_all)(&mut self.evaluator, values, num_rows)
         };
 
@@ -302,7 +301,7 @@ impl PartitionEvaluator for ForeignPartitionEvaluator {
             let values = values
                 .iter()
                 .map(WrappedArray::try_from)
-                .collect::<std::result::Result<RVec<_>, ArrowError>>()?;
+                .collect::<std::result::Result<SVec<_>, ArrowError>>()?;
 
             let scalar_bytes = df_result!((self.evaluator.evaluate)(
                 &mut self.evaluator,
@@ -376,6 +375,8 @@ mod tests {
     }
 
     #[test]
+    // The pointer casts are aligned because the pointees are the concrete types.
+    #[expect(clippy::cast_ptr_alignment)]
     fn test_ffi_partition_evaluator_local_bypass_inner() -> datafusion_common::Result<()>
     {
         let original_accum = TestPartitionEvaluator {};
@@ -386,8 +387,9 @@ mod tests {
         // Verify local libraries can be downcast to their original
         let foreign_accum: Box<dyn PartitionEvaluator> = ffi_accum.into();
         unsafe {
-            let concrete = &*(foreign_accum.as_ref() as *const dyn PartitionEvaluator
-                as *const TestPartitionEvaluator);
+            let concrete =
+                &*std::ptr::from_ref::<dyn PartitionEvaluator>(foreign_accum.as_ref())
+                    .cast::<TestPartitionEvaluator>();
             assert!(!concrete.uses_window_frame());
         }
 
@@ -398,8 +400,9 @@ mod tests {
         ffi_accum.library_marker_id = crate::mock_foreign_marker_id;
         let foreign_accum: Box<dyn PartitionEvaluator> = ffi_accum.into();
         unsafe {
-            let concrete = &*(foreign_accum.as_ref() as *const dyn PartitionEvaluator
-                as *const ForeignPartitionEvaluator);
+            let concrete =
+                &*std::ptr::from_ref::<dyn PartitionEvaluator>(foreign_accum.as_ref())
+                    .cast::<ForeignPartitionEvaluator>();
             assert!(!concrete.uses_window_frame());
         }
 

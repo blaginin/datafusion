@@ -1,23 +1,10 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! This module contains end to end tests of statistics propagation
 
-use std::{any::Any, sync::Arc};
+use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::execution::context::TaskContext;
@@ -33,9 +20,13 @@ use datafusion::{
     scalar::ScalarValue,
 };
 use datafusion_catalog::Session;
+use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{project_schema, stats::Precision};
 use datafusion_physical_expr::EquivalenceProperties;
 use datafusion_physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion_physical_plan::{
+    ChildrenPropertiesMode, ReplaceChildrenOptions, StatisticsArgs, StatisticsContext,
+};
 
 use async_trait::async_trait;
 
@@ -45,7 +36,7 @@ use async_trait::async_trait;
 struct StatisticsValidation {
     stats: Statistics,
     schema: Arc<Schema>,
-    cache: PlanProperties,
+    cache: Arc<PlanProperties>,
 }
 
 impl StatisticsValidation {
@@ -59,7 +50,7 @@ impl StatisticsValidation {
         Self {
             stats,
             schema,
-            cache,
+            cache: Arc::new(cache),
         }
     }
 
@@ -76,10 +67,6 @@ impl StatisticsValidation {
 
 #[async_trait]
 impl TableProvider for StatisticsValidation {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
     }
@@ -91,7 +78,7 @@ impl TableProvider for StatisticsValidation {
     async fn scan(
         &self,
         _state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         // limit is ignored because it is not mandatory for a `TableProvider` to honor it
         _limit: Option<usize>,
@@ -102,7 +89,7 @@ impl TableProvider for StatisticsValidation {
             filters.len(),
             "Unsupported expressions should not be pushed down"
         );
-        let projection = match projection.cloned() {
+        let projection = match projection.map(|p| p.to_vec()) {
             Some(p) => p,
             None => (0..self.schema.fields().len()).collect(),
         };
@@ -154,11 +141,7 @@ impl ExecutionPlan for StatisticsValidation {
         Self::static_name()
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn properties(&self) -> &PlanProperties {
+    fn properties(&self) -> &Arc<PlanProperties> {
         &self.cache
     }
 
@@ -166,11 +149,22 @@ impl ExecutionPlan for StatisticsValidation {
         vec![]
     }
 
-    fn with_new_children(
+    fn replace_children(
         self: Arc<Self>,
         _: Vec<Arc<dyn ExecutionPlan>>,
+        _: ReplaceChildrenOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         Ok(self)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.replace_children(
+            children,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
     }
 
     fn execute(
@@ -181,16 +175,25 @@ impl ExecutionPlan for StatisticsValidation {
         unimplemented!("This plan only serves for testing statistics")
     }
 
-    fn statistics(&self) -> Result<Statistics> {
-        Ok(self.stats.clone())
+    fn statistics_from_inputs(
+        &self,
+        _input_stats: &[Arc<Statistics>],
+        args: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
+        if args.partition().is_some() {
+            Ok(Arc::new(Statistics::new_unknown(&self.schema)))
+        } else {
+            Ok(Arc::new(self.stats.clone()))
+        }
     }
 
-    fn partition_statistics(&self, partition: Option<usize>) -> Result<Statistics> {
-        if partition.is_some() {
-            Ok(Statistics::new_unknown(&self.schema))
-        } else {
-            Ok(self.stats.clone())
-        }
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(
+            &Arc<dyn datafusion::physical_plan::PhysicalExpr>,
+        ) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
     }
 }
 
@@ -242,7 +245,11 @@ async fn sql_basic() -> Result<()> {
     let physical_plan = df.create_physical_plan().await.unwrap();
 
     // the statistics should be those of the source
-    assert_eq!(stats, physical_plan.partition_statistics(None)?);
+    assert_eq!(
+        stats,
+        *StatisticsContext::new()
+            .compute(physical_plan.as_ref(), &StatisticsArgs::new())?
+    );
 
     Ok(())
 }
@@ -258,9 +265,132 @@ async fn sql_filter() -> Result<()> {
         .unwrap();
 
     let physical_plan = df.create_physical_plan().await.unwrap();
-    let stats = physical_plan.partition_statistics(None)?;
-    assert_eq!(stats.num_rows, Precision::Inexact(1));
+    let stats = StatisticsContext::new()
+        .compute(physical_plan.as_ref(), &StatisticsArgs::new())?;
+    assert_eq!(stats.num_rows, Precision::Inexact(7));
 
+    Ok(())
+}
+
+fn string_filter_ctx(
+    data_type: DataType,
+    distinct_count: Precision<usize>,
+) -> Result<SessionContext> {
+    init_ctx(
+        Statistics {
+            num_rows: Precision::Exact(1000),
+            total_byte_size: Precision::Absent,
+            column_statistics: vec![ColumnStatistics {
+                null_count: Precision::Exact(200),
+                distinct_count,
+                ..ColumnStatistics::new_unknown()
+            }],
+        },
+        Schema::new(vec![Field::new("c1", data_type, true)]),
+    )
+}
+
+async fn string_filter_rows(
+    ctx: &SessionContext,
+    predicate: &str,
+) -> Result<Precision<usize>> {
+    let plan = ctx
+        .sql(&format!("SELECT * FROM stats_table WHERE {predicate}"))
+        .await?
+        .create_physical_plan()
+        .await?;
+    Ok(StatisticsContext::new()
+        .compute(plan.as_ref(), &StatisticsArgs::new())?
+        .num_rows)
+}
+
+#[tokio::test]
+async fn sql_string_filter_selectivity() -> Result<()> {
+    // There are 800 non-null rows and 20 distinct strings. Equality estimates
+    // 40 matches, and negated predicates exclude nulls as well as matches.
+    // LIKE estimates distinguish unanchored patterns from patterns anchored
+    // at one or both ends; escaped wildcards are literal characters.
+    let cases = [
+        ("c1 = 'foo'", 40),
+        ("'foo' = c1", 40),
+        ("c1 != 'foo'", 760),
+        ("'foo' != c1", 760),
+        ("c1 LIKE 'foo'", 40),
+        ("c1 NOT LIKE 'foo'", 760),
+        ("c1 LIKE '%foo%'", 160),
+        ("c1 NOT LIKE '%foo%'", 640),
+        ("c1 LIKE 'foo%'", 80),
+        ("c1 NOT LIKE 'foo%'", 720),
+        ("c1 LIKE '%foo'", 80),
+        ("c1 NOT LIKE '%foo'", 720),
+        ("c1 LIKE 'f_o'", 40),
+        ("c1 NOT LIKE 'f_o'", 760),
+        (r"c1 LIKE 'foo\%'", 40),
+        (r"c1 NOT LIKE 'foo\%'", 760),
+        (r"c1 LIKE 'foo\%%'", 80),
+        (r"c1 NOT LIKE 'foo\%%'", 720),
+        (r"c1 LIKE 'foo\'", 40),
+        (r"c1 NOT LIKE 'foo\'", 760),
+        (r"c1 LIKE '%foo\'", 80),
+        (r"c1 NOT LIKE '%foo\'", 720),
+        // Case-sensitive NDV cannot estimate a case-insensitive equality.
+        ("c1 ILIKE 'foo'", 160),
+        ("c1 NOT ILIKE 'foo'", 640),
+    ];
+    for data_type in [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View] {
+        let ctx = string_filter_ctx(data_type.clone(), Precision::Exact(20))?;
+        for (predicate, expected_rows) in cases {
+            assert_eq!(
+                string_filter_rows(&ctx, predicate).await?,
+                Precision::Inexact(expected_rows),
+                "{data_type:?}: {predicate}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sql_string_filter_without_distinct_count() -> Result<()> {
+    let ctx = string_filter_ctx(DataType::Utf8View, Precision::Absent)?;
+    // Without NDV, use the configured default (20%) over non-null rows.
+    for (predicate, expected_rows) in [
+        ("c1 = 'foo'", 160),
+        ("c1 != 'foo'", 640),
+        ("c1 LIKE 'foo'", 160),
+        ("c1 NOT LIKE 'foo'", 640),
+    ] {
+        assert_eq!(
+            string_filter_rows(&ctx, predicate).await?,
+            Precision::Inexact(expected_rows),
+            "{predicate}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sql_string_filter_custom_selectivity() -> Result<()> {
+    let ctx = string_filter_ctx(DataType::Utf8View, Precision::Absent)?;
+    ctx.sql("SET datafusion.optimizer.default_filter_selectivity = 40")
+        .await?
+        .collect()
+        .await?;
+
+    for (predicate, expected_rows) in [
+        ("c1 = 'foo'", 320),
+        ("c1 != 'foo'", 480),
+        ("c1 LIKE '%foo%'", 320),
+        ("c1 NOT LIKE '%foo%'", 480),
+        ("c1 LIKE 'foo%'", 160),
+        ("c1 NOT LIKE 'foo%'", 640),
+    ] {
+        assert_eq!(
+            string_filter_rows(&ctx, predicate).await?,
+            Precision::Inexact(expected_rows),
+            "{predicate}"
+        );
+    }
     Ok(())
 }
 
@@ -272,17 +402,22 @@ async fn sql_limit() -> Result<()> {
     let df = ctx.sql("SELECT * FROM stats_table LIMIT 5").await.unwrap();
     let physical_plan = df.create_physical_plan().await.unwrap();
     // when the limit is smaller than the original number of lines we mark the statistics as inexact
+    // and cap NDV at the new row count
+    let limit_stats = StatisticsContext::new()
+        .compute(physical_plan.as_ref(), &StatisticsArgs::new())?;
+    // Each of the table's two partitions is limited to 5 rows before the global
+    // limit. How the 13 rows are split between the partitions is unknown, so the
+    // local limits' output is only an estimate, and so is the global count.
+    assert_eq!(limit_stats.num_rows, Precision::Inexact(5));
+    // c1: NDV=2 stays at 2 (already below limit of 5)
     assert_eq!(
-        Statistics {
-            num_rows: Precision::Exact(5),
-            column_statistics: stats
-                .column_statistics
-                .iter()
-                .map(|c| c.clone().to_inexact())
-                .collect(),
-            total_byte_size: Precision::Absent
-        },
-        physical_plan.partition_statistics(None)?
+        limit_stats.column_statistics[0].distinct_count,
+        Precision::Inexact(2)
+    );
+    // c2: NDV=13 capped to 5 (the limit row count)
+    assert_eq!(
+        limit_stats.column_statistics[1].distinct_count,
+        Precision::Inexact(5)
     );
 
     let df = ctx
@@ -291,7 +426,11 @@ async fn sql_limit() -> Result<()> {
         .unwrap();
     let physical_plan = df.create_physical_plan().await.unwrap();
     // when the limit is larger than the original number of lines, statistics remain unchanged
-    assert_eq!(stats, physical_plan.partition_statistics(None)?);
+    assert_eq!(
+        stats,
+        *StatisticsContext::new()
+            .compute(physical_plan.as_ref(), &StatisticsArgs::new())?
+    );
 
     Ok(())
 }
@@ -308,10 +447,11 @@ async fn sql_window() -> Result<()> {
 
     let physical_plan = df.create_physical_plan().await.unwrap();
 
-    let result = physical_plan.partition_statistics(None)?;
+    let result = StatisticsContext::new()
+        .compute(physical_plan.as_ref(), &StatisticsArgs::new())?;
 
     assert_eq!(stats.num_rows, result.num_rows);
-    let col_stats = result.column_statistics;
+    let col_stats = &result.column_statistics;
     assert_eq!(2, col_stats.len());
     assert_eq!(stats.column_statistics[1], col_stats[0]);
 

@@ -1,26 +1,13 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use arrow::datatypes::FieldRef;
 use datafusion_common::metadata::format_type_and_metadata;
 use datafusion_common::{DFSchema, DFSchemaRef};
 use itertools::Itertools as _;
 use std::fmt::{self, Display};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use crate::{Expr, LogicalPlan, expr_vec_fmt};
 
@@ -55,10 +42,7 @@ impl Statement {
     /// Get a reference to the logical plan's schema
     pub fn schema(&self) -> &DFSchemaRef {
         // Statements have an unchanging empty schema.
-        static STATEMENT_EMPTY_SCHEMA: LazyLock<DFSchemaRef> =
-            LazyLock::new(|| Arc::new(DFSchema::empty()));
-
-        &STATEMENT_EMPTY_SCHEMA
+        DFSchema::empty_ref()
     }
 
     /// Return a descriptive string describing the type of this
@@ -96,20 +80,13 @@ impl Statement {
                     Statement::TransactionStart(TransactionStart {
                         access_mode,
                         isolation_level,
-                        ..
                     }) => {
                         write!(f, "TransactionStart: {access_mode:?} {isolation_level:?}")
                     }
-                    Statement::TransactionEnd(TransactionEnd {
-                        conclusion,
-                        chain,
-                        ..
-                    }) => {
+                    Statement::TransactionEnd(TransactionEnd { conclusion, chain }) => {
                         write!(f, "TransactionEnd: {conclusion:?} chain:={chain}")
                     }
-                    Statement::SetVariable(SetVariable {
-                        variable, value, ..
-                    }) => {
+                    Statement::SetVariable(SetVariable { variable, value }) => {
                         write!(f, "SetVariable: set {variable:?} to {value:?}")
                     }
                     Statement::ResetVariable(ResetVariable { variable }) => {
@@ -128,9 +105,7 @@ impl Statement {
                                 .join(", ")
                         )
                     }
-                    Statement::Execute(Execute {
-                        name, parameters, ..
-                    }) => {
+                    Statement::Execute(Execute { name, parameters }) => {
                         write!(
                             f,
                             "Execute: {} params=[{}]",

@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/apache/datafusion/19fe44cf2f30cbdd63d4a4f52c74055163c6cc38/docs/logos/standalone_logo/logo_original.svg",
@@ -28,6 +15,7 @@
 //! A table that uses the `ObjectStore` listing capability
 //! to get the list of files to process.
 
+pub mod boundary_stream;
 pub mod decoder;
 pub mod display;
 pub mod file;
@@ -38,7 +26,12 @@ pub mod file_scan_config;
 pub mod file_sink_config;
 pub mod file_stream;
 pub mod memory;
+pub mod morsel;
 pub mod projection;
+/// Protobuf conversions for [`FileRange`], [`PartitionedFile`] and
+/// [`FileGroup`], gated on the `proto` feature.
+#[cfg(feature = "proto")]
+mod proto;
 pub mod schema_adapter;
 pub mod sink;
 pub mod source;
@@ -53,30 +46,40 @@ pub mod write;
 pub use self::file::as_file_source;
 pub use self::url::ListingTableUrl;
 use crate::file_groups::FileGroup;
+use arrow::datatypes::SchemaRef;
 use chrono::TimeZone;
-use datafusion_common::stats::Precision;
-use datafusion_common::{ColumnStatistics, Result, exec_datafusion_err};
+use datafusion_common::stats::{Precision, is_known_empty};
+use datafusion_common::{ColumnStatistics, Result, TableReference};
 use datafusion_common::{ScalarValue, Statistics};
 use datafusion_physical_expr::LexOrdering;
-use futures::{Stream, StreamExt};
-use object_store::{GetOptions, GetRange, ObjectStore};
+use futures::Stream;
 use object_store::{ObjectMeta, path::Path};
-pub use table_schema::TableSchema;
-// Remove when add_row_stats is remove
-#[expect(deprecated)]
-pub use statistics::add_row_stats;
 pub use statistics::compute_all_files_statistics;
-use std::ops::Range;
+use std::any::Any;
 use std::pin::Pin;
 use std::sync::Arc;
+pub use table_schema::{TableSchema, TableSchemaBuilder};
+
+/// User-defined per-file extension data, keyed by concrete Rust type.
+///
+/// Re-exported from [`datafusion_common::extensions::Extensions`]; the same
+/// type backs `SessionConfig::extensions`, `ExtendedStatistics::extensions`,
+/// and other extension fields throughout DataFusion.
+pub type FileExtensions = datafusion_common::extensions::Extensions;
 
 /// Stream of files get listed from object store
+#[deprecated(
+    since = "54.0.0",
+    note = "This type is unused and will be removed in a future release"
+)]
 pub type PartitionedFileStream =
     Pin<Box<dyn Stream<Item = Result<PartitionedFile>> + Send + Sync + 'static>>;
 
-/// Only scan a subset of Row Groups from the Parquet file whose data "midpoint"
-/// lies within the [start, end) byte offsets. This option can be used to scan non-overlapping
-/// sections of a Parquet file in parallel.
+/// A `[start, end)` byte range of a file. Non-overlapping ranges can be scanned
+/// in parallel. For Parquet, [`RowGroupRangeAssignment`] picks the row groups a
+/// range reads.
+///
+/// [`RowGroupRangeAssignment`]: datafusion_common::parquet_config::RowGroupRangeAssignment
 #[derive(Debug, Clone, PartialEq, Hash, Eq, PartialOrd, Ord)]
 pub struct FileRange {
     /// Range start
@@ -104,8 +107,11 @@ impl FileRange {
 /// computed from [`Self::partition_values`]:
 ///
 /// - `min = max = partition_value` (all rows in a file share the same partition value)
-/// - `null_count = 0` (partition values extracted from paths are never null)
+/// - `null_count = 0` (every row has the file's partition value)
 /// - `distinct_count = 1` (single distinct value per file for each partition column)
+///
+/// A null partition value instead gives `null_count = num_rows`, `distinct_count = 0`
+/// and absent `min`/`max`.
 ///
 /// This enables query optimizers to use partition column bounds for pruning and planning.
 pub struct PartitionedFile {
@@ -143,16 +149,30 @@ pub struct PartitionedFile {
     /// underlying format (for example, Parquet `sorting_columns`), but it may also be set
     /// explicitly via [`Self::with_ordering`].
     pub ordering: Option<LexOrdering>,
-    /// An optional field for user defined per object metadata
-    pub extensions: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// User-defined per-file metadata, keyed by Rust type. Multiple
+    /// independent components can each attach their own data here without
+    /// conflict — see [`FileExtensions`].
+    pub extensions: FileExtensions,
     /// The estimated size of the parquet metadata, in bytes
     pub metadata_size_hint: Option<usize>,
+    pub table_reference: Option<TableReference>,
+    /// A user-provided physical Arrow schema for this file.
+    ///
+    /// This schema describes only the columns stored in the file. It must not
+    /// include partition columns; those are represented separately by
+    /// [`Self::partition_values`] and the scan's table partition columns.
+    ///
+    /// When provided, this field will be used by the Parquet reader to avoid
+    /// parsing the Arrow schema from the `ARROW:schema` metadata key. Other
+    /// built-in file sources ignore it for now.
+    pub arrow_schema: Option<SchemaRef>,
 }
 
 impl PartitionedFile {
     /// Create a simple file without metadata or partition
     pub fn new(path: impl Into<String>, size: u64) -> Self {
         Self {
+            arrow_schema: None,
             object_meta: ObjectMeta {
                 location: Path::from(path.into()),
                 last_modified: chrono::Utc.timestamp_nanos(0),
@@ -164,27 +184,31 @@ impl PartitionedFile {
             range: None,
             statistics: None,
             ordering: None,
-            extensions: None,
+            extensions: FileExtensions::new(),
             metadata_size_hint: None,
+            table_reference: None,
         }
     }
 
     /// Create a file from a known ObjectMeta without partition
     pub fn new_from_meta(object_meta: ObjectMeta) -> Self {
         Self {
+            arrow_schema: None,
             object_meta,
             partition_values: vec![],
             range: None,
             statistics: None,
             ordering: None,
-            extensions: None,
+            extensions: FileExtensions::new(),
             metadata_size_hint: None,
+            table_reference: None,
         }
     }
 
     /// Create a file range without metadata or partition
     pub fn new_with_range(path: String, size: u64, start: i64, end: i64) -> Self {
         Self {
+            arrow_schema: None,
             object_meta: ObjectMeta {
                 location: Path::from(path),
                 last_modified: chrono::Utc.timestamp_nanos(0),
@@ -196,16 +220,34 @@ impl PartitionedFile {
             range: Some(FileRange { start, end }),
             statistics: None,
             ordering: None,
-            extensions: None,
+            extensions: FileExtensions::new(),
             metadata_size_hint: None,
+            table_reference: None,
         }
         .with_range(start, end)
+    }
+
+    /// Provide a physical Arrow schema for this file.
+    ///
+    /// The schema must describe only columns stored in the file and must not
+    /// include partition columns. See [`Self::arrow_schema`] for details.
+    pub fn with_arrow_schema(mut self, schema: SchemaRef) -> Self {
+        self.arrow_schema = Some(schema);
+        self
     }
 
     /// Attach partition values to this file.
     /// This replaces any existing partition values.
     pub fn with_partition_values(mut self, partition_values: Vec<ScalarValue>) -> Self {
         self.partition_values = partition_values;
+        self
+    }
+
+    pub fn with_table_reference(
+        mut self,
+        table_reference: Option<TableReference>,
+    ) -> Self {
+        self.table_reference = table_reference;
         self
     }
 
@@ -252,14 +294,34 @@ impl PartitionedFile {
         self
     }
 
-    /// Update the user defined extensions for this file.
+    /// Attach a typed user-defined extension to this file. Multiple
+    /// independent extensions can be attached, each keyed by its concrete
+    /// Rust type. Inserting a value of a type that already has an extension
+    /// replaces the previous one.
     ///
-    /// This can be used to pass reader specific information.
-    pub fn with_extensions(
-        mut self,
-        extensions: Arc<dyn std::any::Any + Send + Sync>,
-    ) -> Self {
-        self.extensions = Some(extensions);
+    /// This can be used to pass reader-specific information (e.g. a
+    /// `ParquetAccessPlan`, or a custom index entry).
+    pub fn with_extension<T: Any + Send + Sync>(mut self, value: T) -> Self {
+        self.extensions.insert(value);
+        self
+    }
+
+    /// Borrow the extension of type `T`, if one is attached.
+    pub fn extension<T: Any + Send + Sync>(&self) -> Option<&T> {
+        self.extensions.get::<T>()
+    }
+
+    /// Attach a type-erased extension to this file.
+    ///
+    /// Kept as a backwards-compatible shim; prefer [`Self::with_extension`]
+    /// which keys the extension by its concrete Rust type at the call site.
+    #[deprecated(
+        since = "54.0.0",
+        note = "use `with_extension`; the extension is keyed by its concrete type"
+    )]
+    pub fn with_extensions(mut self, extensions: Arc<dyn Any + Send + Sync>) -> Self {
+        #[expect(deprecated)]
+        self.extensions.insert_dyn(extensions);
         self
     }
 
@@ -269,8 +331,11 @@ impl PartitionedFile {
     /// This method will automatically append exact statistics for partition columns
     /// based on `partition_values`:
     /// - `min = max = partition_value` (all rows have the same value)
-    /// - `null_count = 0` (partition values from paths are never null)
+    /// - `null_count = 0` (all rows have a non-null value)
     /// - `distinct_count = 1` (all rows have the same partition value)
+    ///
+    /// A null partition value (e.g. a Hive default partition) instead gives
+    /// `null_count = num_rows`, `distinct_count = 0` and absent `min`/`max`.
     pub fn with_statistics(mut self, file_statistics: Arc<Statistics>) -> Self {
         if self.partition_values.is_empty() {
             // No partition columns, use stats as-is
@@ -279,11 +344,20 @@ impl PartitionedFile {
             // Extend stats with exact partition column statistics
             let mut stats = Arc::unwrap_or_clone(file_statistics);
             for partition_value in &self.partition_values {
+                let (null_count, min_max, distinct_count) = if partition_value.is_null() {
+                    (stats.num_rows, Precision::Absent, Precision::Exact(0))
+                } else {
+                    (
+                        Precision::Exact(0),
+                        Precision::Exact(partition_value.clone()),
+                        Precision::Exact(1),
+                    )
+                };
                 let col_stats = ColumnStatistics {
-                    null_count: Precision::Exact(0),
-                    max_value: Precision::Exact(partition_value.clone()),
-                    min_value: Precision::Exact(partition_value.clone()),
-                    distinct_count: Precision::Exact(1),
+                    null_count,
+                    max_value: min_max.clone(),
+                    min_value: min_max,
+                    distinct_count,
                     sum_value: Precision::Absent,
                     byte_size: partition_value
                         .data_type()
@@ -329,132 +403,19 @@ impl From<ObjectMeta> for PartitionedFile {
     fn from(object_meta: ObjectMeta) -> Self {
         PartitionedFile {
             object_meta,
+            arrow_schema: None,
             partition_values: vec![],
             range: None,
             statistics: None,
             ordering: None,
-            extensions: None,
+            extensions: FileExtensions::new(),
             metadata_size_hint: None,
+            table_reference: None,
         }
     }
-}
-
-/// Represents the possible outcomes of a range calculation.
-///
-/// This enum is used to encapsulate the result of calculating the range of
-/// bytes to read from an object (like a file) in an object store.
-///
-/// Variants:
-/// - `Range(Option<Range<usize>>)`:
-///   Represents a range of bytes to be read. It contains an `Option` wrapping a
-///   `Range<usize>`. `None` signifies that the entire object should be read,
-///   while `Some(range)` specifies the exact byte range to read.
-/// - `TerminateEarly`:
-///   Indicates that the range calculation determined no further action is
-///   necessary, possibly because the calculated range is empty or invalid.
-pub enum RangeCalculation {
-    Range(Option<Range<u64>>),
-    TerminateEarly,
-}
-
-/// Calculates an appropriate byte range for reading from an object based on the
-/// provided metadata.
-///
-/// This asynchronous function examines the [`PartitionedFile`] of an object in an object store
-/// and determines the range of bytes to be read. The range calculation may adjust
-/// the start and end points to align with meaningful data boundaries (like newlines).
-///
-/// Returns a `Result` wrapping a [`RangeCalculation`], which is either a calculated byte range or an indication to terminate early.
-///
-/// Returns an `Error` if any part of the range calculation fails, such as issues in reading from the object store or invalid range boundaries.
-pub async fn calculate_range(
-    file: &PartitionedFile,
-    store: &Arc<dyn ObjectStore>,
-    terminator: Option<u8>,
-) -> Result<RangeCalculation> {
-    let location = &file.object_meta.location;
-    let file_size = file.object_meta.size;
-    let newline = terminator.unwrap_or(b'\n');
-
-    match file.range {
-        None => Ok(RangeCalculation::Range(None)),
-        Some(FileRange { start, end }) => {
-            let start: u64 = start.try_into().map_err(|_| {
-                exec_datafusion_err!("Expect start range to fit in u64, got {start}")
-            })?;
-            let end: u64 = end.try_into().map_err(|_| {
-                exec_datafusion_err!("Expect end range to fit in u64, got {end}")
-            })?;
-
-            let start_delta = if start != 0 {
-                find_first_newline(store, location, start - 1, file_size, newline).await?
-            } else {
-                0
-            };
-
-            if start + start_delta > end {
-                return Ok(RangeCalculation::TerminateEarly);
-            }
-
-            let end_delta = if end != file_size {
-                find_first_newline(store, location, end - 1, file_size, newline).await?
-            } else {
-                0
-            };
-
-            let range = start + start_delta..end + end_delta;
-
-            if range.start >= range.end {
-                return Ok(RangeCalculation::TerminateEarly);
-            }
-
-            Ok(RangeCalculation::Range(Some(range)))
-        }
-    }
-}
-
-/// Asynchronously finds the position of the first newline character in a specified byte range
-/// within an object, such as a file, in an object store.
-///
-/// This function scans the contents of the object starting from the specified `start` position
-/// up to the `end` position, looking for the first occurrence of a newline character.
-/// It returns the position of the first newline relative to the start of the range.
-///
-/// Returns a `Result` wrapping a `usize` that represents the position of the first newline character found within the specified range. If no newline is found, it returns the length of the scanned data, effectively indicating the end of the range.
-///
-/// The function returns an `Error` if any issues arise while reading from the object store or processing the data stream.
-async fn find_first_newline(
-    object_store: &Arc<dyn ObjectStore>,
-    location: &Path,
-    start: u64,
-    end: u64,
-    newline: u8,
-) -> Result<u64> {
-    let options = GetOptions {
-        range: Some(GetRange::Bounded(start..end)),
-        ..Default::default()
-    };
-
-    let result = object_store.get_opts(location, options).await?;
-    let mut result_stream = result.into_stream();
-
-    let mut index = 0;
-
-    while let Some(chunk) = result_stream.next().await.transpose()? {
-        if let Some(position) = chunk.iter().position(|&byte| byte == newline) {
-            let position = position as u64;
-            return Ok(index + position);
-        }
-
-        index += chunk.len() as u64;
-    }
-
-    Ok(index)
 }
 
 /// Generates test files with min-max statistics in different overlap patterns.
-///
-/// Used by tests and benchmarks.
 ///
 /// # Overlap Factors
 ///
@@ -491,6 +452,13 @@ async fn find_first_newline(
 /// File 2: [40, 140]
 /// File 3: [60, 160]
 /// File 4: [80, 180]
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
 pub fn generate_test_files(num_files: usize, overlap_factor: f64) -> Vec<FileGroup> {
     let mut files = Vec::with_capacity(num_files);
     if num_files == 0 {
@@ -508,6 +476,7 @@ pub fn generate_test_files(num_files: usize, overlap_factor: f64) -> Vec<FileGro
         let max = (base + range_size) as f64;
 
         let file = PartitionedFile {
+            arrow_schema: None,
             object_meta: ObjectMeta {
                 location: Path::from(format!("file_{i}.parquet")),
                 last_modified: chrono::Utc::now(),
@@ -530,8 +499,9 @@ pub fn generate_test_files(num_files: usize, overlap_factor: f64) -> Vec<FileGro
                 }],
             })),
             ordering: None,
-            extensions: None,
+            extensions: FileExtensions::new(),
             metadata_size_hint: None,
+            table_reference: None,
         };
         files.push(file);
     }
@@ -539,11 +509,22 @@ pub fn generate_test_files(num_files: usize, overlap_factor: f64) -> Vec<FileGro
     vec![FileGroup::new(files)]
 }
 
-// Helper function to verify that files within each group maintain sort order
-/// Used by tests and benchmarks
+/// Verifies that files within each group maintain sort order.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
 pub fn verify_sort_integrity(file_groups: &[FileGroup]) -> bool {
     for group in file_groups {
-        let files = group.iter().collect::<Vec<_>>();
+        // Known-empty files contribute no rows and may not have min/max
+        // statistics, so they cannot violate the ordering.
+        let files = group
+            .iter()
+            .filter(|file| !file.statistics.as_deref().is_some_and(is_known_empty))
+            .collect::<Vec<_>>();
         for i in 1..files.len() {
             let prev_file = files[i - 1];
             let curr_file = files[i];
@@ -719,6 +700,29 @@ mod tests {
     }
 
     #[test]
+    fn test_with_statistics_null_partition_value() {
+        use crate::PartitionedFile;
+        use datafusion_common::stats::Precision;
+        use datafusion_common::{ScalarValue, Statistics};
+
+        let mut pf = PartitionedFile::new("test.parquet", 100);
+        pf.partition_values = vec![ScalarValue::Date32(None)];
+
+        let file_stats = Arc::new(Statistics {
+            num_rows: Precision::Exact(2),
+            total_byte_size: Precision::Exact(16),
+            column_statistics: vec![],
+        });
+
+        let stats = pf.with_statistics(file_stats).statistics.unwrap();
+        let partition_col_stats = &stats.column_statistics[0];
+        assert_eq!(partition_col_stats.null_count, Precision::Exact(2));
+        assert_eq!(partition_col_stats.min_value, Precision::Absent);
+        assert_eq!(partition_col_stats.max_value, Precision::Absent);
+        assert_eq!(partition_col_stats.distinct_count, Precision::Exact(0));
+    }
+
+    #[test]
     fn test_url_contains() {
         let url = ListingTableUrl::parse("file:///var/data/mytable/").unwrap();
 
@@ -769,32 +773,5 @@ mod tests {
 
         // testing an empty path with `ignore_subdirectory` set to false
         assert!(url.contains(&Path::parse("/var/data/mytable/").unwrap(), false));
-    }
-
-    /// Regression test for <https://github.com/apache/datafusion/issues/19605>
-    #[tokio::test]
-    async fn test_calculate_range_single_line_file() {
-        use super::{PartitionedFile, RangeCalculation, calculate_range};
-        use object_store::ObjectStore;
-        use object_store::memory::InMemory;
-
-        let content = r#"{"id":1,"data":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#;
-        let file_size = content.len() as u64;
-
-        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let path = Path::from("test.json");
-        store.put(&path, content.into()).await.unwrap();
-
-        let mid = file_size / 2;
-        let partitioned_file = PartitionedFile::new_with_range(
-            path.to_string(),
-            file_size,
-            mid as i64,
-            file_size as i64,
-        );
-
-        let result = calculate_range(&partitioned_file, &store, None).await;
-
-        assert!(matches!(result, Ok(RangeCalculation::TerminateEarly)));
     }
 }

@@ -1,32 +1,18 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use arrow::datatypes::DataType::Timestamp;
 use arrow::datatypes::TimeUnit::Nanosecond;
 use arrow::datatypes::{DataType, Field, FieldRef};
-use std::any::Any;
 use std::sync::Arc;
 
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::{Result, ScalarValue, internal_err};
 use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
 use datafusion_expr::{
-    ColumnarValue, Documentation, Expr, ReturnFieldArgs, ScalarUDF, ScalarUDFImpl,
-    Signature, Volatility,
+    ColumnarValue, Documentation, Expr, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, Volatility,
 };
 use datafusion_macros::user_doc;
 
@@ -37,7 +23,24 @@ Returns the current timestamp in the system configured timezone (None by default
 
 The `now()` return value is determined at query time and will return the same timestamp, no matter when in the query plan the function executes.
 "#,
-    syntax_example = "now()"
+    syntax_example = "now()",
+    sql_example = r#"```sql
+> SELECT now();
++----------------------------------+
+| now()                            |
++----------------------------------+
+| 2024-12-23T06:30:00.123456789    |
++----------------------------------+
+
+-- The timezone of the returned timestamp depends on the session time zone
+> SET datafusion.execution.time_zone = 'America/New_York';
+> SELECT now();
++--------------------------------------+
+| now()                                |
++--------------------------------------+
+| 2024-12-23T01:30:00.123456789-05:00  |
++--------------------------------------+
+```"#
 )]
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct NowFunc {
@@ -53,16 +56,6 @@ impl Default for NowFunc {
 }
 
 impl NowFunc {
-    #[deprecated(since = "50.2.0", note = "use `new_with_config` instead")]
-    /// Deprecated constructor retained for backwards compatibility.
-    ///
-    /// Prefer [`NowFunc::new_with_config`] which allows specifying the
-    /// timezone via [`ConfigOptions`]. This helper now mirrors the
-    /// canonical default offset (None) provided by `ConfigOptions::default()`.
-    pub fn new() -> Self {
-        Self::new_with_config(&ConfigOptions::default())
-    }
-
     pub fn new_with_config(config: &ConfigOptions) -> Self {
         Self {
             signature: Signature::nullary(Volatility::Stable),
@@ -83,10 +76,6 @@ impl NowFunc {
 /// wherever it appears within a single statement. This value is
 /// chosen during planning time.
 impl ScalarUDFImpl for NowFunc {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn name(&self) -> &str {
         "now"
     }
@@ -112,10 +101,7 @@ impl ScalarUDFImpl for NowFunc {
         internal_err!("return_field_from_args should be called instead")
     }
 
-    fn invoke_with_args(
-        &self,
-        _args: datafusion_expr::ScalarFunctionArgs,
-    ) -> Result<ColumnarValue> {
+    fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         internal_err!("invoke should not be called on a simplified now() function")
     }
 
@@ -143,46 +129,5 @@ impl ScalarUDFImpl for NowFunc {
 
     fn documentation(&self) -> Option<&Documentation> {
         self.doc()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[expect(deprecated)]
-    #[test]
-    fn now_func_default_matches_config() {
-        let default_config = ConfigOptions::default();
-
-        let legacy_now = NowFunc::new();
-        let configured_now = NowFunc::new_with_config(&default_config);
-
-        let empty_fields: [FieldRef; 0] = [];
-        let empty_scalars: [Option<&ScalarValue>; 0] = [];
-
-        let legacy_field = legacy_now
-            .return_field_from_args(ReturnFieldArgs {
-                arg_fields: &empty_fields,
-                scalar_arguments: &empty_scalars,
-            })
-            .expect("legacy now() return field");
-
-        let configured_field = configured_now
-            .return_field_from_args(ReturnFieldArgs {
-                arg_fields: &empty_fields,
-                scalar_arguments: &empty_scalars,
-            })
-            .expect("configured now() return field");
-
-        assert_eq!(legacy_field.as_ref(), configured_field.as_ref());
-
-        let legacy_scalar =
-            ScalarValue::TimestampNanosecond(None, legacy_now.timezone.clone());
-        let configured_scalar =
-            ScalarValue::TimestampNanosecond(None, configured_now.timezone.clone());
-
-        assert_eq!(legacy_scalar, configured_scalar);
-        assert_eq!(None, legacy_now.timezone.as_deref());
     }
 }

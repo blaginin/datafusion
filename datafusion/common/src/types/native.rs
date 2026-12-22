@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use super::{
     LogicalField, LogicalFieldRef, LogicalFields, LogicalType, LogicalUnionFields,
@@ -23,7 +10,7 @@ use crate::error::{_internal_err, Result};
 use arrow::compute::can_cast_types;
 use arrow::datatypes::{
     DECIMAL32_MAX_PRECISION, DECIMAL64_MAX_PRECISION, DECIMAL128_MAX_PRECISION, DataType,
-    Field, FieldRef, Fields, IntervalUnit, TimeUnit, UnionFields,
+    Field, FieldRef, Fields, IntervalUnit, TimeUnit, UnionFields, UnionMode,
 };
 use std::{fmt::Display, sync::Arc};
 
@@ -184,6 +171,16 @@ pub enum NativeType {
     Map(LogicalFieldRef),
 }
 
+/// Format a [`LogicalField`] for display, matching [`arrow::datatypes::DataType`]'s
+/// Display convention of showing a `"non-null "` prefix for non-nullable fields.
+fn format_logical_field(
+    f: &mut std::fmt::Formatter<'_>,
+    field: &LogicalField,
+) -> std::fmt::Result {
+    let non_null = if field.nullable { "" } else { "non-null " };
+    write!(f, "{:?}: {non_null}{}", field.name, field.logical_type)
+}
+
 impl Display for NativeType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Match the format used by arrow::datatypes::DataType's Display impl
@@ -210,9 +207,17 @@ impl Display for NativeType {
             Self::Binary => write!(f, "Binary"),
             Self::FixedSizeBinary(size) => write!(f, "FixedSizeBinary({size})"),
             Self::String => write!(f, "String"),
-            Self::List(field) => write!(f, "List({})", field.logical_type),
+            Self::List(field) => {
+                let non_null = if field.nullable { "" } else { "non-null " };
+                write!(f, "List({non_null}{})", field.logical_type)
+            }
             Self::FixedSizeList(field, size) => {
-                write!(f, "FixedSizeList({size} x {})", field.logical_type)
+                let non_null = if field.nullable { "" } else { "non-null " };
+                write!(
+                    f,
+                    "FixedSizeList({size} x {non_null}{})",
+                    field.logical_type
+                )
             }
             Self::Struct(fields) => {
                 write!(f, "Struct(")?;
@@ -220,7 +225,7 @@ impl Display for NativeType {
                     if i > 0 {
                         write!(f, ", ")?;
                     }
-                    write!(f, "{:?}: {}", field.name, field.logical_type)?;
+                    format_logical_field(f, field)?;
                 }
                 write!(f, ")")
             }
@@ -230,12 +235,17 @@ impl Display for NativeType {
                     if i > 0 {
                         write!(f, ", ")?;
                     }
-                    write!(f, "{type_id}: ({:?}: {})", field.name, field.logical_type)?;
+                    write!(f, "{type_id}: (")?;
+                    format_logical_field(f, field)?;
+                    write!(f, ")")?;
                 }
                 write!(f, ")")
             }
             Self::Decimal(precision, scale) => write!(f, "Decimal({precision}, {scale})"),
-            Self::Map(field) => write!(f, "Map({})", field.logical_type),
+            Self::Map(field) => {
+                let non_null = if field.nullable { "" } else { "non-null " };
+                write!(f, "Map({non_null}{})", field.logical_type)
+            }
         }
     }
 }
@@ -409,6 +419,23 @@ impl LogicalType for NativeType {
                     *mode,
                 )
             }
+            // There is no mode to preserve with null origin, so pick dense encoding
+            (Self::Union(to_fields), Null) => Union(
+                to_fields
+                    .iter()
+                    .map(|(type_id, field)| {
+                        Ok((
+                            *type_id,
+                            Arc::new(Field::new(
+                                field.name.clone(),
+                                field.logical_type.default_cast_for(&Null)?,
+                                field.nullable,
+                            )),
+                        ))
+                    })
+                    .collect::<Result<UnionFields>>()?,
+                UnionMode::Dense,
+            ),
             _ => {
                 return _internal_err!(
                     "Unavailable default cast for native type {} from physical type {}",
@@ -499,7 +526,7 @@ impl NativeType {
 
     #[inline]
     pub fn is_date(&self) -> bool {
-        matches!(self, NativeType::Date)
+        *self == NativeType::Date
     }
 
     #[inline]
@@ -524,7 +551,7 @@ impl NativeType {
 
     #[inline]
     pub fn is_null(&self) -> bool {
-        matches!(self, NativeType::Null)
+        *self == NativeType::Null
     }
 
     #[inline]
@@ -535,5 +562,200 @@ impl NativeType {
     #[inline]
     pub fn is_float(&self) -> bool {
         matches!(self, Self::Float16 | Self::Float32 | Self::Float64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::LogicalField;
+    use insta::assert_snapshot;
+
+    #[test]
+    fn test_native_type_display() {
+        assert_snapshot!(NativeType::Null, @"Null");
+        assert_snapshot!(NativeType::Boolean, @"Boolean");
+        assert_snapshot!(NativeType::Int8, @"Int8");
+        assert_snapshot!(NativeType::Int16, @"Int16");
+        assert_snapshot!(NativeType::Int32, @"Int32");
+        assert_snapshot!(NativeType::Int64, @"Int64");
+        assert_snapshot!(NativeType::UInt8, @"UInt8");
+        assert_snapshot!(NativeType::UInt16, @"UInt16");
+        assert_snapshot!(NativeType::UInt32, @"UInt32");
+        assert_snapshot!(NativeType::UInt64, @"UInt64");
+        assert_snapshot!(NativeType::Float16, @"Float16");
+        assert_snapshot!(NativeType::Float32, @"Float32");
+        assert_snapshot!(NativeType::Float64, @"Float64");
+        assert_snapshot!(NativeType::Date, @"Date");
+        assert_snapshot!(NativeType::Binary, @"Binary");
+        assert_snapshot!(NativeType::String, @"String");
+        assert_snapshot!(NativeType::FixedSizeBinary(16), @"FixedSizeBinary(16)");
+        assert_snapshot!(NativeType::Decimal(10, 2), @"Decimal(10, 2)");
+    }
+
+    #[test]
+    fn test_native_type_display_timestamp() {
+        assert_snapshot!(
+            NativeType::Timestamp(TimeUnit::Second, None),
+            @"Timestamp(s)"
+        );
+        assert_snapshot!(
+            NativeType::Timestamp(TimeUnit::Millisecond, None),
+            @"Timestamp(ms)"
+        );
+        assert_snapshot!(
+            NativeType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from("UTC"))),
+            @r#"Timestamp(ns, "UTC")"#
+        );
+    }
+
+    #[test]
+    fn test_native_type_display_time_duration_interval() {
+        assert_snapshot!(NativeType::Time(TimeUnit::Microsecond), @"Time(µs)");
+        assert_snapshot!(NativeType::Duration(TimeUnit::Nanosecond), @"Duration(ns)");
+        assert_snapshot!(NativeType::Interval(IntervalUnit::YearMonth), @"Interval(YearMonth)");
+        assert_snapshot!(NativeType::Interval(IntervalUnit::MonthDayNano), @"Interval(MonthDayNano)");
+    }
+
+    #[test]
+    fn test_native_type_display_nested() {
+        let list = NativeType::List(Arc::new(LogicalField::from(&Field::new(
+            "item",
+            DataType::Int32,
+            true,
+        ))));
+        assert_snapshot!(list, @"List(Int32)");
+
+        let fixed_list = NativeType::FixedSizeList(
+            Arc::new(LogicalField::from(&Field::new(
+                "item",
+                DataType::Float64,
+                false,
+            ))),
+            3,
+        );
+        assert_snapshot!(fixed_list, @"FixedSizeList(3 x non-null Float64)");
+
+        let struct_type = NativeType::Struct(LogicalFields::from(&Fields::from(vec![
+            Field::new("name", DataType::Utf8, false),
+            Field::new("age", DataType::Int32, true),
+        ])));
+        assert_snapshot!(struct_type, @r#"Struct("name": non-null String, "age": Int32)"#);
+
+        let map = NativeType::Map(Arc::new(LogicalField::from(&Field::new(
+            "entries",
+            DataType::Utf8,
+            false,
+        ))));
+        assert_snapshot!(map, @"Map(non-null String)");
+    }
+
+    #[test]
+    fn test_default_cast_for_null_origin() {
+        // Native types with several physical types: pick a canonical one
+        assert_eq!(
+            NativeType::String
+                .default_cast_for(&DataType::Null)
+                .unwrap(),
+            DataType::Utf8View
+        );
+        assert_eq!(
+            NativeType::Binary
+                .default_cast_for(&DataType::Null)
+                .unwrap(),
+            DataType::BinaryView
+        );
+        assert_eq!(
+            NativeType::Date.default_cast_for(&DataType::Null).unwrap(),
+            DataType::Date32
+        );
+
+        // Decimals pick the narrowest physical type holding the precision
+        assert_eq!(
+            NativeType::Decimal(9, 2)
+                .default_cast_for(&DataType::Null)
+                .unwrap(),
+            DataType::Decimal32(9, 2)
+        );
+        assert_eq!(
+            NativeType::Decimal(18, 2)
+                .default_cast_for(&DataType::Null)
+                .unwrap(),
+            DataType::Decimal64(18, 2)
+        );
+        assert_eq!(
+            NativeType::Decimal(38, 10)
+                .default_cast_for(&DataType::Null)
+                .unwrap(),
+            DataType::Decimal128(38, 10)
+        );
+        assert_eq!(
+            NativeType::Decimal(50, 2)
+                .default_cast_for(&DataType::Null)
+                .unwrap(),
+            DataType::Decimal256(50, 2)
+        );
+
+        // nested types
+        let list = NativeType::List(Arc::new(LogicalField::from(&Field::new(
+            "item",
+            DataType::Int32,
+            true,
+        ))));
+        assert_eq!(
+            list.default_cast_for(&DataType::Null).unwrap(),
+            DataType::List(Arc::new(Field::new("item", DataType::Int32, true)))
+        );
+
+        let struct_type = NativeType::Struct(LogicalFields::from(&Fields::from(vec![
+            Field::new("name", DataType::Utf8, false),
+            Field::new("age", DataType::Int32, true),
+        ])));
+        assert_eq!(
+            struct_type.default_cast_for(&DataType::Null).unwrap(),
+            DataType::Struct(Fields::from(vec![
+                // The logical `String` field resolves to its canonical type
+                Field::new("name", DataType::Utf8View, false),
+                Field::new("age", DataType::Int32, true),
+            ]))
+        );
+    }
+
+    #[test]
+    fn test_default_cast_for_union() {
+        let origin_fields = UnionFields::try_new(
+            vec![3, 7],
+            vec![
+                Field::new("a", DataType::Int32, true),
+                Field::new("b", DataType::Utf8, false),
+            ],
+        )
+        .unwrap();
+        let union_type = NativeType::Union(LogicalUnionFields::from(&origin_fields));
+
+        // From a `Null` origin there are only type ids, but no mode or string
+        let expected_fields = UnionFields::try_new(
+            vec![3, 7],
+            vec![
+                Field::new("a", DataType::Int32, true),
+                Field::new("b", DataType::Utf8View, false),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            union_type.default_cast_for(&DataType::Null).unwrap(),
+            DataType::Union(expected_fields, UnionMode::Dense)
+        );
+
+        // From a union origin both the mode and the encodings are preserved
+        assert_eq!(
+            union_type
+                .default_cast_for(&DataType::Union(
+                    origin_fields.clone(),
+                    UnionMode::Sparse
+                ))
+                .unwrap(),
+            DataType::Union(origin_fields, UnionMode::Sparse)
+        );
     }
 }

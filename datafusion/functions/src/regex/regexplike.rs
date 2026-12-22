@@ -1,40 +1,30 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Regex expressions
 
-use arrow::array::{Array, ArrayRef, AsArray, GenericStringArray};
+use arrow::array::{
+    Array, ArrayRef, AsArray, BooleanArray, GenericStringArray, StringArray,
+};
 use arrow::compute::kernels::regexp;
 use arrow::datatypes::DataType;
 use arrow::datatypes::DataType::{LargeUtf8, Utf8, Utf8View};
 use datafusion_common::types::logical_string;
-use datafusion_common::{
-    Result, ScalarValue, arrow_datafusion_err, exec_err, internal_err, plan_err,
-};
+use datafusion_common::{Result, ScalarValue, exec_err, internal_err, plan_err};
 use datafusion_expr::{
-    Coercion, ColumnarValue, Documentation, Expr, ScalarUDFImpl, Signature,
-    TypeSignature, TypeSignatureClass, Volatility, binary_expr, cast,
+    Coercion, ColumnarValue, Documentation, Expr, ScalarFunctionArgs, ScalarUDFImpl,
+    Signature, TypeSignature, TypeSignatureClass, Volatility, binary_expr, cast,
 };
 use datafusion_macros::user_doc;
 
-use datafusion_expr::simplify::{ExprSimplifyResult, SimplifyContext};
+use datafusion_expr::simplify::{
+    ExprSimplifyResult, REGEX_PLANNING_SIZE_LIMIT_BYTES, SimplifyContext,
+};
 use datafusion_expr_common::operator::Operator;
 use datafusion_expr_common::type_coercion::binary::BinaryTypeCoercer;
-use std::any::Any;
+use regex::{Error as RegexError, RegexBuilder};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 #[user_doc(
@@ -61,13 +51,10 @@ Additional examples can be found [here](https://github.com/apache/datafusion/blo
     standard_argument(name = "regexp", prefix = "Regular"),
     argument(
         name = "flags",
-        description = r#"Optional regular expression flags that control the behavior of the regular expression. The following flags are supported:
-  - **i**: case-insensitive: letters match both upper and lower case
-  - **m**: multi-line mode: ^ and $ match begin/end of line
-  - **s**: allow . to match \n
-  - **R**: enables CRLF mode: when multi-line mode is enabled, \r\n is used
-  - **U**: swap the meaning of x* and x*?"#
-    )
+        description = r#"Optional regular expression flags that control the behavior of the regular expression. Refer to the flags reference above for supported flags."#
+    ),
+    alternative_syntax = "str RLIKE regexp",
+    alternative_syntax = "str REGEXP regexp"
 )]
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct RegexpLikeFunc {
@@ -102,10 +89,6 @@ impl RegexpLikeFunc {
 }
 
 impl ScalarUDFImpl for RegexpLikeFunc {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn name(&self) -> &str {
         "regexp_like"
     }
@@ -125,34 +108,77 @@ impl ScalarUDFImpl for RegexpLikeFunc {
         })
     }
 
-    fn invoke_with_args(
-        &self,
-        args: datafusion_expr::ScalarFunctionArgs,
-    ) -> Result<ColumnarValue> {
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
         let args = &args.args;
-
-        let len = args
-            .iter()
-            .fold(Option::<usize>::None, |acc, arg| match arg {
-                ColumnarValue::Scalar(_) => acc,
-                ColumnarValue::Array(a) => Some(a.len()),
-            });
-
-        let is_scalar = len.is_none();
-        let inferred_length = len.unwrap_or(1);
-        let args = args
-            .iter()
-            .map(|arg| arg.to_array(inferred_length))
-            .collect::<Result<Vec<_>>>()?;
-
-        let result = regexp_like(&args);
-        if is_scalar {
-            // If all inputs are scalar, keeps output as scalar
-            let result = result.and_then(|arr| ScalarValue::try_from_array(&arr, 0));
-            result.map(ColumnarValue::Scalar)
-        } else {
-            result.map(ColumnarValue::Array)
+        match args.as_slice() {
+            [ColumnarValue::Scalar(value), ColumnarValue::Scalar(pattern)] => {
+                let value = scalar_string(value)?;
+                let pattern = scalar_string(pattern)?;
+                regexp_like_scalar(value, pattern, None)
+            }
+            [
+                ColumnarValue::Scalar(value),
+                ColumnarValue::Scalar(pattern),
+                ColumnarValue::Scalar(flags),
+            ] => {
+                let value = scalar_string(value)?;
+                let pattern = scalar_string(pattern)?;
+                let flags = scalar_string(flags)?;
+                regexp_like_scalar(value, pattern, flags)
+            }
+            [ColumnarValue::Array(values), ColumnarValue::Scalar(pattern)] => {
+                let pattern = scalar_string(pattern)?;
+                let array = regexp_like_array_scalar(values, pattern, None)?;
+                Ok(ColumnarValue::Array(array))
+            }
+            [
+                ColumnarValue::Array(values),
+                ColumnarValue::Scalar(pattern),
+                ColumnarValue::Scalar(flags),
+            ] => {
+                let flags = scalar_string(flags)?;
+                if flags.is_some_and(|flagz| flagz.contains('g')) {
+                    plan_err!("regexp_like() does not support the \"global\" option")
+                } else {
+                    let pattern = scalar_string(pattern)?;
+                    let array = regexp_like_array_scalar(values, pattern, flags)?;
+                    Ok(ColumnarValue::Array(array))
+                }
+            }
+            _ => {
+                let args = ColumnarValue::values_to_arrays(args)?;
+                regexp_like(&args).map(ColumnarValue::Array)
+            }
         }
+    }
+
+    fn should_evaluate_const(&self, args: &[&ScalarValue]) -> bool {
+        let Some(pattern) = args.get(1).and_then(|arg| arg.try_as_str()).flatten() else {
+            return true;
+        };
+        let flags = args.get(2).and_then(|arg| arg.try_as_str()).flatten();
+
+        // Preserve normal error handling for unsupported and malformed flags.
+        if flags.is_some_and(|flags| flags.contains('g')) {
+            return true;
+        }
+
+        // regexp_like returns NULL without compiling the pattern when the
+        // value is NULL. Preserve that fast path during constant folding.
+        if args.first().is_some_and(|arg| arg.is_null()) {
+            return true;
+        }
+
+        let pattern = match flags.filter(|flags| !flags.is_empty()) {
+            Some(flags) => Cow::Owned(format!("(?{flags}){pattern}")),
+            None => Cow::Borrowed(pattern),
+        };
+        !matches!(
+            RegexBuilder::new(pattern.as_ref())
+                .size_limit(REGEX_PLANNING_SIZE_LIMIT_BYTES)
+                .build(),
+            Err(RegexError::CompiledTooBig(_))
+        )
     }
 
     fn simplify(
@@ -271,10 +297,11 @@ pub fn regexp_like(args: &[ArrayRef]) -> Result<ArrayRef> {
     match args.len() {
         2 => handle_regexp_like(&args[0], &args[1], None),
         3 => {
-            let flags = match args[2].data_type() {
-                Utf8 => args[2].as_string::<i32>(),
+            let flags = super::normalize_empty_flags(&args[2])?;
+            let flags = match flags.data_type() {
+                Utf8 => flags.as_string::<i32>(),
                 LargeUtf8 => {
-                    let large_string_array = args[2].as_string::<i64>();
+                    let large_string_array = flags.as_string::<i64>();
                     let string_vec: Vec<Option<&str>> = (0..large_string_array.len())
                         .map(|i| {
                             if large_string_array.is_null(i) {
@@ -288,13 +315,13 @@ pub fn regexp_like(args: &[ArrayRef]) -> Result<ArrayRef> {
                     &GenericStringArray::<i32>::from(string_vec)
                 }
                 _ => {
-                    let string_view_array = args[2].as_string_view();
-                    let string_vec: Vec<Option<String>> = (0..string_view_array.len())
+                    let string_view_array = flags.as_string_view();
+                    let string_vec: Vec<Option<&str>> = (0..string_view_array.len())
                         .map(|i| {
                             if string_view_array.is_null(i) {
                                 None
                             } else {
-                                Some(string_view_array.value(i).to_string())
+                                Some(string_view_array.value(i))
                             }
                         })
                         .collect();
@@ -302,7 +329,10 @@ pub fn regexp_like(args: &[ArrayRef]) -> Result<ArrayRef> {
                 }
             };
 
-            if flags.iter().any(|s| s == Some("g")) {
+            if flags
+                .iter()
+                .any(|s| s.is_some_and(|flagz| flagz.contains('g')))
+            {
                 return plan_err!("regexp_like() does not support the \"global\" option");
             }
 
@@ -312,6 +342,90 @@ pub fn regexp_like(args: &[ArrayRef]) -> Result<ArrayRef> {
             "`regexp_like` was called with {other} arguments. It requires at least 2 and at most 3."
         ),
     }
+}
+
+fn scalar_string(value: &ScalarValue) -> Result<Option<&str>> {
+    match value.try_as_str() {
+        Some(v) => Ok(v),
+        None => internal_err!(
+            "Unsupported data type {:?} for function `regexp_like`",
+            value.data_type()
+        ),
+    }
+}
+
+fn regexp_like_array_scalar(
+    values: &ArrayRef,
+    pattern: Option<&str>,
+    flags: Option<&str>,
+) -> Result<ArrayRef> {
+    use DataType::*;
+
+    let Some(pattern) = pattern else {
+        return Ok(Arc::new(BooleanArray::new_null(values.len())));
+    };
+    let flags = flags.filter(|flags| !flags.is_empty());
+    let array = match values.data_type() {
+        Utf8 => regexp::regexp_is_match_scalar(values.as_string::<i32>(), pattern, flags),
+        Utf8View => {
+            regexp::regexp_is_match_scalar(values.as_string_view(), pattern, flags)
+        }
+        LargeUtf8 => {
+            regexp::regexp_is_match_scalar(values.as_string::<i64>(), pattern, flags)
+        }
+        other => {
+            return internal_err!(
+                "Unsupported data type {other:?} for function `regexp_like`"
+            );
+        }
+    }
+    // The kernel compiles the pattern itself. Describe the scalar pattern and
+    // flags as arrays of one value, so that a failure is explained the same
+    // way as on the paths that pass arrays.
+    .map_err(|error| {
+        let patterns = StringArray::from(vec![pattern]);
+        let flags = flags.map(|flags| StringArray::from(vec![flags]));
+        super::explain_regexp_kernel_error(
+            "regexp_like",
+            error,
+            // The kernel compiles the one pattern up front, whatever the
+            // values are.
+            None,
+            &patterns,
+            flags.as_ref().map(|flags| flags as &dyn Array),
+        )
+    })?;
+
+    Ok(Arc::new(array))
+}
+
+fn regexp_like_scalar(
+    value: Option<&str>,
+    pattern: Option<&str>,
+    flags: Option<&str>,
+) -> Result<ColumnarValue> {
+    if flags.is_some_and(|flagz| flagz.contains('g')) {
+        return plan_err!("regexp_like() does not support the \"global\" option");
+    }
+
+    if value.is_none() || pattern.is_none() {
+        return Ok(ColumnarValue::Scalar(ScalarValue::Boolean(None)));
+    }
+
+    let value = value.unwrap();
+    let pattern = pattern.unwrap();
+    let flags = flags.filter(|flags| !flags.is_empty());
+
+    // An empty pattern matches every value and needs no compilation. Every
+    // other pattern is compiled exactly once, as on the paths that call a
+    // kernel.
+    let result = if pattern.is_empty() && flags.is_none() {
+        true
+    } else {
+        super::compile_regex("regexp_like", pattern, flags)?.is_match(value)
+    };
+
+    Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(result))))
 }
 
 fn handle_regexp_like(
@@ -325,70 +439,74 @@ fn handle_regexp_like(
             let pattern = patterns.as_string::<i32>();
 
             regexp::regexp_is_match(value, pattern, flags)
-                .map_err(|e| arrow_datafusion_err!(e))?
         }
         (Utf8View, Utf8View) => {
             let value = values.as_string_view();
             let pattern = patterns.as_string_view();
 
             regexp::regexp_is_match(value, pattern, flags)
-                .map_err(|e| arrow_datafusion_err!(e))?
         }
         (Utf8View, LargeUtf8) => {
             let value = values.as_string_view();
             let pattern = patterns.as_string::<i64>();
 
             regexp::regexp_is_match(value, pattern, flags)
-                .map_err(|e| arrow_datafusion_err!(e))?
         }
         (Utf8, Utf8) => {
             let value = values.as_string::<i32>();
             let pattern = patterns.as_string::<i32>();
 
             regexp::regexp_is_match(value, pattern, flags)
-                .map_err(|e| arrow_datafusion_err!(e))?
         }
         (Utf8, Utf8View) => {
             let value = values.as_string::<i32>();
             let pattern = patterns.as_string_view();
 
             regexp::regexp_is_match(value, pattern, flags)
-                .map_err(|e| arrow_datafusion_err!(e))?
         }
         (Utf8, LargeUtf8) => {
-            let value = values.as_string_view();
+            let value = values.as_string::<i32>();
             let pattern = patterns.as_string::<i64>();
 
             regexp::regexp_is_match(value, pattern, flags)
-                .map_err(|e| arrow_datafusion_err!(e))?
         }
         (LargeUtf8, Utf8) => {
             let value = values.as_string::<i64>();
             let pattern = patterns.as_string::<i32>();
 
             regexp::regexp_is_match(value, pattern, flags)
-                .map_err(|e| arrow_datafusion_err!(e))?
         }
         (LargeUtf8, Utf8View) => {
             let value = values.as_string::<i64>();
             let pattern = patterns.as_string_view();
 
             regexp::regexp_is_match(value, pattern, flags)
-                .map_err(|e| arrow_datafusion_err!(e))?
         }
         (LargeUtf8, LargeUtf8) => {
             let value = values.as_string::<i64>();
             let pattern = patterns.as_string::<i64>();
 
             regexp::regexp_is_match(value, pattern, flags)
-                .map_err(|e| arrow_datafusion_err!(e))?
         }
         other => {
             return internal_err!(
                 "Unsupported data type {other:?} for function `regexp_like`"
             );
         }
-    };
+    }
+    // Every arm hands its pattern to the kernel, which compiles it. Explain a
+    // failure in one place, for every arm.
+    .map_err(|error| {
+        super::explain_regexp_kernel_error(
+            "regexp_like",
+            error,
+            // The kernel compiles the pattern of a row only if that row has a
+            // value.
+            Some(values.as_ref()),
+            patterns.as_ref(),
+            flags.map(|flags| flags as &dyn Array),
+        )
+    })?;
 
     Ok(Arc::new(array) as ArrayRef)
 }
@@ -399,8 +517,37 @@ mod tests {
 
     use arrow::array::StringArray;
     use arrow::array::{BooleanBuilder, StringViewArray};
+    use arrow::datatypes::{DataType, Field};
+    use datafusion_common::config::ConfigOptions;
+    use datafusion_common::{Result, ScalarValue};
+    use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl};
 
-    use crate::regex::regexplike::regexp_like;
+    use crate::regex::regexplike::{RegexpLikeFunc, regexp_like};
+
+    fn invoke_regexp_like(args: Vec<ColumnarValue>) -> Result<ColumnarValue> {
+        let number_rows = args
+            .iter()
+            .find_map(|arg| match arg {
+                ColumnarValue::Array(array) => Some(array.len()),
+                _ => None,
+            })
+            .unwrap_or(1);
+        let arg_fields = args
+            .iter()
+            .enumerate()
+            .map(|(idx, arg)| {
+                Arc::new(Field::new(format!("arg_{idx}"), arg.data_type(), true))
+            })
+            .collect::<Vec<_>>();
+
+        RegexpLikeFunc::new().invoke_with_args(ScalarFunctionArgs {
+            args,
+            arg_fields,
+            number_rows,
+            return_field: Arc::new(Field::new("f", DataType::Boolean, true)),
+            config_options: Arc::new(ConfigOptions::default()),
+        })
+    }
 
     #[test]
     fn test_case_sensitive_regexp_like_utf8() {
@@ -496,6 +643,102 @@ mod tests {
 
         assert_eq!(
             re_err.strip_backtrace(),
+            "Error during planning: regexp_like() does not support the \"global\" option"
+        );
+    }
+
+    #[test]
+    fn test_regexp_like_scalar_invoke() {
+        let args = vec![
+            ColumnarValue::Scalar(ScalarValue::Utf8(Some("foobarbequebaz".to_string()))),
+            ColumnarValue::Scalar(ScalarValue::Utf8(Some("(bar)(beque)".to_string()))),
+        ];
+        let result = invoke_regexp_like(args).unwrap();
+        match result {
+            ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))) => {}
+            other => panic!("Unexpected result {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_const_evaluation_budget() {
+        let function = RegexpLikeFunc::new();
+        let args = |pattern: &str, flags: Option<&str>| {
+            let mut args = vec![
+                ScalarValue::Utf8(Some("aaaaa".to_string())),
+                ScalarValue::Utf8(Some(pattern.to_string())),
+            ];
+            if let Some(flags) = flags {
+                args.push(ScalarValue::Utf8(Some(flags.to_string())));
+            }
+            args
+        };
+        let should_evaluate = |args: Vec<ScalarValue>| {
+            let args = args.iter().collect::<Vec<_>>();
+            function.should_evaluate_const(&args)
+        };
+
+        assert!(should_evaluate(args("^a+$", None)));
+        assert!(!should_evaluate(args("a{5}{5}{5}{5}{5}{5}", None)));
+        assert!(!should_evaluate(args("a{5}{5}{5}{5}{5}{5}", Some(""))));
+        assert!(!should_evaluate(args("a{5}{5}{5}{5}{5}{5}", Some("m"))));
+
+        let null_value = vec![
+            ScalarValue::Utf8(None),
+            ScalarValue::Utf8(Some("a{5}{5}{5}{5}{5}{5}{5}{5}".to_string())),
+        ];
+        assert!(should_evaluate(null_value));
+
+        // Unsupported flags and syntax errors retain their existing error paths.
+        assert!(should_evaluate(args("^a+$", Some("g"))));
+        assert!(should_evaluate(args("[", None)));
+    }
+
+    #[test]
+    fn test_regexp_like_array_scalar_invoke() {
+        let values = Arc::new(StringArray::from(vec!["abc", "xyz"]));
+        let args = vec![
+            ColumnarValue::Array(values),
+            ColumnarValue::Scalar(ScalarValue::Utf8(Some("^(a)".to_string()))),
+        ];
+        let result = invoke_regexp_like(args).unwrap();
+        let mut expected_builder = BooleanBuilder::new();
+        expected_builder.append_value(true);
+        expected_builder.append_value(false);
+        let expected = expected_builder.finish();
+        match result {
+            ColumnarValue::Array(array) => {
+                assert_eq!(array.as_ref(), &expected);
+            }
+            other => panic!("Unexpected result {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_regexp_like_scalar_flags_with_global() {
+        let args = vec![
+            ColumnarValue::Scalar(ScalarValue::Utf8(Some("abc".to_string()))),
+            ColumnarValue::Scalar(ScalarValue::Utf8(Some("^(a)".to_string()))),
+            ColumnarValue::Scalar(ScalarValue::Utf8(Some("ig".to_string()))),
+        ];
+        let err = invoke_regexp_like(args).expect_err("global flag should be rejected");
+        assert_eq!(
+            err.strip_backtrace(),
+            "Error during planning: regexp_like() does not support the \"global\" option"
+        );
+    }
+
+    #[test]
+    fn test_regexp_like_array_scalar_flags_with_global() {
+        let values = Arc::new(StringArray::from(vec!["abc", "xyz"]));
+        let args = vec![
+            ColumnarValue::Array(values),
+            ColumnarValue::Scalar(ScalarValue::Utf8(Some("^(a)".to_string()))),
+            ColumnarValue::Scalar(ScalarValue::Utf8(Some("ig".to_string()))),
+        ];
+        let err = invoke_regexp_like(args).expect_err("global flag should be rejected");
+        assert_eq!(
+            err.strip_backtrace(),
             "Error during planning: regexp_like() does not support the \"global\" option"
         );
     }

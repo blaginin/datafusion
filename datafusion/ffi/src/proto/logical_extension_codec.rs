@@ -1,25 +1,11 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::any::Any;
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use abi_stable::StableAbi;
-use abi_stable::std_types::{RResult, RSlice, RStr, RVec};
 use arrow::datatypes::SchemaRef;
 use datafusion_catalog::TableProvider;
 use datafusion_common::error::Result;
@@ -33,6 +19,10 @@ use datafusion_expr::{
 use datafusion_proto::logical_plan::{
     DefaultLogicalExtensionCodec, LogicalExtensionCodec,
 };
+
+use stabby::slice::Slice as SSlice;
+use stabby::str::Str as SStr;
+use stabby::vec::Vec as SVec;
 use tokio::runtime::Handle;
 
 use crate::arrow_wrappers::WrappedSchema;
@@ -41,62 +31,62 @@ use crate::table_provider::FFI_TableProvider;
 use crate::udaf::FFI_AggregateUDF;
 use crate::udf::FFI_ScalarUDF;
 use crate::udwf::FFI_WindowUDF;
-use crate::util::FFIResult;
-use crate::{df_result, rresult_return};
+use crate::util::FFI_Result;
+use crate::{df_result, sresult_return};
 
 /// A stable struct for sharing [`LogicalExtensionCodec`] across FFI boundaries.
 #[repr(C)]
-#[derive(Debug, StableAbi)]
+#[derive(Debug)]
 pub struct FFI_LogicalExtensionCodec {
     /// Decode bytes into a table provider.
     try_decode_table_provider: unsafe extern "C" fn(
         &Self,
-        buf: RSlice<u8>,
-        table_ref: RStr,
+        buf: SSlice<u8>,
+        table_ref: SStr,
         schema: WrappedSchema,
-    ) -> FFIResult<FFI_TableProvider>,
+    ) -> FFI_Result<FFI_TableProvider>,
 
     /// Encode a table provider into bytes.
     try_encode_table_provider: unsafe extern "C" fn(
         &Self,
-        table_ref: RStr,
+        table_ref: SStr,
         node: FFI_TableProvider,
-    ) -> FFIResult<RVec<u8>>,
+    ) -> FFI_Result<SVec<u8>>,
 
     /// Decode bytes into a user defined scalar function.
     try_decode_udf: unsafe extern "C" fn(
         &Self,
-        name: RStr,
-        buf: RSlice<u8>,
-    ) -> FFIResult<FFI_ScalarUDF>,
+        name: SStr,
+        buf: SSlice<u8>,
+    ) -> FFI_Result<FFI_ScalarUDF>,
 
     /// Encode a user defined scalar function into bytes.
     try_encode_udf:
-        unsafe extern "C" fn(&Self, node: FFI_ScalarUDF) -> FFIResult<RVec<u8>>,
+        unsafe extern "C" fn(&Self, node: FFI_ScalarUDF) -> FFI_Result<SVec<u8>>,
 
     /// Decode bytes into a user defined aggregate function.
     try_decode_udaf: unsafe extern "C" fn(
         &Self,
-        name: RStr,
-        buf: RSlice<u8>,
-    ) -> FFIResult<FFI_AggregateUDF>,
+        name: SStr,
+        buf: SSlice<u8>,
+    ) -> FFI_Result<FFI_AggregateUDF>,
 
     /// Encode a user defined aggregate function into bytes.
     try_encode_udaf:
-        unsafe extern "C" fn(&Self, node: FFI_AggregateUDF) -> FFIResult<RVec<u8>>,
+        unsafe extern "C" fn(&Self, node: FFI_AggregateUDF) -> FFI_Result<SVec<u8>>,
 
     /// Decode bytes into a user defined window function.
     try_decode_udwf: unsafe extern "C" fn(
         &Self,
-        name: RStr,
-        buf: RSlice<u8>,
-    ) -> FFIResult<FFI_WindowUDF>,
+        name: SStr,
+        buf: SSlice<u8>,
+    ) -> FFI_Result<FFI_WindowUDF>,
 
     /// Encode a user defined window function into bytes.
     try_encode_udwf:
-        unsafe extern "C" fn(&Self, node: FFI_WindowUDF) -> FFIResult<RVec<u8>>,
+        unsafe extern "C" fn(&Self, node: FFI_WindowUDF) -> FFI_Result<SVec<u8>>,
 
-    pub task_ctx_provider: FFI_TaskContextProvider,
+    pub(crate) task_ctx_provider: FFI_TaskContextProvider,
 
     /// Used to create a clone on the provider of the execution plan. This should
     /// only need to be called by the receiver of the plan.
@@ -131,9 +121,9 @@ impl FFI_LogicalExtensionCodec {
         unsafe { &(*private_data).codec }
     }
 
-    fn runtime(&self) -> &Option<Handle> {
+    fn runtime(&self) -> Option<&Handle> {
         let private_data = self.private_data as *const LogicalExtensionCodecPrivateData;
-        unsafe { &(*private_data).runtime }
+        unsafe { (*private_data).runtime.as_ref() }
     }
 
     fn task_ctx(&self) -> Result<Arc<TaskContext>> {
@@ -143,24 +133,24 @@ impl FFI_LogicalExtensionCodec {
 
 unsafe extern "C" fn try_decode_table_provider_fn_wrapper(
     codec: &FFI_LogicalExtensionCodec,
-    buf: RSlice<u8>,
-    table_ref: RStr,
+    buf: SSlice<u8>,
+    table_ref: SStr,
     schema: WrappedSchema,
-) -> FFIResult<FFI_TableProvider> {
-    let ctx = rresult_return!(codec.task_ctx());
-    let runtime = codec.runtime().clone();
+) -> FFI_Result<FFI_TableProvider> {
+    let ctx = sresult_return!(codec.task_ctx());
+    let runtime = codec.runtime().cloned();
     let codec_inner = codec.inner();
     let table_ref = TableReference::from(table_ref.as_str());
     let schema: SchemaRef = schema.into();
 
-    let table_provider = rresult_return!(codec_inner.try_decode_table_provider(
+    let table_provider = sresult_return!(codec_inner.try_decode_table_provider(
         buf.as_ref(),
         &table_ref,
         schema,
         ctx.as_ref()
     ));
 
-    RResult::ROk(FFI_TableProvider::new_with_ffi_codec(
+    FFI_Result::Ok(FFI_TableProvider::new_with_ffi_codec(
         table_provider,
         true,
         runtime,
@@ -170,106 +160,109 @@ unsafe extern "C" fn try_decode_table_provider_fn_wrapper(
 
 unsafe extern "C" fn try_encode_table_provider_fn_wrapper(
     codec: &FFI_LogicalExtensionCodec,
-    table_ref: RStr,
+    table_ref: SStr,
     node: FFI_TableProvider,
-) -> FFIResult<RVec<u8>> {
+) -> FFI_Result<SVec<u8>> {
     let table_ref = TableReference::from(table_ref.as_str());
     let table_provider: Arc<dyn TableProvider> = (&node).into();
     let codec = codec.inner();
 
     let mut bytes = Vec::new();
-    rresult_return!(codec.try_encode_table_provider(
+    sresult_return!(codec.try_encode_table_provider(
         &table_ref,
         table_provider,
         &mut bytes
     ));
 
-    RResult::ROk(bytes.into())
+    FFI_Result::Ok(bytes.into_iter().collect())
 }
 
 unsafe extern "C" fn try_decode_udf_fn_wrapper(
     codec: &FFI_LogicalExtensionCodec,
-    name: RStr,
-    buf: RSlice<u8>,
-) -> FFIResult<FFI_ScalarUDF> {
+    name: SStr,
+    buf: SSlice<u8>,
+) -> FFI_Result<FFI_ScalarUDF> {
     let codec = codec.inner();
 
-    let udf = rresult_return!(codec.try_decode_udf(name.as_str(), buf.as_ref()));
+    let udf = sresult_return!(codec.try_decode_udf(name.as_str(), buf.as_ref()));
     let udf = FFI_ScalarUDF::from(udf);
 
-    RResult::ROk(udf)
+    FFI_Result::Ok(udf)
 }
 
 unsafe extern "C" fn try_encode_udf_fn_wrapper(
     codec: &FFI_LogicalExtensionCodec,
     node: FFI_ScalarUDF,
-) -> FFIResult<RVec<u8>> {
+) -> FFI_Result<SVec<u8>> {
     let codec = codec.inner();
     let node: Arc<dyn ScalarUDFImpl> = (&node).into();
     let node = ScalarUDF::new_from_shared_impl(node);
 
     let mut bytes = Vec::new();
-    rresult_return!(codec.try_encode_udf(&node, &mut bytes));
+    sresult_return!(codec.try_encode_udf(&node, &mut bytes));
 
-    RResult::ROk(bytes.into())
+    FFI_Result::Ok(bytes.into_iter().collect())
 }
 
 unsafe extern "C" fn try_decode_udaf_fn_wrapper(
     codec: &FFI_LogicalExtensionCodec,
-    name: RStr,
-    buf: RSlice<u8>,
-) -> FFIResult<FFI_AggregateUDF> {
+    name: SStr,
+    buf: SSlice<u8>,
+) -> FFI_Result<FFI_AggregateUDF> {
     let codec_inner = codec.inner();
-    let udaf = rresult_return!(codec_inner.try_decode_udaf(name.into(), buf.as_ref()));
+    let udaf = sresult_return!(codec_inner.try_decode_udaf(name.into(), buf.as_ref()));
     let udaf = FFI_AggregateUDF::from(udaf);
 
-    RResult::ROk(udaf)
+    FFI_Result::Ok(udaf)
 }
 
 unsafe extern "C" fn try_encode_udaf_fn_wrapper(
     codec: &FFI_LogicalExtensionCodec,
     node: FFI_AggregateUDF,
-) -> FFIResult<RVec<u8>> {
+) -> FFI_Result<SVec<u8>> {
     let codec = codec.inner();
     let udaf: Arc<dyn AggregateUDFImpl> = (&node).into();
     let udaf = AggregateUDF::new_from_shared_impl(udaf);
 
     let mut bytes = Vec::new();
-    rresult_return!(codec.try_encode_udaf(&udaf, &mut bytes));
+    sresult_return!(codec.try_encode_udaf(&udaf, &mut bytes));
 
-    RResult::ROk(bytes.into())
+    FFI_Result::Ok(bytes.into_iter().collect())
 }
 
 unsafe extern "C" fn try_decode_udwf_fn_wrapper(
     codec: &FFI_LogicalExtensionCodec,
-    name: RStr,
-    buf: RSlice<u8>,
-) -> FFIResult<FFI_WindowUDF> {
+    name: SStr,
+    buf: SSlice<u8>,
+) -> FFI_Result<FFI_WindowUDF> {
     let codec = codec.inner();
-    let udwf = rresult_return!(codec.try_decode_udwf(name.into(), buf.as_ref()));
+    let udwf = sresult_return!(codec.try_decode_udwf(name.into(), buf.as_ref()));
     let udwf = FFI_WindowUDF::from(udwf);
 
-    RResult::ROk(udwf)
+    FFI_Result::Ok(udwf)
 }
 
 unsafe extern "C" fn try_encode_udwf_fn_wrapper(
     codec: &FFI_LogicalExtensionCodec,
     node: FFI_WindowUDF,
-) -> FFIResult<RVec<u8>> {
+) -> FFI_Result<SVec<u8>> {
     let codec = codec.inner();
     let udwf: Arc<dyn WindowUDFImpl> = (&node).into();
     let udwf = WindowUDF::new_from_shared_impl(udwf);
 
     let mut bytes = Vec::new();
-    rresult_return!(codec.try_encode_udwf(&udwf, &mut bytes));
+    sresult_return!(codec.try_encode_udwf(&udwf, &mut bytes));
 
-    RResult::ROk(bytes.into())
+    FFI_Result::Ok(bytes.into_iter().collect())
 }
 
 unsafe extern "C" fn release_fn_wrapper(provider: &mut FFI_LogicalExtensionCodec) {
     unsafe {
-        let private_data =
-            Box::from_raw(provider.private_data as *mut LogicalExtensionCodecPrivateData);
+        let private_data = Box::from_raw(
+            provider
+                .private_data
+                .cast::<LogicalExtensionCodecPrivateData>(),
+        );
         drop(private_data);
     }
 }
@@ -278,7 +271,7 @@ unsafe extern "C" fn clone_fn_wrapper(
     codec: &FFI_LogicalExtensionCodec,
 ) -> FFI_LogicalExtensionCodec {
     let old_codec = Arc::clone(codec.inner());
-    let runtime = codec.runtime().clone();
+    let runtime = codec.runtime().cloned();
 
     FFI_LogicalExtensionCodec::new(old_codec, runtime, codec.task_ctx_provider.clone())
 }
@@ -291,11 +284,28 @@ impl Drop for FFI_LogicalExtensionCodec {
 
 impl FFI_LogicalExtensionCodec {
     /// Creates a new [`FFI_LogicalExtensionCodec`].
+    ///
+    /// If `codec` is already foreign, this re-exports its original FFI handle
+    /// rather than adding another wrapper layer. The handle still adopts the
+    /// `task_ctx_provider` supplied here, so it is never silently discarded and
+    /// an imported codec can be rebound to a different session.
+    ///
+    /// `runtime` is only honored when a new wrapper is created. An
+    /// already-foreign handle keeps the runtime of the library that owns it,
+    /// because that value lives in private data this side cannot reach.
     pub fn new(
-        codec: Arc<dyn LogicalExtensionCodec + Send>,
+        codec: Arc<dyn LogicalExtensionCodec>,
         runtime: Option<Handle>,
         task_ctx_provider: impl Into<FFI_TaskContextProvider>,
     ) -> Self {
+        if let Some(codec) = (Arc::clone(&codec) as Arc<dyn Any>)
+            .downcast_ref::<ForeignLogicalExtensionCodec>()
+        {
+            let mut codec = codec.0.clone();
+            codec.task_ctx_provider = task_ctx_provider.into();
+            return codec;
+        }
+
         let task_ctx_provider = task_ctx_provider.into();
         let private_data = Box::new(LogicalExtensionCodecPrivateData { codec, runtime });
 
@@ -313,7 +323,7 @@ impl FFI_LogicalExtensionCodec {
             clone: clone_fn_wrapper,
             release: release_fn_wrapper,
             version: crate::version,
-            private_data: Box::into_raw(private_data) as *mut c_void,
+            private_data: Box::into_raw(private_data).cast::<c_void>(),
             library_marker_id: crate::get_library_marker_id,
         }
     }
@@ -498,7 +508,9 @@ mod tests {
     use datafusion_proto::logical_plan::LogicalExtensionCodec;
     use datafusion_proto::physical_plan::PhysicalExtensionCodec;
 
-    use crate::proto::logical_extension_codec::FFI_LogicalExtensionCodec;
+    use crate::proto::logical_extension_codec::{
+        FFI_LogicalExtensionCodec, ForeignLogicalExtensionCodec,
+    };
     use crate::proto::physical_extension_codec::tests::TestExtensionCodec;
 
     fn create_test_table() -> MemTable {
@@ -555,9 +567,9 @@ mod tests {
         ) -> Result<()> {
             buf.push(Self::MAGIC_NUMBER);
 
-            if !node.as_any().is::<MemTable>() {
+            if !node.is::<MemTable>() {
                 return exec_err!("TestExtensionCodec only expects MemTable");
-            };
+            }
 
             if node.schema() != create_test_table().schema() {
                 return exec_err!("Unexpected schema for encoding.");
@@ -630,7 +642,7 @@ mod tests {
             ctx.task_ctx().as_ref(),
         )?;
 
-        assert!(returned_table.as_any().is::<MemTable>());
+        assert!(returned_table.is::<MemTable>());
 
         Ok(())
     }
@@ -651,7 +663,7 @@ mod tests {
 
         let returned_udf = foreign_codec.try_decode_udf(udf.name(), &bytes)?;
 
-        assert!(returned_udf.inner().as_any().is::<AbsFunc>());
+        assert!(returned_udf.inner().is::<AbsFunc>());
 
         Ok(())
     }
@@ -672,7 +684,7 @@ mod tests {
 
         let returned_udf = foreign_codec.try_decode_udaf(udf.name(), &bytes)?;
 
-        assert!(returned_udf.inner().as_any().is::<Sum>());
+        assert!(returned_udf.inner().is::<Sum>());
 
         Ok(())
     }
@@ -696,21 +708,19 @@ mod tests {
 
         let returned_udf = foreign_codec.try_decode_udwf(udf.name(), &bytes)?;
 
-        assert!(returned_udf.inner().as_any().is::<Rank>());
+        assert!(returned_udf.inner().is::<Rank>());
 
         Ok(())
     }
 
     #[test]
     fn ffi_logical_extension_codec_local_bypass() {
-        let codec =
-            Arc::new(TestExtensionCodec {}) as Arc<dyn LogicalExtensionCodec + Send>;
+        let codec = Arc::new(TestExtensionCodec {}) as Arc<dyn LogicalExtensionCodec>;
         let (_ctx, task_ctx_provider) = crate::util::tests::test_session_and_ctx();
 
         let mut ffi_codec =
             FFI_LogicalExtensionCodec::new(Arc::clone(&codec), None, task_ctx_provider);
 
-        let codec = codec as Arc<dyn LogicalExtensionCodec>;
         // Verify local libraries can be downcast to their original
         let foreign_codec: Arc<dyn LogicalExtensionCodec> = (&ffi_codec).into();
         assert!(arc_ptr_eq(&foreign_codec, &codec));
@@ -719,5 +729,62 @@ mod tests {
         ffi_codec.library_marker_id = crate::mock_foreign_marker_id;
         let foreign_codec: Arc<dyn LogicalExtensionCodec> = (&ffi_codec).into();
         assert!(!arc_ptr_eq(&foreign_codec, &codec));
+    }
+
+    /// Importing a codec and re-wrapping it with a different task context
+    /// provider must rebind the handle. See
+    /// <https://github.com/apache/datafusion/issues/24722>.
+    #[test]
+    fn ffi_logical_extension_codec_rebind_adopts_task_ctx_provider() {
+        let (_ctx_a, provider_a) = crate::util::tests::test_session_and_ctx();
+        let (ctx_b, provider_b) = crate::util::tests::test_session_and_ctx();
+
+        let mut ffi_codec = FFI_LogicalExtensionCodec::new(
+            Arc::new(TestExtensionCodec {}) as Arc<dyn LogicalExtensionCodec>,
+            None,
+            provider_a,
+        );
+        ffi_codec.library_marker_id = crate::mock_foreign_marker_id;
+
+        let imported: Arc<dyn LogicalExtensionCodec> = (&ffi_codec).into();
+        assert!(
+            (Arc::clone(&imported) as Arc<dyn std::any::Any>)
+                .downcast_ref::<ForeignLogicalExtensionCodec>()
+                .is_some()
+        );
+
+        let rebound = FFI_LogicalExtensionCodec::new(imported, None, provider_b);
+
+        let task_ctx: Arc<TaskContext> = (&rebound.task_ctx_provider)
+            .try_into()
+            .expect("rebound codec resolves");
+        assert_eq!(task_ctx.session_id(), ctx_b.task_ctx().session_id());
+    }
+
+    /// Because the provider is held as a `Weak`, a codec that cannot be rebound
+    /// forces callers to keep the original session alive. Once rebinding works,
+    /// dropping it must not invalidate the handle.
+    #[test]
+    fn ffi_logical_extension_codec_rebind_releases_original_session() {
+        let (ctx_b, provider_b) = crate::util::tests::test_session_and_ctx();
+
+        let rebound = {
+            let (ctx_a, provider_a) = crate::util::tests::test_session_and_ctx();
+            let mut ffi_codec = FFI_LogicalExtensionCodec::new(
+                Arc::new(TestExtensionCodec {}) as Arc<dyn LogicalExtensionCodec>,
+                None,
+                provider_a,
+            );
+            ffi_codec.library_marker_id = crate::mock_foreign_marker_id;
+            let imported: Arc<dyn LogicalExtensionCodec> = (&ffi_codec).into();
+            drop(ctx_a);
+
+            FFI_LogicalExtensionCodec::new(imported, None, provider_b)
+        };
+
+        let task_ctx: Arc<TaskContext> = (&rebound.task_ctx_provider)
+            .try_into()
+            .expect("rebound codec must not depend on the original session");
+        assert_eq!(task_ctx.session_id(), ctx_b.task_ctx().session_id());
     }
 }

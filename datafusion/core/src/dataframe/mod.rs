@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! [`DataFrame`] API for building and executing query plans.
 
@@ -41,7 +28,6 @@ use crate::physical_plan::{
     execute_stream, execute_stream_partitioned,
 };
 use crate::prelude::SessionContext;
-use std::any::Any;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -49,28 +35,32 @@ use std::sync::Arc;
 use arrow::array::{Array, ArrayRef, Int64Array, StringArray};
 use arrow::compute::{cast, concat};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::util::display::{ArrayFormatter, FormatOptions};
 use arrow_schema::FieldRef;
 use datafusion_common::config::{CsvOptions, JsonOptions};
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{
     Column, DFSchema, DataFusionError, ParamValues, ScalarValue, SchemaError,
     TableReference, UnnestOptions, exec_err, internal_datafusion_err, not_impl_err,
     plan_datafusion_err, plan_err, unqualified_field_not_found,
 };
+use datafusion_expr::expr_rewriter::{normalize_col, normalize_cols};
 use datafusion_expr::select_expr::SelectExpr;
+use datafusion_expr::utils::{columnize_expr, find_aggregate_exprs};
 use datafusion_expr::{
-    ExplainOption, SortExpr, TableProviderFilterPushDown, UNNAMED_TABLE, case,
-    dml::InsertOp,
-    expr::{Alias, ScalarFunction},
-    is_null, lit,
-    utils::COUNT_STAR_EXPANSION,
+    ExplainOption, ScalarUDF, SortExpr, TableProviderFilterPushDown, UNNAMED_TABLE, case,
+    dml::InsertOp, is_null, lit, utils::COUNT_STAR_EXPANSION,
 };
 use datafusion_functions::core::coalesce;
+use datafusion_functions::math::nanvl;
 use datafusion_functions_aggregate::expr_fn::{
     avg, count, max, median, min, stddev, sum,
 };
 
 use async_trait::async_trait;
 use datafusion_catalog::Session;
+use datafusion_expr::extension_types::DFArrayFormatterFactory;
+use futures::future::BoxFuture;
 
 /// Contains options that control how data is
 /// written out from a DataFrame
@@ -187,7 +177,7 @@ impl Default for DataFrameWriteOptions {
 /// # use datafusion::prelude::*;
 /// # use datafusion::error::Result;
 /// # use datafusion::functions_aggregate::expr_fn::min;
-/// # use datafusion::arrow::array::{Int32Array, RecordBatch, StringArray};
+/// # use datafusion::arrow::array::{ArrayRef, Int32Array, RecordBatch, StringArray};
 /// # use datafusion::arrow::datatypes::{DataType, Field, Schema};
 /// # #[tokio::main]
 /// # async fn main() -> Result<()> {
@@ -223,6 +213,16 @@ impl Default for DataFrameWriteOptions {
 ///     "name" => ["foo", "bar", "baz"]
 ///  )?;
 /// df.show().await?;
+///
+/// // Create a new dataframe from Arrow arrays, in a new session
+/// let id: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
+/// let name: ArrayRef = Arc::new(StringArray::from(vec!["foo", "bar", "baz"]));
+/// let df = dataframe!()?.from_arrays([("id", id.clone()), ("name", name.clone())])?;
+/// df.show().await?;
+///
+/// // Create a new dataframe from Arrow arrays, in the same session as `ctx`
+/// let df = ctx.read_empty()?.from_arrays([("id", id), ("name", name)])?;
+/// df.show().await?;
 /// # Ok(())
 /// # }
 /// ```
@@ -247,6 +247,115 @@ pub struct DataFrame {
     // will require that work. Any operation that update the plan in any way
     // via anything other than a `project` call should set this to true.
     projection_requires_validation: bool,
+}
+
+/// True when select() should insert a global Aggregate before projecting.
+///
+/// Requires a pure aggregate list (no wildcards or input columns outside
+/// aggregate calls). Aggregates that already columnize onto plan (for
+/// example after [`DataFrame::aggregate`]) stay on the projection path.
+fn should_apply_global_aggregate(
+    expr_list: &[SelectExpr],
+    plan: &LogicalPlan,
+) -> Result<bool> {
+    let mut remaining_aggs = false;
+    for expr in expr_list {
+        match expr {
+            SelectExpr::Wildcard(_) | SelectExpr::QualifiedWildcard(_, _) => {
+                return Ok(false);
+            }
+            SelectExpr::Expression(expr) => {
+                if has_column_outside_aggregate(expr) {
+                    return Ok(false);
+                }
+                let columnized =
+                    columnize_expr(normalize_col(expr.clone(), plan)?, plan)?;
+                if !find_aggregate_exprs([&columnized]).is_empty() {
+                    remaining_aggs = true;
+                }
+            }
+        }
+    }
+    // False when every aggregate already columnizes onto plan.
+    Ok(remaining_aggs)
+}
+
+/// Alias each aggregate uniquely so the Aggregate schema has distinct names.
+///
+/// The aliases are internal: the projection built on top of the Aggregate
+/// re-aliases its outputs, so user-facing names are unaffected. Identical
+/// aggregates are already deduplicated by find_aggregate_exprs; the suffix
+/// loop only guards against distinct aggregates whose names collide.
+///
+/// Returns the aliased aggregates and a map from the normalized original
+/// expression to the output column.
+fn alias_aggregate_exprs(
+    exprs: Vec<Expr>,
+    plan: &LogicalPlan,
+) -> Result<(Vec<Expr>, HashMap<Expr, Expr>)> {
+    let exprs = normalize_cols(exprs, plan)?;
+    let mut used = HashSet::new();
+    // Arrow buffer memory accounting does not affect expression equality or hashing.
+    let mut rewrite_map = HashMap::new();
+    let mut aliased = Vec::with_capacity(exprs.len());
+    for expr in exprs {
+        if rewrite_map.contains_key(&expr) {
+            continue;
+        }
+        let base = expr.name_for_alias()?;
+        let mut name = base.clone();
+        let mut i = 1;
+        while !used.insert(name.clone()) {
+            name = format!("{base}_{i}");
+            i += 1;
+        }
+        rewrite_map.insert(expr.clone(), Expr::Column(Column::from_name(&name)));
+        aliased.push(expr.alias(name));
+    }
+    Ok((aliased, rewrite_map))
+}
+
+/// Replace aggregate subexpressions with columns produced by the Aggregate node.
+// Arrow buffer memory accounting does not affect expression equality or hashing.
+fn rewrite_select_aggs(
+    expr_list: Vec<SelectExpr>,
+    input: &LogicalPlan,
+    rewrite_map: &HashMap<Expr, Expr>,
+) -> Result<Vec<SelectExpr>> {
+    expr_list
+        .into_iter()
+        .map(|select_expr| match select_expr {
+            SelectExpr::Expression(expr) => {
+                let expr = normalize_col(expr, input)?;
+                let expr = expr
+                    .transform(|node| {
+                        Ok(match rewrite_map.get(&node) {
+                            Some(col) => Transformed::yes(col.clone()),
+                            None => Transformed::no(node),
+                        })
+                    })?
+                    .data;
+                Ok(SelectExpr::Expression(expr))
+            }
+            other => Ok(other),
+        })
+        .collect()
+}
+
+/// True if expr references an input column that is not inside an aggregate.
+fn has_column_outside_aggregate(expr: &Expr) -> bool {
+    let mut found = false;
+    let _ = expr.apply(|e| {
+        if matches!(e, Expr::AggregateFunction(_)) {
+            return Ok(TreeNodeRecursion::Jump);
+        }
+        if matches!(e, Expr::Column(_)) {
+            found = true;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    found
 }
 
 impl DataFrame {
@@ -294,8 +403,11 @@ impl DataFrame {
         self.session_state.create_logical_expr(sql, df_schema)
     }
 
-    /// Consume the DataFrame and produce a physical plan
-    pub async fn create_physical_plan(self) -> Result<Arc<dyn ExecutionPlan>> {
+    /// Create a physical plan from this DataFrame.
+    ///
+    /// The `DataFrame` remains accessible after this call, so you can inspect
+    /// the plan and still call [`DataFrame::collect`] or other execution methods.
+    pub async fn create_physical_plan(&self) -> Result<Arc<dyn ExecutionPlan>> {
         self.session_state.create_physical_plan(&self.plan).await
     }
 
@@ -377,15 +489,23 @@ impl DataFrame {
         self.select(expr_list)
     }
 
-    /// Project arbitrary expressions (like SQL SELECT expressions) into a new
-    /// `DataFrame`.
+    /// Project expressions into a new [`DataFrame`], like SQL SELECT.
     ///
-    /// The output `DataFrame` has one column for each element in `expr_list`.
+    /// The output has one column for each element in expr_list.
+    ///
+    /// A list of only aggregates is treated as a global aggregation
+    /// ([`Self::aggregate`] with no group columns). To group, use
+    /// [`Self::aggregate`]. Mixing aggregates with non-aggregated columns is
+    /// not treated as an implicit GROUP BY.
+    ///
+    /// Output names must be unique, as with any projection; duplicate names
+    /// are rejected rather than renamed.
     ///
     /// # Example
     /// ```
     /// # use datafusion::prelude::*;
     /// # use datafusion::error::Result;
+    /// # use datafusion::functions_aggregate::expr_fn::{count, sum};
     /// # use datafusion_common::assert_batches_sorted_eq;
     /// # #[tokio::main]
     /// # async fn main() -> Result<()> {
@@ -393,7 +513,9 @@ impl DataFrame {
     /// let df = ctx
     ///     .read_csv("tests/data/example.csv", CsvReadOptions::new())
     ///     .await?;
-    /// let df = df.select(vec![col("a"), col("b") * col("c")])?;
+    ///
+    /// // Per-row projection
+    /// let res = df.clone().select(vec![col("a"), col("b") * col("c")])?;
     /// let expected = vec![
     ///     "+---+-----------------------+",
     ///     "| a | ?table?.b * ?table?.c |",
@@ -401,7 +523,21 @@ impl DataFrame {
     ///     "| 1 | 6                     |",
     ///     "+---+-----------------------+",
     /// ];
-    /// # assert_batches_sorted_eq!(expected, &df.collect().await?);
+    /// # assert_batches_sorted_eq!(expected, &res.collect().await?);
+    ///
+    /// // Global aggregation (no GROUP BY) — same as aggregate(vec![], ...)
+    /// let res = df.select(vec![
+    ///     count(col("a")).alias("cnt"),
+    ///     sum(col("b")).alias("sum_b"),
+    /// ])?;
+    /// let expected = vec![
+    ///     "+-----+-------+",
+    ///     "| cnt | sum_b |",
+    ///     "+-----+-------+",
+    ///     "| 1   | 2     |",
+    ///     "+-----+-------+",
+    /// ];
+    /// # assert_batches_sorted_eq!(expected, &res.collect().await?);
     /// # Ok(())
     /// # }
     /// ```
@@ -409,21 +545,47 @@ impl DataFrame {
         self,
         expr_list: impl IntoIterator<Item = impl Into<SelectExpr>>,
     ) -> Result<DataFrame> {
-        let expr_list: Vec<SelectExpr> =
+        let mut expr_list: Vec<SelectExpr> =
             expr_list.into_iter().map(|e| e.into()).collect::<Vec<_>>();
 
-        let expressions = expr_list.iter().filter_map(|e| match e {
-            SelectExpr::Expression(expr) => Some(expr),
-            _ => None,
-        });
+        let expressions: Vec<&Expr> = expr_list
+            .iter()
+            .filter_map(|e| match e {
+                SelectExpr::Expression(expr) => Some(expr),
+                _ => None,
+            })
+            .collect();
 
-        let window_func_exprs = find_window_exprs(expressions);
-        let plan = if window_func_exprs.is_empty() {
-            self.plan
-        } else {
+        // 1. Windows (row-preserving)
+        let window_func_exprs = find_window_exprs(expressions.iter().copied());
+        let has_windows = !window_func_exprs.is_empty();
+        let mut plan = if has_windows {
             LogicalPlanBuilder::window_plan(self.plan, window_func_exprs)?
+        } else {
+            self.plan
         };
 
+        // 2. Global aggregate only (no GROUP BY). Mixed lists and
+        //    aggregate().select() reshapes stay on the projection path.
+        //    Aggregates get unique internal aliases here; the user-facing
+        //    output names are validated by project() below, like any
+        //    other projection.
+        let aggr_exprs = find_aggregate_exprs(expressions.iter().copied());
+        if !aggr_exprs.is_empty()
+            && !has_windows
+            && should_apply_global_aggregate(&expr_list, &plan)?
+        {
+            let input = plan;
+            let (aggr_with_alias, rewrite_map) =
+                alias_aggregate_exprs(aggr_exprs, &input)?;
+            plan = LogicalPlanBuilder::from(input.clone())
+                .aggregate(Vec::<Expr>::new(), aggr_with_alias)?
+                .build()?;
+            expr_list = rewrite_select_aggs(expr_list, &input, &rewrite_map)?;
+        }
+
+        // 3. Project — columnize_expr maps window/aggregate exprs to columns
+        //    and duplicate output names are rejected
         let project_plan = LogicalPlanBuilder::from(plan).project(expr_list)?.build()?;
 
         Ok(DataFrame {
@@ -512,7 +674,7 @@ impl DataFrame {
     /// # #[tokio::main]
     /// # async fn main() -> Result<()> {
     /// let ctx = SessionContext::new();
-    /// let df = ctx.read_json("tests/data/unnest.json", NdJsonReadOptions::default()).await?;
+    /// let df = ctx.read_json("tests/data/unnest.json", JsonReadOptions::default()).await?;
     /// // expand into multiple columns if it's json array, flatten field name if it's nested structure
     /// let df = df.unnest_columns(&["b","c","d"])?;
     /// let expected = vec![
@@ -976,8 +1138,13 @@ impl DataFrame {
 
     /// Return a new `DataFrame` that has statistics for a DataFrame.
     ///
-    /// Only summarizes numeric datatypes at the moment and returns nulls for
-    /// non numeric datatypes. The output format is modeled after pandas
+    /// The summary contains the `count`, `null_count`, `mean`, `std`, `min`,
+    /// `max`, and `median` of each column. `count` and `null_count` are
+    /// computed for every column; `min` and `max` for every column except
+    /// `Boolean`; and `mean`, `std`, and `median` only for numeric columns
+    /// (other columns report `null` for these). `min`/`max` of binary columns
+    /// (`Binary`, `LargeBinary`, `BinaryView`, `FixedSizeBinary`) are rendered
+    /// as lowercase hex. The output format is modeled after pandas
     ///
     /// # Example
     /// ```
@@ -1071,9 +1238,7 @@ impl DataFrame {
                 vec![],
                 original_schema_fields
                     .clone()
-                    .filter(|f| {
-                        !matches!(f.data_type(), DataType::Binary | DataType::Boolean)
-                    })
+                    .filter(|f| !matches!(f.data_type(), DataType::Boolean))
                     .map(|f| min(ident(f.name())).alias(f.name()))
                     .collect::<Vec<_>>(),
             ),
@@ -1082,9 +1247,7 @@ impl DataFrame {
                 vec![],
                 original_schema_fields
                     .clone()
-                    .filter(|f| {
-                        !matches!(f.data_type(), DataType::Binary | DataType::Boolean)
-                    })
+                    .filter(|f| !matches!(f.data_type(), DataType::Boolean))
                     .map(|f| max(ident(f.name())).alias(f.name()))
                     .collect::<Vec<_>>(),
             ),
@@ -1103,8 +1266,9 @@ impl DataFrame {
         let mut array_ref_vec: Vec<ArrayRef> = vec![Arc::new(StringArray::from(
             supported_describe_functions.clone(),
         ))];
+        let mut array_datas = Vec::with_capacity(describe_record_batch.len());
         for field in original_schema_fields {
-            let mut array_datas = vec![];
+            array_datas.clear();
             for result in describe_record_batch.iter() {
                 let array_ref = match result {
                     Ok(df) => {
@@ -1123,6 +1287,22 @@ impl DataFrame {
                                     Arc::new(StringArray::from(vec!["null"]))
                                 } else if field.data_type().is_numeric() {
                                     cast(column, &DataType::Float64)?
+                                } else if field.data_type().is_binary() {
+                                    let formatter = ArrayFormatter::try_new(
+                                        column.as_ref(),
+                                        &FormatOptions::default(),
+                                    )?;
+                                    let values: Vec<Option<String>> = (0..column.len())
+                                        .map(|i| {
+                                            if column.is_null(i) {
+                                                None
+                                            } else {
+                                                let value = formatter.value(i);
+                                                Some(value.to_string())
+                                            }
+                                        })
+                                        .collect();
+                                    Arc::new(StringArray::from(values))
                                 } else {
                                     cast(column, &DataType::Utf8)?
                                 }
@@ -1130,7 +1310,8 @@ impl DataFrame {
                             _ => Arc::new(StringArray::from(vec!["null"])),
                         }
                     }
-                    //Handling error when only boolean/binary column, and in other cases
+                    // Handles the case where all columns were filtered out
+                    // (e.g. only boolean columns for mean/std/min/max/median)
                     Err(err)
                         if err.to_string().contains(
                             "Error during planning: \
@@ -1215,6 +1396,43 @@ impl DataFrame {
     ///     "+---+---+---+",
     /// ];
     /// # assert_batches_sorted_eq!(expected, &df.collect().await?);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Output order
+    ///
+    /// The rows of the returned `DataFrame` are in this order, but operations
+    /// applied to it afterwards, such as [`select`](Self::select) or
+    /// [`filter`](Self::filter), may run on several partitions in parallel and
+    /// return the rows in a different order. When the result must be ordered,
+    /// call `sort` last. The optimizer removes an earlier sort that a later
+    /// sort makes unnecessary, so sorting again at the end does not sort the
+    /// data twice.
+    ///
+    /// ```
+    /// # use datafusion::prelude::*;
+    /// # use datafusion::error::Result;
+    /// # use datafusion_common::assert_batches_eq;
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<()> {
+    /// let ctx = SessionContext::new();
+    /// let df = ctx
+    ///     .read_csv("tests/data/example_long.csv", CsvReadOptions::new())
+    ///     .await?;
+    /// let df = df
+    ///     .select(vec![col("a"), (col("a") + lit(1)).alias("a_plus_one")])?
+    ///     .sort(vec![col("a").sort(false, true)])?;
+    /// let expected = vec![
+    ///     "+---+------------+",
+    ///     "| a | a_plus_one |",
+    ///     "+---+------------+",
+    ///     "| 7 | 8          |",
+    ///     "| 4 | 5          |",
+    ///     "| 1 | 2          |",
+    ///     "+---+------------+",
+    /// ];
+    /// assert_batches_eq!(expected, &df.collect().await?);
     /// # Ok(())
     /// # }
     /// ```
@@ -1351,6 +1569,107 @@ impl DataFrame {
     ) -> Result<DataFrame> {
         let plan = LogicalPlanBuilder::from(self.plan)
             .join_on(right.plan, join_type, on_exprs)?
+            .build()?;
+        Ok(DataFrame {
+            session_state: self.session_state,
+            plan,
+            projection_requires_validation: true,
+        })
+    }
+
+    /// Join this `DataFrame` to the closest eligible row in `right`.
+    ///
+    /// Every left row is emitted exactly once, with `NULL` values for the right
+    /// columns when no eligible row exists. `NULL` ordered values and equality
+    /// keys never match. When present, `on` must contain equality comparisons
+    /// combined with `AND`. `match_condition` must be a single `<`, `<=`, `>`,
+    /// or `>=` comparison whose left and right operands reference this
+    /// `DataFrame` and `right`, respectively.
+    ///
+    /// # Example
+    /// ```
+    /// # use datafusion::arrow::array::record_batch;
+    /// # use datafusion::error::Result;
+    /// # use datafusion::prelude::*;
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<()> {
+    /// # let ctx = SessionContext::new();
+    /// # let trades = ctx.read_batch(record_batch!(
+    /// #     ("symbol", Utf8, ["A"]),
+    /// #     ("ts", Int64, [4])
+    /// # )?)?.alias("trades")?;
+    /// # let prices = ctx.read_batch(record_batch!(
+    /// #     ("symbol", Utf8, ["A"]),
+    /// #     ("ts", Int64, [2]),
+    /// #     ("price", Int32, [20])
+    /// # )?)?.alias("prices")?;
+    /// // For each trade, find the latest price at or before its timestamp.
+    /// let joined = trades.join_asof(
+    ///     prices,
+    ///     Some(col("trades.symbol").eq(col("prices.symbol"))),
+    ///     col("trades.ts").gt_eq(col("prices.ts")),
+    /// )?;
+    /// # let _ = joined;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn join_asof(
+        self,
+        right: DataFrame,
+        on: Option<Expr>,
+        match_condition: Expr,
+    ) -> Result<DataFrame> {
+        let plan = LogicalPlanBuilder::from(self.plan)
+            .asof_join_on(right.plan, on, match_condition)?
+            .build()?;
+        Ok(DataFrame {
+            session_state: self.session_state,
+            plan,
+            projection_requires_validation: true,
+        })
+    }
+
+    /// Join this `DataFrame` to the closest eligible row in `right` using
+    /// same-named equality keys.
+    ///
+    /// This has the same matching behavior as [`join_asof`](Self::join_asof),
+    /// but accepts columns that appear under the same name on both inputs.
+    ///
+    /// # Example
+    /// ```
+    /// # use datafusion::arrow::array::record_batch;
+    /// # use datafusion::error::Result;
+    /// # use datafusion::prelude::*;
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<()> {
+    /// # let ctx = SessionContext::new();
+    /// # let trades = ctx.read_batch(record_batch!(
+    /// #     ("symbol", Utf8, ["A"]),
+    /// #     ("ts", Int64, [4])
+    /// # )?)?.alias("trades")?;
+    /// # let prices = ctx.read_batch(record_batch!(
+    /// #     ("symbol", Utf8, ["A"]),
+    /// #     ("ts", Int64, [2]),
+    /// #     ("price", Int32, [20])
+    /// # )?)?.alias("prices")?;
+    /// // Same-named equality keys can be specified once.
+    /// let joined = trades.join_asof_using(
+    ///     prices,
+    ///     vec![Column::from_name("symbol")],
+    ///     col("trades.ts").gt_eq(col("prices.ts")),
+    /// )?;
+    /// # let _ = joined;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn join_asof_using(
+        self,
+        right: DataFrame,
+        using_keys: Vec<Column>,
+        match_condition: Expr,
+    ) -> Result<DataFrame> {
+        let plan = LogicalPlanBuilder::from(self.plan)
+            .asof_join_using(right.plan, using_keys, match_condition)?
             .build()?;
         Ok(DataFrame {
             session_state: self.session_state,
@@ -1514,7 +1833,12 @@ impl DataFrame {
     /// # }
     pub async fn to_string(self) -> Result<String> {
         let options = self.session_state.config().options().format.clone();
-        let arrow_options: arrow::util::display::FormatOptions = (&options).try_into()?;
+        let arrow_options: FormatOptions = (&options).try_into()?;
+
+        let registry = self.session_state.extension_type_registry();
+        let formatter_factory = DFArrayFormatterFactory::new(Arc::clone(registry));
+        let arrow_options =
+            arrow_options.with_formatter_factory(Some(&formatter_factory));
 
         let results = self.collect().await?;
         Ok(
@@ -2392,7 +2716,7 @@ impl DataFrame {
         } else {
             let context = SessionContext::new_with_state((*self.session_state).clone());
             // The schema is consistent with the output
-            let plan = self.clone().create_physical_plan().await?;
+            let plan = self.create_physical_plan().await?;
             let schema = plan.schema();
             let task_ctx = Arc::new(self.task_ctx());
             let partitions = collect_partitioned(plan, task_ctx).await?;
@@ -2414,7 +2738,7 @@ impl DataFrame {
     }
 
     /// Fill null values in specified columns with a given value
-    /// If no columns are specified (empty vector), applies to all columns
+    /// If no columns are specified (empty slice), applies to all columns
     /// Only fills if the value can be cast to the column's type
     ///
     /// # Arguments
@@ -2433,17 +2757,70 @@ impl DataFrame {
     ///     .read_csv("tests/data/example.csv", CsvReadOptions::new())
     ///     .await?;
     /// // Fill nulls in only columns "a" and "c":
-    /// let df = df.fill_null(ScalarValue::from(0), vec!["a".to_owned(), "c".to_owned()])?;
+    /// let df = df.fill_null(&ScalarValue::from(0), &["a", "c"])?;
     /// // Fill nulls across all columns:
-    /// let df = df.fill_null(ScalarValue::from(0), vec![])?;
+    /// let df = df.fill_null(&ScalarValue::from(0), &[])?;
     /// # Ok(())
     /// # }
     /// ```
-    #[expect(clippy::needless_pass_by_value)]
-    pub fn fill_null(
+    pub fn fill_null(&self, value: &ScalarValue, columns: &[&str]) -> Result<DataFrame> {
+        self.fill_columns(value, columns, &coalesce(), |_| true)
+    }
+
+    // Helper to find columns from names
+    fn find_columns(&self, names: &[impl AsRef<str>]) -> Result<Vec<FieldRef>> {
+        let schema = self.logical_plan().schema();
+        names
+            .iter()
+            .map(|name| {
+                let name = name.as_ref();
+                schema
+                    .field_with_name(None, name)
+                    .cloned()
+                    .map_err(|_| plan_datafusion_err!("Column '{}' not found", name))
+            })
+            .collect()
+    }
+
+    /// Fill NaN values in specified floating-point columns with a given value
+    /// If no columns are specified (empty slice), applies to all columns
+    /// Only floating-point columns are affected; other columns are left unchanged
+    /// Only fills if the value can be cast to the column's type
+    ///
+    /// # Arguments
+    /// * `value` - Value to fill NaNs with
+    /// * `columns` - List of column names to fill. If empty, fills all columns.
+    ///
+    /// # Example
+    /// ```
+    /// # use datafusion::prelude::*;
+    /// # use datafusion::error::Result;
+    /// # use datafusion_common::ScalarValue;
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<()> {
+    /// let ctx = SessionContext::new();
+    /// let df = ctx
+    ///     .read_csv("tests/data/example.csv", CsvReadOptions::new())
+    ///     .await?;
+    /// // Fill NaN in only columns "a" and "c":
+    /// let df = df.fill_nan(&ScalarValue::from(0.0), &["a", "c"])?;
+    /// // Fill NaN across all columns:
+    /// let df = df.fill_nan(&ScalarValue::from(0.0), &[])?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn fill_nan(&self, value: &ScalarValue, columns: &[&str]) -> Result<DataFrame> {
+        self.fill_columns(value, columns, &nanvl(), |field| {
+            field.data_type().is_floating()
+        })
+    }
+
+    fn fill_columns(
         &self,
-        value: ScalarValue,
-        columns: Vec<String>,
+        value: &ScalarValue,
+        columns: &[impl AsRef<str>],
+        func: &Arc<ScalarUDF>,
+        applies: impl Fn(&FieldRef) -> bool,
     ) -> Result<DataFrame> {
         let cols = if columns.is_empty() {
             self.logical_plan()
@@ -2453,51 +2830,30 @@ impl DataFrame {
                 .map(Arc::clone)
                 .collect()
         } else {
-            self.find_columns(&columns)?
+            self.find_columns(columns)?
         };
 
-        // Create projections for each column
         let projections = self
             .logical_plan()
             .schema()
-            .fields()
             .iter()
-            .map(|field| {
-                if cols.contains(field) {
+            .map(|(qualifier, field)| {
+                let column = Expr::Column(Column::from((qualifier, field)));
+                if cols.contains(field) && applies(field) {
                     // Try to cast fill value to column type. If the cast fails, fallback to the original column.
                     match value.clone().cast_to(field.data_type()) {
-                        Ok(fill_value) => Expr::Alias(Alias {
-                            expr: Box::new(Expr::ScalarFunction(ScalarFunction {
-                                func: coalesce(),
-                                args: vec![col(field.name()), lit(fill_value)],
-                            })),
-                            relation: None,
-                            name: field.name().to_string(),
-                            metadata: None,
-                        }),
-                        Err(_) => col(field.name()),
+                        Ok(fill_value) => {
+                            func.call(vec![column, lit(fill_value)]).alias(field.name())
+                        }
+                        Err(_) => column,
                     }
                 } else {
-                    col(field.name())
+                    column
                 }
             })
             .collect::<Vec<_>>();
 
         self.clone().select(projections)
-    }
-
-    // Helper to find columns from names
-    fn find_columns(&self, names: &[String]) -> Result<Vec<FieldRef>> {
-        let schema = self.logical_plan().schema();
-        names
-            .iter()
-            .map(|name| {
-                schema
-                    .field_with_name(None, name)
-                    .cloned()
-                    .map_err(|_| plan_datafusion_err!("Column '{}' not found", name))
-            })
-            .collect()
     }
 
     /// Find qualified columns for this dataframe from names
@@ -2542,92 +2898,176 @@ impl DataFrame {
             .collect()
     }
 
-    /// Helper for creating DataFrame.
+    /// Create a `DataFrame` from named Arrow arrays.
+    ///
+    /// # Deprecated
+    ///
+    /// Use [`Self::from_arrays`] on an existing `DataFrame` instead:
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use arrow::array::{ArrayRef, Int32Array};
+    /// use datafusion::prelude::*;
+    /// # use datafusion::error::Result;
+    /// # use datafusion_common::assert_batches_sorted_eq;
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<()> {
+    /// let id: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
+    /// // before: DataFrame::from_columns([("id", id)])?
+    ///
+    /// // after, in a new session
+    /// let df1 = dataframe!()?.from_arrays([("id", id.clone())])?;
+    ///
+    /// // after, in the session of an existing `ctx`
+    /// let ctx = SessionContext::new();
+    /// let df2 = ctx.read_empty()?.from_arrays([("id", id)])?;
+    /// let expected = vec![
+    ///     "+----+",
+    ///     "| id |",
+    ///     "+----+",
+    ///     "| 1  |",
+    ///     "| 2  |",
+    ///     "| 3  |",
+    ///     "+----+",
+    /// ];
+    /// # assert_batches_sorted_eq!(expected, &df1.collect().await?);
+    /// # assert_batches_sorted_eq!(expected, &df2.collect().await?);
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[deprecated(since = "56.0.0", note = "use `DataFrame::from_arrays` instead")]
+    pub fn from_columns<'a, I>(columns: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = (&'a str, ArrayRef)>,
+    {
+        SessionContext::new().read_empty()?.from_arrays(columns)
+    }
+
+    /// Create a new `DataFrame` from named Arrow arrays, in the same session
+    /// as this `DataFrame`.
+    ///
+    /// Each `(name, array)` pair becomes one column. A field is nullable only
+    /// when its array may contain nulls (see [`Array::is_nullable`]).
+    ///
+    /// Returns an error if `columns` is empty or the arrays have different
+    /// lengths.
+    ///
     /// # Example
     /// ```
-    /// use arrow::array::{ArrayRef, Int32Array, StringArray};
-    /// use datafusion::prelude::DataFrame;
-    /// use std::sync::Arc;
+    /// # use std::sync::Arc;
+    /// # use datafusion::prelude::*;
+    /// # use datafusion::error::Result;
+    /// # use datafusion::arrow::array::{ArrayRef, Int32Array, StringArray};
+    /// # use datafusion_common::assert_batches_sorted_eq;
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<()> {
     /// let id: ArrayRef = Arc::new(Int32Array::from(vec![1, 2, 3]));
     /// let name: ArrayRef = Arc::new(StringArray::from(vec!["foo", "bar", "baz"]));
-    /// let df = DataFrame::from_columns(vec![("id", id), ("name", name)]).unwrap();
-    /// // +----+------+,
-    /// // | id | name |,
-    /// // +----+------+,
-    /// // | 1  | foo  |,
-    /// // | 2  | bar  |,
-    /// // | 3  | baz  |,
-    /// // +----+------+,
+    ///
+    /// // in the session of an existing `ctx`
+    /// let ctx = SessionContext::new();
+    /// let empty = ctx.read_empty()?;
+    /// let df1 = empty.from_arrays([("id", id.clone()), ("name", name.clone())])?;
+    ///
+    /// // in a new session
+    /// let df2 = dataframe!()?.from_arrays([("id", id), ("name", name)])?;
+    /// let expected = vec![
+    ///     "+----+------+",
+    ///     "| id | name |",
+    ///     "+----+------+",
+    ///     "| 1  | foo  |",
+    ///     "| 2  | bar  |",
+    ///     "| 3  | baz  |",
+    ///     "+----+------+",
+    /// ];
+    /// # assert_batches_sorted_eq!(expected, &df1.collect().await?);
+    /// # assert_batches_sorted_eq!(expected, &df2.collect().await?);
+    /// # Ok(())
+    /// # }
     /// ```
-    pub fn from_columns(columns: Vec<(&str, ArrayRef)>) -> Result<Self> {
-        let fields = columns
-            .iter()
-            .map(|(name, array)| Field::new(*name, array.data_type().clone(), true))
-            .collect::<Vec<_>>();
-
-        let arrays = columns
+    pub fn from_arrays<'a, I>(&self, columns: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = (&'a str, ArrayRef)>,
+    {
+        let (fields, arrays): (Vec<_>, Vec<_>) = columns
             .into_iter()
-            .map(|(_, array)| array)
-            .collect::<Vec<_>>();
-
-        let schema = Arc::new(Schema::new(fields));
-        let batch = RecordBatch::try_new(schema, arrays)?;
-        let ctx = SessionContext::new();
-        let df = ctx.read_batch(batch)?;
-        Ok(df)
+            .map(|(name, array)| {
+                (
+                    Field::new(name, array.data_type().clone(), array.is_nullable()),
+                    array,
+                )
+            })
+            .unzip();
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)?;
+        let provider = MemTable::try_new(batch.schema(), vec![vec![batch]])?;
+        let plan = LogicalPlanBuilder::scan(
+            UNNAMED_TABLE,
+            provider_as_source(Arc::new(provider)),
+            None,
+        )?
+        .build()?;
+        Ok(DataFrame::new((*self.session_state).clone(), plan))
     }
 }
 
-/// Macro for creating DataFrame.
+/// Create a DataFrame from column names and values.
+///
+/// A column is nullable only when its values may contain nulls: `"a" => [1, 2]`
+/// gives a non-nullable column, `"b" => [Some(1), None]` a nullable one. See
+/// [`DataFrame::from_arrays`] for the exact rule.
+///
 /// # Example
+///
 /// ```
 /// use datafusion::prelude::dataframe;
 /// # use datafusion::error::Result;
+/// # use datafusion_common::assert_batches_sorted_eq;
 /// # #[tokio::main]
 /// # async fn main() -> Result<()> {
 /// let df = dataframe!(
-///    "id" => [1, 2, 3],
-///    "name" => ["foo", "bar", "baz"]
-///  )?;
-/// df.show().await?;
-/// // +----+------+,
-/// // | id | name |,
-/// // +----+------+,
-/// // | 1  | foo  |,
-/// // | 2  | bar  |,
-/// // | 3  | baz  |,
-/// // +----+------+,
-/// let df_empty = dataframe!()?; // empty DataFrame
-/// assert_eq!(df_empty.schema().fields().len(), 0);
-/// assert_eq!(df_empty.count().await?, 0);
+///     "id" => [1, 2, 3],
+///     "name" => ["foo", "bar", "baz"]
+/// )?;
+/// let expected = vec![
+///     "+----+------+",
+///     "| id | name |",
+///     "+----+------+",
+///     "| 1  | foo  |",
+///     "| 2  | bar  |",
+///     "| 3  | baz  |",
+///     "+----+------+",
+/// ];
+/// # assert_batches_sorted_eq!(expected, &df.collect().await?);
+/// # let df_empty = dataframe!()?;
+/// # assert_eq!(df_empty.schema().fields().len(), 0);
+/// # assert_eq!(df_empty.count().await?, 0);
 /// # Ok(())
 /// # }
 /// ```
 #[macro_export]
 macro_rules! dataframe {
     () => {{
-        use std::sync::Arc;
-
-        use datafusion::prelude::SessionContext;
-        use datafusion::arrow::array::RecordBatch;
-        use datafusion::arrow::datatypes::Schema;
-
-        let ctx = SessionContext::new();
-        let batch = RecordBatch::new_empty(Arc::new(Schema::empty()));
-        ctx.read_batch(batch)
+        // An empty DataFrame: no columns and no rows
+        let batch = $crate::arrow::array::RecordBatch::new_empty(
+            ::std::sync::Arc::new($crate::arrow::datatypes::Schema::empty()),
+        );
+        $crate::prelude::SessionContext::new().read_batch(batch)
     }};
 
     ($($name:expr => $data:expr),+ $(,)?) => {{
-        use datafusion::prelude::DataFrame;
-        use datafusion::common::test_util::IntoArrayRef;
+        // Imported anonymously so the macro does not shadow any name in the
+        // caller's code.
+        use $crate::common::test_util::IntoArrayRef as _;
 
-        let columns = vec![
+        let columns = [
             $(
                 ($name, $data.into_array_ref()),
             )+
         ];
 
-        DataFrame::from_columns(columns)
+        $crate::prelude::SessionContext::new()
+            .read_empty()
+            .and_then(|df| df.from_arrays(columns))
     }};
 }
 
@@ -2639,10 +3079,6 @@ struct DataFrameTableProvider {
 
 #[async_trait]
 impl TableProvider for DataFrameTableProvider {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn get_logical_plan(&self) -> Option<Cow<'_, LogicalPlan>> {
         Some(Cow::Borrowed(&self.plan))
     }
@@ -2663,10 +3099,41 @@ impl TableProvider for DataFrameTableProvider {
         self.table_type
     }
 
-    async fn scan(
+    // Hand-written `#[async_trait]` expansion to reduce compile time. See
+    // <https://github.com/apache/datafusion/issues/13814#issuecomment-5292709677>
+    fn scan<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        state: &'life1 dyn Session,
+        projection: Option<&'life2 [usize]>,
+        filters: &'life3 [Expr],
+        limit: Option<usize>,
+    ) -> BoxFuture<'async_trait, Result<Arc<dyn ExecutionPlan>>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.scan_boxed(state, projection, filters, limit)
+    }
+}
+
+impl DataFrameTableProvider {
+    fn scan_boxed<'a>(
+        &'a self,
+        state: &'a dyn Session,
+        projection: Option<&'a [usize]>,
+        filters: &'a [Expr],
+        limit: Option<usize>,
+    ) -> BoxFuture<'a, Result<Arc<dyn ExecutionPlan>>> {
+        Box::pin(self.scan_inner(state, projection, filters, limit))
+    }
+
+    async fn scan_inner(
         &self,
         state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {

@@ -1,26 +1,14 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use arrow_schema::DataType;
 use num_traits::AsPrimitive;
 use std::mem::size_of;
 
-use crate::joins::MapOffset;
 use crate::joins::chain::traverse_chain;
+use crate::joins::join_hash_map::ProbeOffset;
+use crate::joins::join_hash_map::ProbeOffset::{AtRow, MidChain};
 use arrow::array::{Array, ArrayRef, AsArray, BooleanArray};
 use arrow::buffer::BooleanBuffer;
 use arrow::datatypes::ArrowNumericType;
@@ -89,7 +77,7 @@ macro_rules! downcast_supported_integer {
 /// ```
 /// The resulting `range` (10) correctly represents the size of the interval `[-5, 5]`.
 ///
-/// **2. Index Lookup (in `get_matched_indices`)**
+/// **2. Index Lookup (in `get_matched_indices_with_limit_offset`)**
 ///
 /// For a probe value of `0` (which is stored as `0u64`):
 /// ```text
@@ -157,13 +145,23 @@ impl ArrayMap {
         max_val.wrapping_sub(min_val)
     }
 
+    #[inline]
+    fn key_to_index(key: u64, offset: u64, data_len: usize) -> Option<usize> {
+        let idx = key.wrapping_sub(offset);
+        if idx < data_len as u64 {
+            Some(idx as usize)
+        } else {
+            None
+        }
+    }
+
     /// Creates a new [`ArrayMap`] from the given array of join keys.
     ///
     /// Note: This function processes only the non-null values in the input `array`,
     /// ignoring any rows where the key is `NULL`.
     ///
     pub(crate) fn try_new(array: &ArrayRef, min_val: u64, max_val: u64) -> Result<Self> {
-        let range = max_val.wrapping_sub(min_val);
+        let range = Self::calculate_range(min_val, max_val);
         if range >= usize::MAX as u64 {
             return internal_err!("ArrayMap key range is too large to be allocated.");
         }
@@ -207,10 +205,9 @@ impl ArrayMap {
         for (i, val) in arr.iter().enumerate().rev() {
             if let Some(val) = val {
                 let key: u64 = val.as_();
-                let idx = key.wrapping_sub(offset_val) as usize;
-                if idx >= data.len() {
+                let Some(idx) = Self::key_to_index(key, offset_val, data.len()) else {
                     return internal_err!("failed build Array idx >= data.len()");
-                }
+                };
 
                 if data[idx] != 0 {
                     if next.is_empty() {
@@ -239,10 +236,10 @@ impl ArrayMap {
         &self,
         prob_side_keys: &[ArrayRef],
         limit: usize,
-        current_offset: MapOffset,
+        current_offset: ProbeOffset,
         probe_indices: &mut Vec<u32>,
         build_indices: &mut Vec<u64>,
-    ) -> Result<Option<MapOffset>> {
+    ) -> Result<Option<ProbeOffset>> {
         if prob_side_keys.len() != 1 {
             return internal_err!(
                 "ArrayMap expects 1 join key, but got {}",
@@ -264,14 +261,24 @@ impl ArrayMap {
         )
     }
 
+    /// Looks up `key` (a raw probe value cast to `u64`) in the build side,
+    /// returning the 1-based build-side slot if the key maps to a non-empty
+    /// bucket, or `None` otherwise.
+    #[inline]
+    fn get_value(&self, key: u64) -> Option<u32> {
+        let idx = Self::key_to_index(key, self.offset, self.data.len())?;
+        let value = self.data[idx];
+        (value != 0).then_some(value)
+    }
+
     fn lookup_and_get_indices<T: ArrowNumericType>(
         &self,
         array: &ArrayRef,
         limit: usize,
-        current_offset: MapOffset,
+        current_offset: ProbeOffset,
         probe_indices: &mut Vec<u32>,
         build_indices: &mut Vec<u64>,
-    ) -> Result<Option<MapOffset>>
+    ) -> Result<Option<ProbeOffset>>
     where
         T::Native: Copy + AsPrimitive<u64>,
     {
@@ -283,9 +290,17 @@ impl ArrayMap {
         let have_null = arr.null_count() > 0;
 
         if self.next.is_empty() {
-            for prob_idx in current_offset.0..arr.len() {
+            debug_assert!(
+                matches!(current_offset, AtRow { .. }),
+                "since the next offset is empty, mid-chain is not possible"
+            );
+            let rows = match current_offset {
+                AtRow { row } => row,
+                MidChain { row, .. } => row,
+            };
+            for prob_idx in rows..arr.len() {
                 if build_indices.len() == limit {
-                    return Ok(Some((prob_idx, None)));
+                    return Ok(Some(AtRow { row: prob_idx }));
                 }
 
                 // short circuit
@@ -294,28 +309,23 @@ impl ArrayMap {
                 }
                 // SAFETY: prob_idx is guaranteed to be within bounds by the loop range.
                 let prob_val: u64 = unsafe { arr.value_unchecked(prob_idx) }.as_();
-                let idx_in_build_side = prob_val.wrapping_sub(self.offset) as usize;
-
-                if idx_in_build_side >= self.data.len()
-                    || self.data[idx_in_build_side] == 0
-                {
+                let Some(build_value) = self.get_value(prob_val) else {
                     continue;
-                }
-                build_indices.push((self.data[idx_in_build_side] - 1) as u64);
+                };
+                build_indices.push((build_value - 1) as u64);
                 probe_indices.push(prob_idx as u32);
             }
-            Ok(None)
         } else {
             let mut remaining_output = limit;
             let to_skip = match current_offset {
-                // None `initial_next_idx` indicates that `initial_idx` processing hasn't been started
-                (idx, None) => idx,
-                // Zero `initial_next_idx` indicates that `initial_idx` has been processed during
-                // previous iteration, and it should be skipped
-                (idx, Some(0)) => idx + 1,
-                // Otherwise, process remaining `initial_idx` matches by traversing `next_chain`,
+                // `AtRow` indicates that `idx` processing hasn't been started
+                AtRow { row: idx } => idx,
+                // Otherwise, process remaining `idx` matches by traversing `next_chain`,
                 // to start with the next index
-                (idx, Some(next_idx)) => {
+                MidChain {
+                    row: idx,
+                    next: next_idx,
+                } => {
                     let is_last = idx == arr.len() - 1;
                     if let Some(next_offset) = traverse_chain(
                         &self.next,
@@ -334,10 +344,10 @@ impl ArrayMap {
 
             for prob_side_idx in to_skip..arr.len() {
                 if remaining_output == 0 {
-                    return Ok(Some((prob_side_idx, None)));
+                    return Ok(Some(AtRow { row: prob_side_idx }));
                 }
 
-                if arr.is_null(prob_side_idx) {
+                if have_null && arr.is_null(prob_side_idx) {
                     continue;
                 }
 
@@ -345,14 +355,9 @@ impl ArrayMap {
 
                 // SAFETY: prob_idx is guaranteed to be within bounds by the loop range.
                 let prob_val: u64 = unsafe { arr.value_unchecked(prob_side_idx) }.as_();
-                let idx_in_build_side = prob_val.wrapping_sub(self.offset) as usize;
-                if idx_in_build_side >= self.data.len()
-                    || self.data[idx_in_build_side] == 0
-                {
+                let Some(build_idx) = self.get_value(prob_val) else {
                     continue;
-                }
-
-                let build_idx = self.data[idx_in_build_side];
+                };
 
                 if let Some(offset) = traverse_chain(
                     &self.next,
@@ -366,8 +371,8 @@ impl ArrayMap {
                     return Ok(Some(offset));
                 }
             }
-            Ok(None)
         }
+        Ok(None)
     }
 
     pub fn contain_keys(&self, probe_side_keys: &[ArrayRef]) -> Result<BooleanArray> {
@@ -381,14 +386,14 @@ impl ArrayMap {
 
         downcast_supported_integer!(
             array.data_type() => (
-                contain_hashes_helper,
+                contain_keys_helper,
                 self,
                 array
             )
         )
     }
 
-    fn contain_hashes_helper<T: ArrowNumericType>(
+    fn contain_keys_helper<T: ArrowNumericType>(
         &self,
         array: &ArrayRef,
     ) -> Result<BooleanArray>
@@ -402,8 +407,7 @@ impl ArrayMap {
             }
             // SAFETY: i is within bounds [0, arr.len())
             let key: u64 = unsafe { arr.value_unchecked(i) }.as_();
-            let idx = key.wrapping_sub(self.offset) as usize;
-            idx < self.data.len() && self.data[idx] != 0
+            self.get_value(key).is_some()
         });
         Ok(BooleanArray::new(buffer, None))
     }
@@ -414,6 +418,7 @@ mod tests {
     use super::*;
     use arrow::array::Int32Array;
     use arrow::array::Int64Array;
+    use arrow::array::UInt64Array;
     use std::sync::Arc;
 
     #[test]
@@ -424,7 +429,7 @@ mod tests {
 
         let mut prob_idx = Vec::new();
         let mut build_idx = Vec::new();
-        let mut next = Some((0, None));
+        let mut next = Some(AtRow { row: 0 });
         let mut results = vec![];
 
         while let Some(o) = next {
@@ -439,8 +444,8 @@ mod tests {
         }
 
         let expected = vec![
-            (vec![0], vec![0], Some((0, Some(2)))),
-            (vec![0], vec![1], Some((0, Some(0)))),
+            (vec![0], vec![0], Some(MidChain { row: 0, next: 2 })),
+            (vec![0], vec![1], Some(AtRow { row: 1 })),
             (vec![1], vec![2], None),
         ];
         assert_eq!(results, expected);
@@ -458,13 +463,13 @@ mod tests {
         let next = map.get_matched_indices_with_limit_offset(
             &probe,
             1,
-            (0, None),
+            AtRow { row: 0 },
             &mut p_idx,
             &mut b_idx,
         )?;
         assert_eq!(p_idx, vec![1]);
         assert_eq!(b_idx, vec![0]);
-        assert_eq!(next, Some((2, None)));
+        assert_eq!(next, Some(AtRow { row: 2 }));
 
         // Find 2, end
         let next = map.get_matched_indices_with_limit_offset(
@@ -495,14 +500,58 @@ mod tests {
         let result_offset = array_map.get_matched_indices_with_limit_offset(
             &prob_side_keys,
             3,
-            (0, None),
+            AtRow { row: 0 },
             &mut prob_indices,
             &mut build_indices,
         )?;
 
         assert_eq!(prob_indices, vec![1, 1, 3]);
         assert_eq!(build_indices, vec![0, 1, 0]);
-        assert_eq!(result_offset, Some((3, Some(2))));
+        assert_eq!(result_offset, Some(MidChain { row: 3, next: 2 }));
+        Ok(())
+    }
+
+    #[test]
+    fn test_array_map_rejects_large_out_of_range_probe_key() -> Result<()> {
+        let build: ArrayRef =
+            Arc::new(UInt64Array::from(vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]));
+        let map = ArrayMap::try_new(&build, 0, 10)?;
+
+        assert_eq!(ArrayMap::key_to_index(3, 0, 11), Some(3));
+
+        // Pick a key for which the computed bucket offset is larger than
+        // u32::MAX but has low 32 bits equal to 3. It must be bounds-checked
+        // before casting to usize, otherwise 32-bit targets can truncate it
+        // into range.
+        let out_of_range_key = (1_u64 << 32) + 3;
+        assert_eq!(ArrayMap::key_to_index(out_of_range_key, 0, 11), None);
+
+        let probe = [Arc::new(UInt64Array::from(vec![
+            Some(3),
+            Some(out_of_range_key),
+            Some(11),
+            None,
+        ])) as ArrayRef];
+
+        let mut matched_probe_indices = vec![];
+        let mut matched_build_indices = vec![];
+        let next = map.get_matched_indices_with_limit_offset(
+            &probe,
+            10,
+            AtRow { row: 0 },
+            &mut matched_probe_indices,
+            &mut matched_build_indices,
+        )?;
+        assert_eq!(matched_probe_indices, vec![0]);
+        assert_eq!(matched_build_indices, vec![3]);
+        assert!(next.is_none());
+
+        let contains = map.contain_keys(&probe)?;
+        assert!(contains.value(0));
+        assert!(!contains.value(1));
+        assert!(!contains.value(2));
+        assert!(!contains.value(3));
+
         Ok(())
     }
 
@@ -526,7 +575,7 @@ mod tests {
         let result_offset = array_map.get_matched_indices_with_limit_offset(
             &prob_side_keys,
             10, // A batch size larger than number of probes
-            (0, None),
+            AtRow { row: 0 },
             &mut prob_indices,
             &mut build_indices,
         )?;

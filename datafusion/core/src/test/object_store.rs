@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Object store implementation used for testing
 
@@ -27,6 +14,7 @@ use crate::{
     prelude::SessionContext,
 };
 use futures::{FutureExt, stream::BoxStream};
+use object_store::{CopyOptions, ObjectStoreExt};
 use std::{
     fmt::{Debug, Display, Formatter},
     sync::Arc,
@@ -130,39 +118,40 @@ impl ObjectStore for BlockingObjectStore {
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        self.inner.get_opts(location, options).await
-    }
-
-    async fn head(&self, location: &Path) -> object_store::Result<ObjectMeta> {
-        println!(
-            "{} received head call for {location}",
-            BlockingObjectStore::NAME
-        );
-        // Wait until the expected number of concurrent calls is reached, but timeout after 1 second to avoid hanging failing tests.
-        let wait_result = timeout(Duration::from_secs(1), self.barrier.wait()).await;
-        match wait_result {
-            Ok(_) => println!(
-                "{} barrier reached for {location}",
+        if options.head {
+            println!(
+                "{} received head call for {location}",
                 BlockingObjectStore::NAME
-            ),
-            Err(_) => {
-                let error_message = format!(
-                    "{} barrier wait timed out for {location}",
+            );
+            // Wait until the expected number of concurrent calls is reached, but timeout after 1 second to avoid hanging failing tests.
+            let wait_result = timeout(Duration::from_secs(1), self.barrier.wait()).await;
+            match wait_result {
+                Ok(_) => println!(
+                    "{} barrier reached for {location}",
                     BlockingObjectStore::NAME
-                );
-                log::error!("{error_message}");
-                return Err(Error::Generic {
-                    store: BlockingObjectStore::NAME,
-                    source: error_message.into(),
-                });
+                ),
+                Err(_) => {
+                    let error_message = format!(
+                        "{} barrier wait timed out for {location}",
+                        BlockingObjectStore::NAME
+                    );
+                    log::error!("{error_message}");
+                    return Err(Error::Generic {
+                        store: BlockingObjectStore::NAME,
+                        source: error_message.into(),
+                    });
+                }
             }
         }
-        // Forward the call to the inner object store.
-        self.inner.head(location).await
-    }
 
-    async fn delete(&self, location: &Path) -> object_store::Result<()> {
-        self.inner.delete(location).await
+        // Forward the call to the inner object store.
+        self.inner.get_opts(location, options).await
+    }
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
     }
 
     fn list(
@@ -179,15 +168,12 @@ impl ObjectStore for BlockingObjectStore {
         self.inner.list_with_delimiter(prefix).await
     }
 
-    async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
-        self.inner.copy(from, to).await
-    }
-
-    async fn copy_if_not_exists(
+    async fn copy_opts(
         &self,
         from: &Path,
         to: &Path,
+        options: CopyOptions,
     ) -> object_store::Result<()> {
-        self.inner.copy_if_not_exists(from, to).await
+        self.inner.copy_opts(from, to, options).await
     }
 }

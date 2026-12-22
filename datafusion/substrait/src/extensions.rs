@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use datafusion::common::{DataFusionError, HashMap, plan_err};
 use substrait::proto::extensions::SimpleExtensionDeclaration;
@@ -84,7 +71,7 @@ impl TryFrom<&Vec<SimpleExtensionDeclaration>> for Extensions {
     fn try_from(
         value: &Vec<SimpleExtensionDeclaration>,
     ) -> datafusion::common::Result<Self> {
-        let mut functions = HashMap::new();
+        let mut functions = HashMap::with_capacity(value.len());
         let mut types = HashMap::new();
         let mut type_variations = HashMap::new();
 
@@ -113,14 +100,12 @@ impl TryFrom<&Vec<SimpleExtensionDeclaration>> for Extensions {
 }
 
 impl From<Extensions> for Vec<SimpleExtensionDeclaration> {
-    // Silence deprecation warnings for `extension_uri_reference` during the uri -> urn migration
-    // See: https://github.com/substrait-io/substrait/issues/856
-    #[expect(deprecated)]
     fn from(val: Extensions) -> Vec<SimpleExtensionDeclaration> {
-        let mut extensions = vec![];
+        let mut extensions = Vec::with_capacity(
+            val.functions.len() + val.types.len() + val.type_variations.len(),
+        );
         for (f_anchor, f_name) in val.functions {
             let function_extension = ExtensionFunction {
-                extension_uri_reference: u32::MAX,
                 extension_urn_reference: u32::MAX,
                 function_anchor: f_anchor,
                 name: f_name,
@@ -133,7 +118,6 @@ impl From<Extensions> for Vec<SimpleExtensionDeclaration> {
 
         for (t_anchor, t_name) in val.types {
             let type_extension = ExtensionType {
-                extension_uri_reference: u32::MAX, // https://github.com/apache/datafusion/issues/11545
                 extension_urn_reference: u32::MAX, // https://github.com/apache/datafusion/issues/11545
                 type_anchor: t_anchor,
                 name: t_name,
@@ -146,8 +130,7 @@ impl From<Extensions> for Vec<SimpleExtensionDeclaration> {
 
         for (tv_anchor, tv_name) in val.type_variations {
             let type_variation_extension = ExtensionTypeVariation {
-                extension_uri_reference: u32::MAX, // We don't register proper extension URIs yet
-                extension_urn_reference: u32::MAX, // We don't register proper extension URIs yet
+                extension_urn_reference: u32::MAX, // We don't register proper extension URNs yet
                 type_variation_anchor: tv_anchor,
                 name: tv_name,
             };

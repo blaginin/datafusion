@@ -1,79 +1,110 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-//! The GlobalOrderRequire optimizer rule either:
-//! - Adds an auxiliary `OutputRequirementExec` operator to keep track of global
-//!   ordering and distribution requirement across rules, or
-//! - Removes the auxiliary `OutputRequirementExec` operator from the physical plan.
-//!   Since the `OutputRequirementExec` operator is only a helper operator, it
-//!   shouldn't occur in the final plan (i.e. the executed plan).
+//! The [`OutputRequirements`] optimizer rule preserves the query's output
+//! ordering and distribution requirements.
 
 use std::sync::Arc;
 
 use crate::PhysicalOptimizerRule;
 
 use datafusion_common::config::ConfigOptions;
-use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
-use datafusion_common::{Result, Statistics};
+use datafusion_common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+};
+use datafusion_common::{Result, Statistics, internal_err};
 use datafusion_execution::TaskContext;
 use datafusion_physical_expr::Distribution;
 use datafusion_physical_expr_common::sort_expr::OrderingRequirements;
-use datafusion_physical_plan::execution_plan::Boundedness;
+use datafusion_physical_plan::execution_plan::{
+    Boundedness, replace_children_if_necessary,
+};
 use datafusion_physical_plan::projection::{
     ProjectionExec, make_with_child, update_expr, update_ordering_requirement,
 };
+use datafusion_physical_plan::scalar_subquery::ScalarSubqueryExec;
 use datafusion_physical_plan::sorts::sort::SortExec;
 use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion_physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
-    SendableRecordBatchStream,
+    ChildStats, ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan,
+    ExecutionPlanProperties, PlanProperties, ReplaceChildrenOptions,
+    SendableRecordBatchStream, StatisticsArgs,
 };
 
-/// This rule either adds or removes [`OutputRequirements`]s to/from the physical
-/// plan according to its `mode` attribute, which is set by the constructors
-/// `new_add_mode` and `new_remove_mode`. With this rule, we can keep track of
-/// the global requirements (ordering and distribution) across rules.
+/// OptimizerRule that preserves the final query output ordering and
+/// distribution requirements across physical plan rewrites.
 ///
-/// The primary use case of this node and rule is to specify and preserve the desired output
-/// ordering and distribution the entire plan. When sending to a single client, a single partition may
-/// be desirable, but when sending to a multi-partitioned writer, keeping multiple partitions may be
-/// better.
+/// This rule is needed because global ordering (and distribution) requirements
+/// are not explicitly represented in an [`ExecutionPlan`]. Thus, the optimizer
+/// may rewrite the plan in ways that break the global ordering (and thus
+/// produce wrong results).
+///
+/// # Example
+///
+/// For example, the query `SELECT a FROM t ORDER BY a` requires that the final
+/// output be sorted by `a`.
+///
+/// If a single partition data source is already sorted by `a`, the simplified
+/// physical plan starts with a sort above the scan:
+///
+/// ```text
+/// SortExec: expr=[a@0 ASC NULLS LAST], preserve_partitioning=[false]
+///   DataSourceExec: projection=[a], output_ordering=[a@0 ASC NULLS LAST]
+/// ```
+///
+/// The optimizer then removes the redundant sort because the scan already
+/// produces the requested order.
+///
+/// ```text
+/// DataSourceExec: projection=[a], output_ordering=[a@0 ASC NULLS LAST]
+/// ```
+///
+/// However, a later rewrite could split the scan into several partitions to
+/// read it in parallel, and the resulting plan would no longer be globally
+/// sorted (and thus would produce wrong results).
+///
+/// To ensure the output is sorted correctly, this rule adds an
+/// [`OutputRequirementExec`] above the original sort. It reports the overall
+/// query's requirements as its required input ordering and distribution, which
+/// are ensured by [`EnsureRequirements`].
+///
+/// [`EnsureRequirements`]: crate::ensure_requirements::EnsureRequirements
+///
+/// ```text
+/// OutputRequirementExec: order_by=[(a@0, asc)], dist_by=SinglePartition
+///   SortExec: expr=[a@0 ASC NULLS LAST], preserve_partitioning=[false]
+///     DataSourceExec: projection=[a], output_ordering=[a@0 ASC NULLS LAST]
+/// ```
+///
+/// # Add and Remove Modes
+///
+/// At the start of physical optimization, the rule runs in **add** mode and
+/// always places an [`OutputRequirementExec`]. If there is no `SortExec` or
+/// `SortPreservingMergeExec` to take the requirements from, it is placed at the
+/// root with no ordering requirement and an unspecified distribution.
+///
+/// After [`EnsureRequirements`] has made the plan satisfy the requirements, the
+/// rule runs in **remove** mode to take the [`OutputRequirementExec`] out. Rules
+/// that run after remove mode can no longer see the requirements, so they must
+/// keep the plan's output ordering and partitioning themselves.
 #[derive(Debug)]
 pub struct OutputRequirements {
     mode: RuleMode,
 }
 
 impl OutputRequirements {
-    /// Create a new rule which works in `Add` mode; i.e. it simply adds a
-    /// top-level [`OutputRequirementExec`] into the physical plan to keep track
-    /// of global ordering and distribution requirements if there are any.
-    /// Note that this rule should run at the beginning.
+    /// Creates an [`OutputRequirements`] rule in add mode.
+    ///
+    /// Idempotent: on a plan that already contains an [`OutputRequirementExec`]
+    /// (at the root or below it), it returns the plan unchanged.
     pub fn new_add_mode() -> Self {
         Self {
             mode: RuleMode::Add,
         }
     }
 
-    /// Create a new rule which works in `Remove` mode; i.e. it simply removes
-    /// the top-level [`OutputRequirementExec`] from the physical plan if there is
-    /// any. We do this because a `OutputRequirementExec` is an ancillary,
-    /// non-executable operator whose sole purpose is to track global
-    /// requirements during optimization. Therefore, a
-    /// `OutputRequirementExec` should not appear in the final plan.
+    /// Creates an [`OutputRequirements`] rule in remove mode.
     pub fn new_remove_mode() -> Self {
         Self {
             mode: RuleMode::Remove,
@@ -87,38 +118,38 @@ enum RuleMode {
     Remove,
 }
 
-/// An ancillary, non-executable operator whose sole purpose is to track global
-/// requirements during optimization. It imposes
-/// - the ordering requirement in its `order_requirement` attribute.
-/// - the distribution requirement in its `dist_requirement` attribute.
+/// A temporary [`ExecutionPlan`] that encodes a query's output requirements
 ///
-/// See [`OutputRequirements`] for more details
+/// See [`OutputRequirements`] for details. This operator is only used during
+/// optimization and is removed before execution.
 #[derive(Debug)]
 pub struct OutputRequirementExec {
     input: Arc<dyn ExecutionPlan>,
     order_requirement: Option<OrderingRequirements>,
     dist_requirement: Distribution,
-    cache: PlanProperties,
+    cache: Arc<PlanProperties>,
     fetch: Option<usize>,
 }
 
 impl OutputRequirementExec {
+    /// Wraps `input` with the requested ordering, distribution, and optional fetch limit.
     pub fn new(
         input: Arc<dyn ExecutionPlan>,
         requirements: Option<OrderingRequirements>,
         dist_requirement: Distribution,
         fetch: Option<usize>,
     ) -> Self {
-        let cache = Self::compute_properties(&input, &fetch);
+        let cache = Self::compute_properties(&input, fetch);
         Self {
             input,
             order_requirement: requirements,
             dist_requirement,
-            cache,
+            cache: Arc::new(cache),
             fetch,
         }
     }
 
+    /// Returns the plan that must satisfy the output requirements.
     pub fn input(&self) -> Arc<dyn ExecutionPlan> {
         Arc::clone(&self.input)
     }
@@ -126,7 +157,7 @@ impl OutputRequirementExec {
     /// This function creates the cache object that stores the plan properties such as schema, equivalence properties, ordering, partitioning, etc.
     fn compute_properties(
         input: &Arc<dyn ExecutionPlan>,
-        fetch: &Option<usize>,
+        fetch: Option<usize>,
     ) -> PlanProperties {
         let boundedness = if fetch.is_some() {
             Boundedness::Bounded
@@ -142,7 +173,7 @@ impl OutputRequirementExec {
         )
     }
 
-    /// Get fetch
+    /// Returns the row limit recorded from the sort or merge, if any.
     pub fn fetch(&self) -> Option<usize> {
         self.fetch
     }
@@ -196,11 +227,7 @@ impl ExecutionPlan for OutputRequirementExec {
         "OutputRequirementExec"
     }
 
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
-    fn properties(&self) -> &PlanProperties {
+    fn properties(&self) -> &Arc<PlanProperties> {
         &self.cache
     }
 
@@ -209,7 +236,15 @@ impl ExecutionPlan for OutputRequirementExec {
     }
 
     fn required_input_distribution(&self) -> Vec<Distribution> {
-        vec![self.dist_requirement.clone()]
+        self.input_distribution_requirements().into_per_child()
+    }
+
+    fn input_distribution_requirements(
+        &self,
+    ) -> datafusion_physical_plan::InputDistributionRequirements {
+        datafusion_physical_plan::InputDistributionRequirements::new(vec![
+            self.dist_requirement.clone(),
+        ])
     }
 
     fn maintains_input_order(&self) -> Vec<bool> {
@@ -224,9 +259,10 @@ impl ExecutionPlan for OutputRequirementExec {
         vec![self.order_requirement.clone()]
     }
 
-    fn with_new_children(
+    fn replace_children(
         self: Arc<Self>,
         mut children: Vec<Arc<dyn ExecutionPlan>>,
+        _: ReplaceChildrenOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         Ok(Arc::new(Self::new(
             children.remove(0), // has a single child
@@ -234,6 +270,16 @@ impl ExecutionPlan for OutputRequirementExec {
             self.dist_requirement.clone(),
             self.fetch,
         )))
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.replace_children(
+            children,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
     }
 
     fn execute(
@@ -244,14 +290,22 @@ impl ExecutionPlan for OutputRequirementExec {
         unreachable!();
     }
 
-    fn statistics(&self) -> Result<Statistics> {
-        self.input.partition_statistics(None)
+    fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
+        vec![ChildStats::At(partition)]
     }
 
-    fn partition_statistics(&self, partition: Option<usize>) -> Result<Statistics> {
-        self.input.partition_statistics(partition)
+    fn statistics_from_inputs(
+        &self,
+        input_stats: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> Result<Arc<Statistics>> {
+        Ok(Arc::clone(&input_stats[0]))
     }
 
+    #[expect(
+        deprecated,
+        reason = "HashPartitioned is accepted during the KeyPartitioned migration"
+    )]
     fn try_swapping_with_projection(
         &self,
         projection: &ProjectionExec,
@@ -264,8 +318,8 @@ impl ExecutionPlan for OutputRequirementExec {
 
         let mut requirements = self.required_input_ordering().swap_remove(0);
         if let Some(reqs) = requirements {
-            let mut updated_reqs = vec![];
             let (lexes, soft) = reqs.into_alternatives();
+            let mut updated_reqs = Vec::with_capacity(lexes.len());
             for lex in lexes.into_iter() {
                 let Some(updated_lex) = update_ordering_requirement(lex, proj_exprs)?
                 else {
@@ -276,9 +330,13 @@ impl ExecutionPlan for OutputRequirementExec {
             requirements = OrderingRequirements::new_alternatives(updated_reqs, soft);
         }
 
-        let dist_req = match &self.required_input_distribution()[0] {
-            Distribution::HashPartitioned(exprs) => {
-                let mut updated_exprs = vec![];
+        let input_distributions = self.input_distribution_requirements();
+        let dist_req = match input_distributions.child_distribution(0) {
+            Some(
+                Distribution::HashPartitioned(exprs)
+                | Distribution::KeyPartitioned(exprs),
+            ) => {
+                let mut updated_exprs = Vec::with_capacity(exprs.len());
                 for expr in exprs {
                     let Some(new_expr) = update_expr(expr, projection.expr(), false)?
                     else {
@@ -286,9 +344,14 @@ impl ExecutionPlan for OutputRequirementExec {
                     };
                     updated_exprs.push(new_expr);
                 }
-                Distribution::HashPartitioned(updated_exprs)
+                Distribution::KeyPartitioned(updated_exprs)
             }
-            dist => dist.clone(),
+            Some(dist) => dist.clone(),
+            None => {
+                return internal_err!(
+                    "OutputRequirementExec missing input distribution requirement"
+                );
+            }
         };
 
         make_with_child(projection, &self.input()).map(|input| {
@@ -299,6 +362,15 @@ impl ExecutionPlan for OutputRequirementExec {
 
     fn fetch(&self) -> Option<usize> {
         self.fetch
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(
+            &Arc<dyn datafusion_physical_expr_common::physical_expr::PhysicalExpr>,
+        ) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
     }
 }
 
@@ -312,9 +384,7 @@ impl PhysicalOptimizerRule for OutputRequirements {
             RuleMode::Add => require_top_ordering(plan),
             RuleMode::Remove => plan
                 .transform_up(|plan| {
-                    if let Some(sort_req) =
-                        plan.as_any().downcast_ref::<OutputRequirementExec>()
-                    {
+                    if let Some(sort_req) = plan.downcast_ref::<OutputRequirementExec>() {
                         Ok(Transformed::yes(sort_req.input()))
                     } else {
                         Ok(Transformed::no(plan))
@@ -335,7 +405,15 @@ impl PhysicalOptimizerRule for OutputRequirements {
 
 /// This functions adds ancillary `OutputRequirementExec` to the physical plan, so that
 /// global requirements are not lost during optimization.
+///
+/// Idempotent: re-running this rule (as adaptive execution in datafusion-ballista
+/// AQE does after every completed stage, see datafusion-ballista#1359) does not
+/// stack wrappers, whether the previously-added `OutputRequirementExec` sits at
+/// the root (handled here) or below it (handled in `require_top_ordering_helper`).
 fn require_top_ordering(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    if plan.downcast_ref::<OutputRequirementExec>().is_some() {
+        return Ok(plan);
+    }
     let (new_plan, is_changed) = require_top_ordering_helper(plan)?;
     if is_changed {
         Ok(new_plan)
@@ -351,21 +429,43 @@ fn require_top_ordering(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn Executio
     }
 }
 
+/// Which child (if any) `require_top_ordering_helper` should descend into when
+/// searching for the operator that establishes the global ordering.
+fn output_requirement_child(plan: &dyn ExecutionPlan) -> Option<usize> {
+    if plan.children().len() == 1 {
+        Some(0)
+    } else if plan.downcast_ref::<ScalarSubqueryExec>().is_some() {
+        // `ScalarSubqueryExec` is multi-child but order-transparent on child 0
+        // (the main input); its other children are subquery plans that don't
+        // affect output ordering, so descend into child 0. Without this the
+        // search stops here and loses the query's global ORDER BY.
+        Some(0)
+    } else {
+        None
+    }
+}
+
 /// Helper function that adds an ancillary `OutputRequirementExec` to the given plan.
 /// First entry in the tuple is resulting plan, second entry indicates whether any
 /// `OutputRequirementExec` is added to the plan.
 fn require_top_ordering_helper(
     plan: Arc<dyn ExecutionPlan>,
 ) -> Result<(Arc<dyn ExecutionPlan>, bool)> {
-    let mut children = plan.children();
+    // A previous run of this rule already captured the ordering requirement at
+    // this node. Report it as already handled.
+    if plan.downcast_ref::<OutputRequirementExec>().is_some() {
+        return Ok((plan, true));
+    }
+
     // Global ordering defines desired ordering in the final result.
-    if children.len() != 1 {
-        Ok((plan, false))
-    } else if let Some(sort_exec) = plan.as_any().downcast_ref::<SortExec>() {
+    if let Some(sort_exec) = plan.downcast_ref::<SortExec>() {
         // In case of constant columns, output ordering of the `SortExec` would
         // be an empty set. Therefore; we check the sort expression field to
         // assign the requirements.
-        let req_dist = sort_exec.required_input_distribution().swap_remove(0);
+        let req_dist = sort_exec
+            .input_distribution_requirements()
+            .into_per_child()
+            .swap_remove(0);
         let req_ordering = sort_exec.expr();
         let reqs = OrderingRequirements::from(req_ordering.clone());
         let fetch = sort_exec.fetch();
@@ -379,7 +479,7 @@ fn require_top_ordering_helper(
             )) as _,
             true,
         ))
-    } else if let Some(spm) = plan.as_any().downcast_ref::<SortPreservingMergeExec>() {
+    } else if let Some(spm) = plan.downcast_ref::<SortPreservingMergeExec>() {
         let reqs = OrderingRequirements::from(spm.expr().clone());
         let fetch = spm.fetch();
         Ok((
@@ -391,18 +491,27 @@ fn require_top_ordering_helper(
             )) as _,
             true,
         ))
-    } else if plan.maintains_input_order()[0]
-        && (plan.required_input_ordering()[0]
-            .as_ref()
-            .is_none_or(|o| matches!(o, OrderingRequirements::Soft(_))))
-    {
-        // Keep searching for a `SortExec` as long as ordering is maintained,
-        // and on-the-way operators do not themselves require an ordering.
-        // When an operator requires an ordering, any `SortExec` below can not
-        // be responsible for (i.e. the originator of) the global ordering.
-        let (new_child, is_changed) =
-            require_top_ordering_helper(Arc::clone(children.swap_remove(0)))?;
-        Ok((plan.with_new_children(vec![new_child])?, is_changed))
+    } else if let Some(idx) = output_requirement_child(plan.as_ref()) {
+        // Keep searching for a `SortExec` / `SortPreservingMergeExec` as long as
+        // ordering is maintained, and on-the-way operators do not themselves
+        // require an ordering. When an operator requires an ordering, any
+        // `SortExec` below can not be responsible for (i.e. the originator of)
+        // the global ordering.
+        if plan.maintains_input_order()[idx]
+            && plan.required_input_ordering()[idx]
+                .as_ref()
+                .is_none_or(|o| matches!(o, OrderingRequirements::Soft(_)))
+        {
+            let mut children: Vec<Arc<dyn ExecutionPlan>> =
+                plan.children().into_iter().map(Arc::clone).collect();
+            let (new_child, is_changed) =
+                require_top_ordering_helper(Arc::clone(&children[idx]))?;
+            if is_changed {
+                children[idx] = new_child;
+                return Ok((replace_children_if_necessary(plan, children)?, true));
+            }
+        }
+        Ok((plan, false))
     } else {
         // Stop searching, there is no global ordering desired for the query.
         Ok((plan, false))

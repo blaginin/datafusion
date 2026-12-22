@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::sync::Arc;
 
@@ -43,14 +30,14 @@ impl<'a> PhysicalColumnRewriter<'a> {
     }
 }
 
-impl<'a> TreeNodeRewriter for PhysicalColumnRewriter<'a> {
+impl TreeNodeRewriter for PhysicalColumnRewriter<'_> {
     type Node = Arc<dyn PhysicalExpr>;
 
     fn f_down(
         &mut self,
         node: Self::Node,
     ) -> datafusion_common::Result<Transformed<Self::Node>> {
-        if let Some(column) = node.as_any().downcast_ref::<Column>() {
+        if let Some(column) = node.downcast_ref::<Column>() {
             if let Some(new_column) = self.column_map.get(column) {
                 // jump to prevent rewriting the new sub-expression again
                 return Ok(Transformed::new(
@@ -74,12 +61,11 @@ impl<'a> TreeNodeRewriter for PhysicalColumnRewriter<'a> {
 mod tests {
     use super::*;
     use arrow::datatypes::{DataType, Field, Schema};
-    use datafusion_common::{DataFusionError, Result, tree_node::TreeNode};
+    use datafusion_common::{Result, tree_node::TreeNode};
     use datafusion_physical_expr::{
         PhysicalExpr,
         expressions::{Column, binary, col, lit},
     };
-    use std::sync::Arc;
 
     /// Helper function to create a test schema
     fn create_test_schema() -> Arc<Schema> {

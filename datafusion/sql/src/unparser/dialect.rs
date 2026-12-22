@@ -1,20 +1,8 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::fmt::Write as _;
 use std::{collections::HashMap, sync::Arc};
 
 use super::{
@@ -24,7 +12,7 @@ use super::{
 use arrow::array::timezone::Tz;
 use arrow::datatypes::TimeUnit;
 use chrono::DateTime;
-use datafusion_common::Result;
+use datafusion_common::{Result, internal_err, not_impl_err};
 use datafusion_expr::Expr;
 use regex::Regex;
 use sqlparser::tokenizer::Span;
@@ -51,6 +39,11 @@ pub trait Dialect: Send + Sync {
     /// Return the character used to quote identifiers.
     fn identifier_quote_style(&self, _identifier: &str) -> Option<char>;
 
+    /// Whether array literals should be rendered with the `ARRAY[...]` keyword.
+    fn use_array_keyword_for_array_literals(&self) -> bool {
+        false
+    }
+
     /// Does the dialect support specifying `NULLS FIRST/LAST` in `ORDER BY` clauses?
     fn supports_nulls_first_in_sort(&self) -> bool {
         true
@@ -64,6 +57,15 @@ pub trait Dialect: Send + Sync {
 
     fn interval_style(&self) -> IntervalStyle {
         IntervalStyle::PostgresVerbose
+    }
+
+    /// Render a non-finite float literal (`inf`, `-inf` or `NaN`).
+    ///
+    /// Return `Ok(None)` to use the default, a cast of the string `'Infinity'`, `'-Infinity'`
+    /// or `'NaN'` to the float type. Override this for a dialect whose cast does not parse
+    /// those strings, so that the unparsed SQL keeps the value or fails to unparse.
+    fn non_finite_float_to_sql(&self, _value: f64) -> Result<Option<ast::Expr>> {
+        Ok(None)
     }
 
     /// Does the dialect use DOUBLE PRECISION to represent Float64 rather than DOUBLE?
@@ -89,6 +91,23 @@ pub trait Dialect: Send + Sync {
         DateFieldExtractStyle::DatePart
     }
 
+    /// The style to use when unparsing DISTINCT FROM style expressions
+    fn distinct_from_style(&self) -> DistinctFromStyle {
+        DistinctFromStyle::FullText
+    }
+
+    /// The syntax for Arrow list types in casts. The default is `Unsupported`,
+    /// so the unparser returns an error unless the dialect opts in.
+    fn array_type_style(&self) -> ArrayTypeStyle {
+        ArrayTypeStyle::Unsupported
+    }
+
+    /// Whether the dialect allows an array whose elements are arrays.
+    /// BigQuery, for example, does not.
+    fn supports_nested_arrays(&self) -> bool {
+        true
+    }
+
     /// The character length extraction style to use: `CharacterLengthStyle`
     fn character_length_style(&self) -> CharacterLengthStyle {
         CharacterLengthStyle::CharacterLength
@@ -100,10 +119,46 @@ pub trait Dialect: Send + Sync {
         ast::DataType::BigInt(None)
     }
 
+    /// The SQL type to use for Arrow Int8 unparsing
+    /// Most dialects use TinyInt, but PostgreSQL prefers SmallInt
+    fn int8_cast_dtype(&self) -> ast::DataType {
+        ast::DataType::TinyInt(None)
+    }
+
     /// The SQL type to use for Arrow Int32 unparsing
     /// Most dialects use Integer, but some, like MySQL, require SIGNED
     fn int32_cast_dtype(&self) -> ast::DataType {
         ast::DataType::Integer(None)
+    }
+
+    /// The SQL type to use for Arrow Int16 unparsing
+    /// Most dialects use SmallInt, but some, like MySQL, require SIGNED
+    fn int16_cast_dtype(&self) -> ast::DataType {
+        ast::DataType::SmallInt(None)
+    }
+
+    /// The SQL type to use for Arrow UInt8 unparsing
+    /// Most dialects use TinyIntUnsigned, but some, like MySQL, require UNSIGNED
+    fn uint8_cast_dtype(&self) -> ast::DataType {
+        ast::DataType::TinyIntUnsigned(None)
+    }
+
+    /// The SQL type to use for Arrow UInt16 unparsing
+    /// Most dialects use SmallIntUnsigned, but some, like MySQL, require UNSIGNED
+    fn uint16_cast_dtype(&self) -> ast::DataType {
+        ast::DataType::SmallIntUnsigned(None)
+    }
+
+    /// The SQL type to use for Arrow UInt32 unparsing
+    /// Most dialects use IntegerUnsigned, but some, like MySQL, require UNSIGNED
+    fn uint32_cast_dtype(&self) -> ast::DataType {
+        ast::DataType::IntegerUnsigned(None)
+    }
+
+    /// The SQL type to use for Arrow UInt64 unparsing
+    /// Most dialects use BigIntUnsigned, but some, like MySQL, require UNSIGNED
+    fn uint64_cast_dtype(&self) -> ast::DataType {
+        ast::DataType::BigIntUnsigned(None)
     }
 
     /// The SQL type to use for Timestamp unparsing
@@ -159,6 +214,18 @@ pub trait Dialect: Send + Sync {
         Ok(None)
     }
 
+    /// Allows the dialect to override higher order function unparsing if the dialect has specific rules.
+    /// Returns None if the default unparsing should be used, or Some(ast::Expr) if there is
+    /// a custom implementation for the function.
+    fn higher_order_function_to_sql_overrides(
+        &self,
+        _unparser: &Unparser,
+        _func_name: &str,
+        _args: &[Expr],
+    ) -> Result<Option<ast::Expr>> {
+        Ok(None)
+    }
+
     /// Allows the dialect to choose to omit window frame in unparsing
     /// based on function name and window frame bound
     /// Returns false if specific function name / window frame bound indicates no window frame is needed in unparsing
@@ -200,6 +267,15 @@ pub trait Dialect: Send + Sync {
         false
     }
 
+    /// Unparse the unnest plan as `LATERAL FLATTEN(INPUT => expr, ...)`.
+    ///
+    /// Snowflake uses FLATTEN as a table function instead of the SQL-standard UNNEST.
+    /// When this returns `true`, the unparser emits
+    /// `LATERAL FLATTEN(INPUT => <col>, OUTER => <bool>)` in the FROM clause.
+    fn unnest_as_lateral_flatten(&self) -> bool {
+        false
+    }
+
     /// Allows the dialect to override column alias unparsing if the dialect has specific rules.
     /// Returns None if the default unparsing should be used, or Some(String) if there is
     /// a custom implementation for the alias.
@@ -216,7 +292,7 @@ pub trait Dialect: Send + Sync {
 
     /// Allows the dialect to override logic of formatting datetime with tz into string.
     fn timestamp_with_tz_to_string(&self, dt: DateTime<Tz>, _unit: TimeUnit) -> String {
-        dt.to_string()
+        dt.to_rfc3339()
     }
 
     /// Whether the dialect supports an empty select list such as `SELECT FROM table`.
@@ -247,6 +323,17 @@ pub trait Dialect: Send + Sync {
     /// ```
     fn supports_empty_select_list(&self) -> bool {
         false
+    }
+
+    /// Override the default string literal unparsing.
+    ///
+    /// Returns `Some(ast::Expr)` to replace the default single-quoted string,
+    /// or `None` to use the default behavior.
+    ///
+    /// For example, MSSQL requires non-ASCII strings to use national string
+    /// literal syntax (`N'datafusion資料融合'`).
+    fn string_literal_to_sql(&self, _s: &str) -> Option<ast::Expr> {
+        None
     }
 }
 
@@ -290,9 +377,33 @@ pub enum CharacterLengthStyle {
     CharacterLength,
 }
 
+/// `DistinctFromStyle` to use for unparsing `IsDistinctFrom` and `IsNotDistinctFrom` operators
+#[derive(Clone, Copy, PartialEq)]
+pub enum DistinctFromStyle {
+    /// DBMS supports `IS (NOT) DISTINCT FROM`
+    FullText,
+    /// DBMS supports equivalent operations via `<=>` and `NOT <=>`
+    Spaceship,
+}
+
+/// `ArrayTypeStyle` to use for unparsing Arrow list types
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ArrayTypeStyle {
+    /// `INT[]`, and `INT[3]` for a fixed-size list, as in PostgreSQL and DuckDB
+    SquareBracket,
+    /// `ARRAY<INT>`, as in BigQuery. A fixed-size list is not supported.
+    AngleBracket,
+    /// The dialect has no array type, as in MySQL and SQLite
+    Unsupported,
+}
+
 pub struct DefaultDialect {}
 
 impl Dialect for DefaultDialect {
+    fn array_type_style(&self) -> ArrayTypeStyle {
+        ArrayTypeStyle::SquareBracket
+    }
+
     fn identifier_quote_style(&self, identifier: &str) -> Option<char> {
         let identifier_regex = Regex::new(r"^[a-zA-Z_][a-zA-Z0-9_]*$").unwrap();
         let id_upper = identifier.to_uppercase();
@@ -310,6 +421,14 @@ impl Dialect for DefaultDialect {
 pub struct PostgreSqlDialect {}
 
 impl Dialect for PostgreSqlDialect {
+    fn array_type_style(&self) -> ArrayTypeStyle {
+        ArrayTypeStyle::SquareBracket
+    }
+
+    fn use_array_keyword_for_array_literals(&self) -> bool {
+        true
+    }
+
     fn supports_qualify(&self) -> bool {
         false
     }
@@ -334,12 +453,41 @@ impl Dialect for PostgreSqlDialect {
         ast::DataType::DoublePrecision
     }
 
+    fn int8_cast_dtype(&self) -> ast::DataType {
+        ast::DataType::SmallInt(None)
+    }
+
+    fn uint8_cast_dtype(&self) -> ast::DataType {
+        ast::DataType::SmallInt(None)
+    }
+
+    fn uint16_cast_dtype(&self) -> ast::DataType {
+        ast::DataType::Integer(None)
+    }
+
+    fn uint32_cast_dtype(&self) -> ast::DataType {
+        ast::DataType::BigInt(None)
+    }
+
+    fn uint64_cast_dtype(&self) -> ast::DataType {
+        // can overflow
+        ast::DataType::BigInt(None)
+    }
+
+    fn distinct_from_style(&self) -> DistinctFromStyle {
+        DistinctFromStyle::FullText
+    }
+
     fn scalar_function_to_sql_overrides(
         &self,
         unparser: &Unparser,
         func_name: &str,
         args: &[Expr],
     ) -> Result<Option<ast::Expr>> {
+        if func_name == "array_has" {
+            return self.array_has_to_sql_any(unparser, args);
+        }
+
         if func_name == "round" {
             return Ok(Some(
                 self.round_to_sql_enforce_numeric(unparser, func_name, args)?,
@@ -351,6 +499,25 @@ impl Dialect for PostgreSqlDialect {
 }
 
 impl PostgreSqlDialect {
+    fn array_has_to_sql_any(
+        &self,
+        unparser: &Unparser,
+        args: &[Expr],
+    ) -> Result<Option<ast::Expr>> {
+        let [haystack, needle] = args else {
+            return internal_err!("array_has expected 2 arguments, got {}", args.len());
+        };
+
+        Ok(Some(ast::Expr::AnyOp {
+            // Recurse through the annotated entry point so the stack-growth
+            // protection engages on nested arguments; see issue #23056.
+            left: Box::new(unparser.expr_to_sql_with_nesting(needle)?),
+            compare_op: BinaryOperator::Eq,
+            right: Box::new(unparser.expr_to_sql_with_nesting(haystack)?),
+            is_some: false,
+        }))
+    }
+
     fn round_to_sql_enforce_numeric(
         &self,
         unparser: &Unparser,
@@ -413,6 +580,10 @@ impl DuckDBDialect {
 }
 
 impl Dialect for DuckDBDialect {
+    fn array_type_style(&self) -> ArrayTypeStyle {
+        ArrayTypeStyle::SquareBracket
+    }
+
     fn identifier_quote_style(&self, _: &str) -> Option<char> {
         Some('"')
     }
@@ -457,15 +628,8 @@ impl Dialect for DuckDBDialect {
         Ok(None)
     }
 
-    fn timestamp_with_tz_to_string(&self, dt: DateTime<Tz>, unit: TimeUnit) -> String {
-        let format = match unit {
-            TimeUnit::Second => "%Y-%m-%d %H:%M:%S%:z",
-            TimeUnit::Millisecond => "%Y-%m-%d %H:%M:%S%.3f%:z",
-            TimeUnit::Microsecond => "%Y-%m-%d %H:%M:%S%.6f%:z",
-            TimeUnit::Nanosecond => "%Y-%m-%d %H:%M:%S%.9f%:z",
-        };
-
-        dt.format(format).to_string()
+    fn distinct_from_style(&self) -> DistinctFromStyle {
+        DistinctFromStyle::FullText
     }
 }
 
@@ -474,6 +638,12 @@ pub struct MySqlDialect {}
 impl Dialect for MySqlDialect {
     fn supports_qualify(&self) -> bool {
         false
+    }
+
+    /// MySQL `FLOAT` and `DOUBLE` cannot hold infinity or NaN, so a non-finite float literal
+    /// does not unparse.
+    fn non_finite_float_to_sql(&self, value: f64) -> Result<Option<ast::Expr>> {
+        not_impl_err!("MySQL has no literal for the float {value}")
     }
 
     fn identifier_quote_style(&self, _: &str) -> Option<char> {
@@ -500,6 +670,10 @@ impl Dialect for MySqlDialect {
         DateFieldExtractStyle::Extract
     }
 
+    fn distinct_from_style(&self) -> DistinctFromStyle {
+        DistinctFromStyle::Spaceship
+    }
+
     fn int64_cast_dtype(&self) -> ast::DataType {
         ast::DataType::Custom(ObjectName::from(vec![Ident::new("SIGNED")]), vec![])
     }
@@ -508,12 +682,41 @@ impl Dialect for MySqlDialect {
         ast::DataType::Custom(ObjectName::from(vec![Ident::new("SIGNED")]), vec![])
     }
 
+    fn int8_cast_dtype(&self) -> ast::DataType {
+        ast::DataType::Custom(ObjectName::from(vec![Ident::new("SIGNED")]), vec![])
+    }
+
+    fn int16_cast_dtype(&self) -> ast::DataType {
+        ast::DataType::Custom(ObjectName::from(vec![Ident::new("SIGNED")]), vec![])
+    }
+
+    fn uint8_cast_dtype(&self) -> ast::DataType {
+        ast::DataType::Custom(ObjectName::from(vec![Ident::new("UNSIGNED")]), vec![])
+    }
+
+    fn uint16_cast_dtype(&self) -> ast::DataType {
+        ast::DataType::Custom(ObjectName::from(vec![Ident::new("UNSIGNED")]), vec![])
+    }
+
+    fn uint32_cast_dtype(&self) -> ast::DataType {
+        ast::DataType::Custom(ObjectName::from(vec![Ident::new("UNSIGNED")]), vec![])
+    }
+
+    fn uint64_cast_dtype(&self) -> ast::DataType {
+        ast::DataType::Custom(ObjectName::from(vec![Ident::new("UNSIGNED")]), vec![])
+    }
+
     fn timestamp_cast_dtype(
         &self,
-        _time_unit: &TimeUnit,
+        time_unit: &TimeUnit,
         _tz: &Option<Arc<str>>,
     ) -> ast::DataType {
-        ast::DataType::Datetime(None)
+        let precision = match time_unit {
+            TimeUnit::Second => None,
+            TimeUnit::Millisecond => Some(3),
+            TimeUnit::Microsecond | TimeUnit::Nanosecond => Some(6),
+        };
+        ast::DataType::Datetime(precision)
     }
 
     fn requires_derived_table_alias(&self) -> bool {
@@ -530,6 +733,11 @@ impl Dialect for MySqlDialect {
             return date_part_to_sql(unparser, self.date_field_extract_style(), args);
         }
 
+        // https://dev.mysql.com/doc/refman/9.7/en/mathematical-functions.html#function_rand
+        if func_name == "random" {
+            return Ok(Some(unparser.scalar_function_to_sql("rand", args)?));
+        }
+
         Ok(None)
     }
 }
@@ -539,6 +747,24 @@ pub struct SqliteDialect {}
 impl Dialect for SqliteDialect {
     fn supports_qualify(&self) -> bool {
         false
+    }
+
+    /// SQLite casts a string that is not a number to `0.0`, so `CAST('Infinity' AS REAL)` is
+    /// `0.0`. A literal that overflows a double is infinity in SQLite. SQLite has no literal
+    /// for NaN, so a NaN literal does not unparse.
+    fn non_finite_float_to_sql(&self, value: f64) -> Result<Option<ast::Expr>> {
+        if value.is_nan() {
+            return not_impl_err!("SQLite has no literal for a NaN float");
+        }
+        let overflow = if value.is_sign_positive() {
+            "9e999"
+        } else {
+            "-9e999"
+        };
+        Ok(Some(ast::Expr::value(ast::Value::Number(
+            overflow.to_string(),
+            false,
+        ))))
     }
 
     fn identifier_quote_style(&self, _: &str) -> Option<char> {
@@ -555,6 +781,10 @@ impl Dialect for SqliteDialect {
 
     fn character_length_style(&self) -> CharacterLengthStyle {
         CharacterLengthStyle::Length
+    }
+
+    fn distinct_from_style(&self) -> DistinctFromStyle {
+        DistinctFromStyle::FullText
     }
 
     fn supports_column_alias_in_table_alias(&self) -> bool {
@@ -593,6 +823,14 @@ impl Dialect for SqliteDialect {
 pub struct BigQueryDialect {}
 
 impl Dialect for BigQueryDialect {
+    fn supports_nested_arrays(&self) -> bool {
+        false
+    }
+
+    fn array_type_style(&self) -> ArrayTypeStyle {
+        ArrayTypeStyle::AngleBracket
+    }
+
     fn identifier_quote_style(&self, _: &str) -> Option<char> {
         Some('`')
     }
@@ -609,7 +847,7 @@ impl Dialect for BigQueryDialect {
             let mut encoded_name = String::new();
             for c in alias.chars() {
                 if special_chars.contains(&c) {
-                    encoded_name.push_str(&format!("_{}", c as u32));
+                    write!(encoded_name, "_{}", c as u32).ok();
                 } else {
                     encoded_name.push(c);
                 }
@@ -623,12 +861,115 @@ impl Dialect for BigQueryDialect {
     fn unnest_as_table_factor(&self) -> bool {
         true
     }
+
+    fn supports_column_alias_in_table_alias(&self) -> bool {
+        false
+    }
+
+    fn float64_ast_dtype(&self) -> ast::DataType {
+        ast::DataType::Float64
+    }
+
+    fn utf8_cast_dtype(&self) -> ast::DataType {
+        ast::DataType::String(None)
+    }
+
+    fn large_utf8_cast_dtype(&self) -> ast::DataType {
+        ast::DataType::String(None)
+    }
+
+    fn timestamp_cast_dtype(
+        &self,
+        _time_unit: &TimeUnit,
+        _tz: &Option<Arc<str>>,
+    ) -> ast::DataType {
+        ast::DataType::Timestamp(None, TimezoneInfo::None)
+    }
+
+    fn date_field_extract_style(&self) -> DateFieldExtractStyle {
+        DateFieldExtractStyle::Extract
+    }
+
+    fn interval_style(&self) -> IntervalStyle {
+        IntervalStyle::SQLStandard
+    }
+
+    fn scalar_function_to_sql_overrides(
+        &self,
+        unparser: &Unparser,
+        func_name: &str,
+        args: &[Expr],
+    ) -> Result<Option<ast::Expr>> {
+        if func_name == "date_part" {
+            return date_part_to_sql(unparser, self.date_field_extract_style(), args);
+        }
+
+        // https://docs.cloud.google.com/bigquery/docs/reference/standard-sql/mathematical_functions#rand
+        if func_name == "random" {
+            return Ok(Some(unparser.scalar_function_to_sql("rand", args)?));
+        }
+
+        Ok(None)
+    }
 }
 
 impl BigQueryDialect {
     #[must_use]
     pub fn new() -> Self {
         Self {}
+    }
+}
+
+/// Dialect for Snowflake SQL.
+///
+/// Key differences from the default dialect:
+/// - Uses double-quote identifier quoting
+/// - Supports `NULLS FIRST`/`NULLS LAST` in `ORDER BY`
+/// - Does not support empty select lists (`SELECT FROM t`)
+/// - Does not support column aliases in table alias definitions
+///   (Snowflake accepts the syntax but silently ignores the renames in join contexts)
+/// - Unparses `UNNEST` plans as `LATERAL FLATTEN(INPUT => expr, ...)`
+pub struct SnowflakeDialect {}
+
+#[expect(clippy::new_without_default)]
+impl SnowflakeDialect {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {}
+    }
+}
+
+impl Dialect for SnowflakeDialect {
+    fn identifier_quote_style(&self, _: &str) -> Option<char> {
+        Some('"')
+    }
+
+    fn supports_nulls_first_in_sort(&self) -> bool {
+        true
+    }
+
+    fn supports_empty_select_list(&self) -> bool {
+        false
+    }
+
+    fn supports_column_alias_in_table_alias(&self) -> bool {
+        false
+    }
+
+    fn timestamp_cast_dtype(
+        &self,
+        _time_unit: &TimeUnit,
+        tz: &Option<Arc<str>>,
+    ) -> ast::DataType {
+        if tz.is_some() {
+            ast::DataType::Timestamp(None, TimezoneInfo::WithTimeZone)
+        } else {
+            ast::DataType::Timestamp(None, TimezoneInfo::None)
+        }
+    }
+
+    fn unnest_as_lateral_flatten(&self) -> bool {
+        true
     }
 }
 
@@ -642,8 +983,14 @@ pub struct CustomDialect {
     large_utf8_cast_dtype: ast::DataType,
     date_field_extract_style: DateFieldExtractStyle,
     character_length_style: CharacterLengthStyle,
+    int8_cast_dtype: ast::DataType,
     int64_cast_dtype: ast::DataType,
     int32_cast_dtype: ast::DataType,
+    int16_cast_dtype: ast::DataType,
+    uint8_cast_dtype: ast::DataType,
+    uint16_cast_dtype: ast::DataType,
+    uint32_cast_dtype: ast::DataType,
+    uint64_cast_dtype: ast::DataType,
     timestamp_cast_dtype: ast::DataType,
     timestamp_tz_cast_dtype: ast::DataType,
     date32_cast_dtype: ast::DataType,
@@ -653,6 +1000,9 @@ pub struct CustomDialect {
     window_func_support_window_frame: bool,
     full_qualified_col: bool,
     unnest_as_table_factor: bool,
+    unnest_as_lateral_flatten: bool,
+    array_type_style: ArrayTypeStyle,
+    supports_nested_arrays: bool,
 }
 
 impl Default for CustomDialect {
@@ -667,8 +1017,14 @@ impl Default for CustomDialect {
             large_utf8_cast_dtype: ast::DataType::Text,
             date_field_extract_style: DateFieldExtractStyle::DatePart,
             character_length_style: CharacterLengthStyle::CharacterLength,
+            int8_cast_dtype: ast::DataType::TinyInt(None),
             int64_cast_dtype: ast::DataType::BigInt(None),
             int32_cast_dtype: ast::DataType::Integer(None),
+            int16_cast_dtype: ast::DataType::SmallInt(None),
+            uint8_cast_dtype: ast::DataType::TinyIntUnsigned(None),
+            uint16_cast_dtype: ast::DataType::SmallIntUnsigned(None),
+            uint32_cast_dtype: ast::DataType::IntegerUnsigned(None),
+            uint64_cast_dtype: ast::DataType::BigIntUnsigned(None),
             timestamp_cast_dtype: ast::DataType::Timestamp(None, TimezoneInfo::None),
             timestamp_tz_cast_dtype: ast::DataType::Timestamp(
                 None,
@@ -681,11 +1037,22 @@ impl Default for CustomDialect {
             window_func_support_window_frame: true,
             full_qualified_col: false,
             unnest_as_table_factor: false,
+            unnest_as_lateral_flatten: false,
+            array_type_style: ArrayTypeStyle::Unsupported,
+            supports_nested_arrays: true,
         }
     }
 }
 
 impl Dialect for CustomDialect {
+    fn supports_nested_arrays(&self) -> bool {
+        self.supports_nested_arrays
+    }
+
+    fn array_type_style(&self) -> ArrayTypeStyle {
+        self.array_type_style
+    }
+
     fn identifier_quote_style(&self, _: &str) -> Option<char> {
         self.identifier_quote_style
     }
@@ -726,8 +1093,32 @@ impl Dialect for CustomDialect {
         self.int64_cast_dtype.clone()
     }
 
+    fn int8_cast_dtype(&self) -> ast::DataType {
+        self.int8_cast_dtype.clone()
+    }
+
     fn int32_cast_dtype(&self) -> ast::DataType {
         self.int32_cast_dtype.clone()
+    }
+
+    fn int16_cast_dtype(&self) -> ast::DataType {
+        self.int16_cast_dtype.clone()
+    }
+
+    fn uint8_cast_dtype(&self) -> ast::DataType {
+        self.uint8_cast_dtype.clone()
+    }
+
+    fn uint16_cast_dtype(&self) -> ast::DataType {
+        self.uint16_cast_dtype.clone()
+    }
+
+    fn uint32_cast_dtype(&self) -> ast::DataType {
+        self.uint32_cast_dtype.clone()
+    }
+
+    fn uint64_cast_dtype(&self) -> ast::DataType {
+        self.uint64_cast_dtype.clone()
     }
 
     fn timestamp_cast_dtype(
@@ -791,6 +1182,10 @@ impl Dialect for CustomDialect {
     fn unnest_as_table_factor(&self) -> bool {
         self.unnest_as_table_factor
     }
+
+    fn unnest_as_lateral_flatten(&self) -> bool {
+        self.unnest_as_lateral_flatten
+    }
 }
 
 /// `CustomDialectBuilder` to build `CustomDialect` using builder pattern
@@ -817,8 +1212,14 @@ pub struct CustomDialectBuilder {
     large_utf8_cast_dtype: ast::DataType,
     date_field_extract_style: DateFieldExtractStyle,
     character_length_style: CharacterLengthStyle,
+    int8_cast_dtype: ast::DataType,
     int64_cast_dtype: ast::DataType,
     int32_cast_dtype: ast::DataType,
+    int16_cast_dtype: ast::DataType,
+    uint8_cast_dtype: ast::DataType,
+    uint16_cast_dtype: ast::DataType,
+    uint32_cast_dtype: ast::DataType,
+    uint64_cast_dtype: ast::DataType,
     timestamp_cast_dtype: ast::DataType,
     timestamp_tz_cast_dtype: ast::DataType,
     date32_cast_dtype: ast::DataType,
@@ -828,6 +1229,9 @@ pub struct CustomDialectBuilder {
     window_func_support_window_frame: bool,
     full_qualified_col: bool,
     unnest_as_table_factor: bool,
+    unnest_as_lateral_flatten: bool,
+    array_type_style: ArrayTypeStyle,
+    supports_nested_arrays: bool,
 }
 
 impl Default for CustomDialectBuilder {
@@ -848,8 +1252,14 @@ impl CustomDialectBuilder {
             large_utf8_cast_dtype: ast::DataType::Text,
             date_field_extract_style: DateFieldExtractStyle::DatePart,
             character_length_style: CharacterLengthStyle::CharacterLength,
+            int8_cast_dtype: ast::DataType::TinyInt(None),
             int64_cast_dtype: ast::DataType::BigInt(None),
             int32_cast_dtype: ast::DataType::Integer(None),
+            int16_cast_dtype: ast::DataType::SmallInt(None),
+            uint8_cast_dtype: ast::DataType::TinyIntUnsigned(None),
+            uint16_cast_dtype: ast::DataType::SmallIntUnsigned(None),
+            uint32_cast_dtype: ast::DataType::IntegerUnsigned(None),
+            uint64_cast_dtype: ast::DataType::BigIntUnsigned(None),
             timestamp_cast_dtype: ast::DataType::Timestamp(None, TimezoneInfo::None),
             timestamp_tz_cast_dtype: ast::DataType::Timestamp(
                 None,
@@ -862,6 +1272,9 @@ impl CustomDialectBuilder {
             window_func_support_window_frame: true,
             full_qualified_col: false,
             unnest_as_table_factor: false,
+            unnest_as_lateral_flatten: false,
+            array_type_style: ArrayTypeStyle::Unsupported,
+            supports_nested_arrays: true,
         }
     }
 
@@ -876,8 +1289,14 @@ impl CustomDialectBuilder {
             large_utf8_cast_dtype: self.large_utf8_cast_dtype,
             date_field_extract_style: self.date_field_extract_style,
             character_length_style: self.character_length_style,
+            int8_cast_dtype: self.int8_cast_dtype,
             int64_cast_dtype: self.int64_cast_dtype,
             int32_cast_dtype: self.int32_cast_dtype,
+            int16_cast_dtype: self.int16_cast_dtype,
+            uint8_cast_dtype: self.uint8_cast_dtype,
+            uint16_cast_dtype: self.uint16_cast_dtype,
+            uint32_cast_dtype: self.uint32_cast_dtype,
+            uint64_cast_dtype: self.uint64_cast_dtype,
             timestamp_cast_dtype: self.timestamp_cast_dtype,
             timestamp_tz_cast_dtype: self.timestamp_tz_cast_dtype,
             date32_cast_dtype: self.date32_cast_dtype,
@@ -888,6 +1307,9 @@ impl CustomDialectBuilder {
             window_func_support_window_frame: self.window_func_support_window_frame,
             full_qualified_col: self.full_qualified_col,
             unnest_as_table_factor: self.unnest_as_table_factor,
+            unnest_as_lateral_flatten: self.unnest_as_lateral_flatten,
+            array_type_style: self.array_type_style,
+            supports_nested_arrays: self.supports_nested_arrays,
         }
     }
 
@@ -927,6 +1349,12 @@ impl CustomDialectBuilder {
         character_length_style: CharacterLengthStyle,
     ) -> Self {
         self.character_length_style = character_length_style;
+        self
+    }
+
+    /// Customize the dialect with a specific SQL type for Int8 casting: TinyInt, SmallInt, etc.
+    pub fn with_int8_cast_dtype(mut self, int8_cast_dtype: ast::DataType) -> Self {
+        self.int8_cast_dtype = int8_cast_dtype;
         self
     }
 
@@ -972,6 +1400,36 @@ impl CustomDialectBuilder {
         self
     }
 
+    /// Customize the dialect with a specific SQL type for Int16 casting: SmallInt, SIGNED, etc.
+    pub fn with_int16_cast_dtype(mut self, int16_cast_dtype: ast::DataType) -> Self {
+        self.int16_cast_dtype = int16_cast_dtype;
+        self
+    }
+
+    /// Customize the dialect with a specific SQL type for UInt8 casting: TinyIntUnsigned, UNSIGNED, etc.
+    pub fn with_uint8_cast_dtype(mut self, uint8_cast_dtype: ast::DataType) -> Self {
+        self.uint8_cast_dtype = uint8_cast_dtype;
+        self
+    }
+
+    /// Customize the dialect with a specific SQL type for UInt16 casting: SmallIntUnsigned, UNSIGNED, etc.
+    pub fn with_uint16_cast_dtype(mut self, uint16_cast_dtype: ast::DataType) -> Self {
+        self.uint16_cast_dtype = uint16_cast_dtype;
+        self
+    }
+
+    /// Customize the dialect with a specific SQL type for UInt32 casting: IntegerUnsigned, UNSIGNED, etc.
+    pub fn with_uint32_cast_dtype(mut self, uint32_cast_dtype: ast::DataType) -> Self {
+        self.uint32_cast_dtype = uint32_cast_dtype;
+        self
+    }
+
+    /// Customize the dialect with a specific SQL type for UInt64 casting: BigIntUnsigned, UNSIGNED, etc.
+    pub fn with_uint64_cast_dtype(mut self, uint64_cast_dtype: ast::DataType) -> Self {
+        self.uint64_cast_dtype = uint64_cast_dtype;
+        self
+    }
+
     /// Customize the dialect with a specific SQL type for Timestamp casting: Timestamp, Datetime, etc.
     pub fn with_timestamp_cast_dtype(
         mut self,
@@ -985,6 +1443,18 @@ impl CustomDialectBuilder {
 
     pub fn with_date32_cast_dtype(mut self, date32_cast_dtype: ast::DataType) -> Self {
         self.date32_cast_dtype = date32_cast_dtype;
+        self
+    }
+
+    /// Customize the syntax for Arrow list types in casts
+    pub fn with_array_type_style(mut self, array_type_style: ArrayTypeStyle) -> Self {
+        self.array_type_style = array_type_style;
+        self
+    }
+
+    /// Customize whether the dialect allows an array whose elements are arrays
+    pub fn with_supports_nested_arrays(mut self, supports_nested_arrays: bool) -> Self {
+        self.supports_nested_arrays = supports_nested_arrays;
         self
     }
 
@@ -1026,6 +1496,14 @@ impl CustomDialectBuilder {
 
     pub fn with_unnest_as_table_factor(mut self, unnest_as_table_factor: bool) -> Self {
         self.unnest_as_table_factor = unnest_as_table_factor;
+        self
+    }
+
+    pub fn with_unnest_as_lateral_flatten(
+        mut self,
+        unnest_as_lateral_flatten: bool,
+    ) -> Self {
+        self.unnest_as_lateral_flatten = unnest_as_lateral_flatten;
         self
     }
 }

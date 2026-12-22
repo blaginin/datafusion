@@ -1,28 +1,24 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use clap::Parser;
+use clap::{ColorChoice, Parser};
 use datafusion::common::instant::Instant;
 use datafusion::common::utils::get_available_parallelism;
 use datafusion::common::{DataFusionError, Result, exec_datafusion_err, exec_err};
+use datafusion::execution::memory_pool::DEFAULT_DRIFT_LOG_THRESHOLD;
+#[cfg(feature = "substrait")]
+use datafusion_sqllogictest::DataFusionSubstraitRoundTrip;
+use datafusion_sqllogictest::DataFusionUnparserRoundTrip;
+use datafusion_sqllogictest::TestFile;
 use datafusion_sqllogictest::{
-    CurrentlyExecutingSqlTracker, DataFusion, DataFusionSubstraitRoundTrip, Filter,
-    TestContext, df_value_validator, read_dir_recursive, setup_scratch_dir,
-    should_skip_file, should_skip_record, value_normalizer,
+    CountingAllocator, enable_memory_drift_logging, flush_thread_allocations,
+    memory_drift_tracker,
+};
+use datafusion_sqllogictest::{
+    CurrentlyExecutingSqlTracker, DFColumnType, DataFusion, Filter, TestContext,
+    df_value_validator, read_dir_recursive, run_each_configuration, setup_scratch_dir,
+    should_skip_file, should_skip_record, test_configurations, value_normalizer,
 };
 use futures::stream::StreamExt;
 use indicatif::{
@@ -42,22 +38,54 @@ use crate::postgres_container::{
 };
 use datafusion::common::runtime::SpawnedTask;
 use futures::FutureExt;
-use std::ffi::OsStr;
+use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::fs;
+use std::io::{IsTerminal, Write, stderr, stdout};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 #[cfg(feature = "postgres")]
 mod postgres_container;
 
+#[global_allocator]
+static ALLOC: CountingAllocator = CountingAllocator;
+
 const TEST_DIRECTORY: &str = "test_files/";
 const DATAFUSION_TESTING_TEST_DIRECTORY: &str = "../../datafusion-testing/data/";
 const PG_COMPAT_FILE_PREFIX: &str = "pg_compat_";
+const TPCH_PREFIX: &str = "tpch";
 const SQLITE_PREFIX: &str = "sqlite";
+const ENCRYPTED_PARQUET_FILE: &str = "encrypted_parquet.slt";
 const ERRS_PER_FILE_LIMIT: usize = 10;
+const TIMING_DEBUG_SLOW_FILES_ENV: &str = "SLT_TIMING_DEBUG_SLOW_FILES";
+
+#[derive(Debug)]
+struct FileTiming {
+    relative_path: PathBuf,
+    elapsed: Duration,
+}
+
+type DataFusionConfigChangeErrors = Arc<Mutex<Vec<String>>>;
+
+fn config_change_result(
+    config_change_errors: &DataFusionConfigChangeErrors,
+) -> Result<()> {
+    let errors = config_change_errors.lock().unwrap();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(DataFusionError::External(errors.join("\n\n").into()))
+    }
+}
 
 pub fn main() -> Result<()> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .on_thread_stop(flush_thread_allocations)
         .build()?
         .block_on(run_tests())
 }
@@ -96,6 +124,7 @@ async fn run_tests() -> Result<()> {
     env_logger::init();
 
     let options: Options = Parser::parse();
+    let timing_debug_slow_files = is_env_truthy(TIMING_DEBUG_SLOW_FILES_ENV);
     if options.list {
         // nextest parses stdout, so print messages to stderr
         eprintln!("NOTICE: --list option unsupported, quitting");
@@ -107,6 +136,17 @@ async fn run_tests() -> Result<()> {
     }
 
     options.warn_on_ignored();
+
+    if options.memory_drift {
+        enable_memory_drift_logging(options.memory_drift_log_threshold);
+    }
+
+    // Print parallelism info for debugging CI performance
+    eprintln!(
+        "Running with {} test threads (available parallelism: {})",
+        options.test_threads,
+        get_available_parallelism()
+    );
 
     #[cfg(feature = "postgres")]
     initialize_postgres_container(&options).await?;
@@ -122,6 +162,8 @@ async fn run_tests() -> Result<()> {
     )
     .unwrap()
     .progress_chars("##-");
+
+    let colored_output = options.is_colored();
 
     let start = Instant::now();
 
@@ -143,7 +185,14 @@ async fn run_tests() -> Result<()> {
     }
 
     let num_tests = test_files.len();
-    let errors: Vec<_> = futures::stream::iter(test_files)
+    // For CI environments without TTY, print progress periodically unless
+    // deterministic timing summary output is requested.
+    let is_ci = !stderr().is_terminal();
+    let print_periodic_progress = is_ci && !options.timing_summary;
+    let progress_interval = std::cmp::max(1, num_tests / 10);
+    let completed_count = Arc::new(AtomicUsize::new(0));
+
+    let file_results: Vec<_> = futures::stream::iter(test_files)
         .map(|test_file| {
             let validator = if options.include_sqlite
                 && test_file.relative_path.starts_with(SQLITE_PREFIX)
@@ -158,17 +207,35 @@ async fn run_tests() -> Result<()> {
             let filters = options.filters.clone();
 
             let relative_path = test_file.relative_path.clone();
+            let relative_path_for_timing = test_file.relative_path.clone();
 
             let currently_running_sql_tracker = CurrentlyExecutingSqlTracker::new();
             let currently_running_sql_tracker_clone =
                 currently_running_sql_tracker.clone();
+            let file_start = Instant::now();
             SpawnedTask::spawn(async move {
-                match (
+                let result = match (
                     options.postgres_runner,
                     options.complete,
                     options.substrait_round_trip,
+                    options.unparser_round_trip,
                 ) {
-                    (_, _, true) => {
+                    (_, _, _, true) => {
+                        run_matrix(
+                            Engine::UnparserRoundTrip {
+                                optimize: options.unparser_optimize,
+                            },
+                            test_file,
+                            validator,
+                            m_clone,
+                            m_style_clone,
+                            filters.as_ref(),
+                            currently_running_sql_tracker_clone,
+                            colored_output,
+                        )
+                        .await
+                    }
+                    (_, _, true, _) => {
                         run_test_file_substrait_round_trip(
                             test_file,
                             validator,
@@ -176,10 +243,12 @@ async fn run_tests() -> Result<()> {
                             m_style_clone,
                             filters.as_ref(),
                             currently_running_sql_tracker_clone,
+                            colored_output,
+                            options.substrait_optimize,
                         )
-                        .await?
+                        .await
                     }
-                    (false, false, _) => {
+                    (false, false, _, _) => {
                         run_test_file(
                             test_file,
                             validator,
@@ -187,10 +256,11 @@ async fn run_tests() -> Result<()> {
                             m_style_clone,
                             filters.as_ref(),
                             currently_running_sql_tracker_clone,
+                            colored_output,
                         )
-                        .await?
+                        .await
                     }
-                    (false, true, _) => {
+                    (false, true, _, _) => {
                         run_complete_file(
                             test_file,
                             validator,
@@ -198,9 +268,9 @@ async fn run_tests() -> Result<()> {
                             m_style_clone,
                             currently_running_sql_tracker_clone,
                         )
-                        .await?
+                        .await
                     }
-                    (true, false, _) => {
+                    (true, false, _, _) => {
                         run_test_file_with_postgres(
                             test_file,
                             validator,
@@ -209,9 +279,9 @@ async fn run_tests() -> Result<()> {
                             filters.as_ref(),
                             currently_running_sql_tracker_clone,
                         )
-                        .await?
+                        .await
                     }
-                    (true, true, _) => {
+                    (true, true, _, _) => {
                         run_complete_file_with_postgres(
                             test_file,
                             validator,
@@ -219,20 +289,81 @@ async fn run_tests() -> Result<()> {
                             m_style_clone,
                             currently_running_sql_tracker_clone,
                         )
-                        .await?
+                        .await
                     }
+                };
+
+                let elapsed = file_start.elapsed();
+                if timing_debug_slow_files && elapsed.as_secs() > 30 {
+                    eprintln!(
+                        "Slow file: {} took {:.1}s",
+                        relative_path_for_timing.display(),
+                        elapsed.as_secs_f64()
+                    );
                 }
-                Ok(()) as Result<()>
+
+                (result, elapsed)
             })
             .join()
-            .map(move |result| (result, relative_path, currently_running_sql_tracker))
+            .map(move |result| {
+                let elapsed = match &result {
+                    Ok((_, elapsed)) => *elapsed,
+                    Err(_) => Duration::ZERO,
+                };
+
+                (
+                    result.map(|(thread_result, _)| thread_result),
+                    relative_path,
+                    currently_running_sql_tracker,
+                    elapsed,
+                )
+            })
         })
         // run up to num_cpus streams in parallel
         .buffer_unordered(options.test_threads)
-        .flat_map(|(result, test_file_path, current_sql)| {
+        .inspect({
+            let completed_count = Arc::clone(&completed_count);
+            move |_| {
+                let completed = completed_count.fetch_add(1, Ordering::Relaxed) + 1;
+                // Print progress at 10% intervals, every 50 files, and completion.
+                if print_periodic_progress
+                    && (completed.is_multiple_of(progress_interval)
+                        || completed.is_multiple_of(50)
+                        || completed == num_tests)
+                {
+                    eprintln!(
+                        "Progress: {}/{} files completed ({:.0}%)",
+                        completed,
+                        num_tests,
+                        (completed as f64 / num_tests as f64) * 100.0
+                    );
+                }
+            }
+        })
+        .collect()
+        .await;
+
+    let mut file_timings: Vec<FileTiming> = file_results
+        .iter()
+        .map(|(_, path, _, elapsed)| FileTiming {
+            relative_path: path.clone(),
+            elapsed: *elapsed,
+        })
+        .collect();
+
+    file_timings.sort_by(|a, b| {
+        b.elapsed
+            .cmp(&a.elapsed)
+            .then_with(|| a.relative_path.cmp(&b.relative_path))
+    });
+
+    print_timing_summary(&options, &file_timings)?;
+
+    let errors: Vec<_> = file_results
+        .into_iter()
+        .filter_map(|(result, test_file_path, current_sql, _)| {
             // Filter out any Ok() leaving only the DataFusionErrors
-            futures::stream::iter(match result {
-                // Tokio panic error
+            match result {
                 Err(e) => {
                     let error = DataFusionError::External(Box::new(e));
                     let current_sql = current_sql.get_currently_running_sqls();
@@ -249,11 +380,13 @@ async fn run_tests() -> Result<()> {
                             test_file_path.display()
                         )))
                     } else {
-                        let sqls = current_sql
-                            .iter()
-                            .enumerate()
-                            .map(|(i, sql)| format!("\n[{}]: {}", i + 1, sql))
-                            .collect::<String>();
+                        let sqls = current_sql.iter().enumerate().fold(
+                            String::new(),
+                            |mut acc, (i, sql)| {
+                                write!(acc, "\n[{}]: {}", i + 1, sql).ok();
+                                acc
+                            },
+                        );
                         Some(error.context(format!(
                             "failure in {} for multiple currently running sqls: {}",
                             test_file_path.display(),
@@ -262,16 +395,25 @@ async fn run_tests() -> Result<()> {
                     }
                 }
                 Ok(thread_result) => thread_result.err(),
-            })
+            }
         })
-        .collect()
-        .await;
+        .collect();
 
     m.println(format!(
         "Completed {} test files in {}",
         num_tests,
         HumanDuration(start.elapsed())
     ))?;
+
+    if let Some(peak) = memory_drift_tracker().and_then(|t| t.peak_drift()) {
+        eprintln!("Peak memory drift: {peak}");
+        if options.test_threads > 1 {
+            eprintln!(
+                "Test files ran concurrently, so the file and consumer above can be wrong. \
+                 Run with --test-threads 1 to attribute drift to one file."
+            );
+        }
+    }
 
     #[cfg(feature = "postgres")]
     terminate_postgres_container().await?;
@@ -287,6 +429,67 @@ async fn run_tests() -> Result<()> {
     }
 }
 
+fn print_timing_summary(options: &Options, file_timings: &[FileTiming]) -> Result<()> {
+    if !options.timing_summary || file_timings.is_empty() {
+        return Ok(());
+    }
+
+    let mut output = stdout().lock();
+    writeln!(output, "Per-file elapsed summary (deterministic):")?;
+    for (idx, timing) in file_timings.iter().enumerate() {
+        writeln!(
+            output,
+            "{:>3}. {:>8.3}s  {}",
+            idx + 1,
+            timing.elapsed.as_secs_f64(),
+            timing.relative_path.display()
+        )?;
+    }
+    output.flush()?;
+
+    Ok(())
+}
+
+fn is_env_truthy(name: &str) -> bool {
+    std::env::var_os(name)
+        .and_then(|value| value.into_string().ok())
+        .is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
+
+/// Selects which engine a matrix run drives each combination with. Also names
+/// the label used for record-condition matching and for counting records.
+#[derive(Clone, Copy)]
+enum Engine {
+    DataFusion,
+    #[cfg(feature = "substrait")]
+    SubstraitRoundTrip {
+        optimize: bool,
+    },
+    UnparserRoundTrip {
+        optimize: bool,
+    },
+}
+
+impl Engine {
+    /// Label used both to match record conditions (`add_label`) and to count the
+    /// records the progress bar expects (`count_records`).
+    fn label(self) -> &'static str {
+        match self {
+            Engine::DataFusion => "Datafusion",
+            #[cfg(feature = "substrait")]
+            Engine::SubstraitRoundTrip { .. } => "DatafusionSubstraitRoundTrip",
+            Engine::UnparserRoundTrip { .. } => "DatafusionUnparserRoundTrip",
+        }
+    }
+}
+
+#[cfg(feature = "substrait")]
+#[expect(clippy::too_many_arguments, reason = "mirrors the other file runners")]
 async fn run_test_file_substrait_round_trip(
     test_file: TestFile,
     validator: Validator,
@@ -294,38 +497,42 @@ async fn run_test_file_substrait_round_trip(
     mp_style: ProgressStyle,
     filters: &[Filter],
     currently_executing_sql_tracker: CurrentlyExecutingSqlTracker,
+    colored_output: bool,
+    optimize: bool,
 ) -> Result<()> {
-    let TestFile {
-        path,
-        relative_path,
-    } = test_file;
-    let Some(test_ctx) = TestContext::try_new_for_test_file(&relative_path).await else {
-        info!("Skipping: {}", path.display());
-        return Ok(());
-    };
-    setup_scratch_dir(&relative_path)?;
+    run_matrix(
+        Engine::SubstraitRoundTrip { optimize },
+        test_file,
+        validator,
+        mp,
+        mp_style,
+        filters,
+        currently_executing_sql_tracker,
+        colored_output,
+    )
+    .await
+}
 
-    let count: u64 = get_record_count(&path, "DatafusionSubstraitRoundTrip".to_string());
-    let pb = mp.add(ProgressBar::new(count));
-
-    pb.set_style(mp_style);
-    pb.set_message(format!("{:?}", &relative_path));
-
-    let mut runner = sqllogictest::Runner::new(|| async {
-        Ok(DataFusionSubstraitRoundTrip::new(
-            test_ctx.session_ctx().clone(),
-            relative_path.clone(),
-            pb.clone(),
-        )
-        .with_currently_executing_sql_tracker(currently_executing_sql_tracker.clone()))
-    });
-    runner.add_label("DatafusionSubstraitRoundTrip");
-    runner.with_column_validator(strict_column_validator);
-    runner.with_normalizer(value_normalizer);
-    runner.with_validator(validator);
-    let res = run_file_in_runner(path, runner, filters).await;
-    pb.finish_and_clear();
-    res
+#[cfg(not(feature = "substrait"))]
+#[expect(
+    clippy::unused_async,
+    reason = "matches the substrait-enabled implementation"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches the enabled implementation"
+)]
+async fn run_test_file_substrait_round_trip(
+    _test_file: TestFile,
+    _validator: Validator,
+    _mp: MultiProgress,
+    _mp_style: ProgressStyle,
+    _filters: &[Filter],
+    _currently_executing_sql_tracker: CurrentlyExecutingSqlTracker,
+    _colored_output: bool,
+    _optimize: bool,
+) -> Result<()> {
+    exec_err!("Cannot run substrait round-trip: the 'substrait' feature is not enabled")
 }
 
 async fn run_test_file(
@@ -335,73 +542,284 @@ async fn run_test_file(
     mp_style: ProgressStyle,
     filters: &[Filter],
     currently_executing_sql_tracker: CurrentlyExecutingSqlTracker,
+    colored_output: bool,
+) -> Result<()> {
+    run_matrix(
+        Engine::DataFusion,
+        test_file,
+        validator,
+        mp,
+        mp_style,
+        filters,
+        currently_executing_sql_tracker,
+        colored_output,
+    )
+    .await
+}
+
+/// Runs `test_file` once per `# configMatrix:` combination with `engine`. The
+/// default and Substrait runners both delegate here, so neither bypasses the
+/// matrix loop. The Postgres runner does not participate: it runs a file once,
+/// ignoring any `# configMatrix:` directives.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors the sibling run_* runners plus the engine selector"
+)]
+async fn run_matrix(
+    engine: Engine,
+    test_file: TestFile,
+    validator: Validator,
+    mp: MultiProgress,
+    mp_style: ProgressStyle,
+    filters: &[Filter],
+    currently_executing_sql_tracker: CurrentlyExecutingSqlTracker,
+    colored_output: bool,
 ) -> Result<()> {
     let TestFile {
         path,
         relative_path,
     } = test_file;
-    let Some(test_ctx) = TestContext::try_new_for_test_file(&relative_path).await else {
-        info!("Skipping: {}", path.display());
-        return Ok(());
+
+    // Parsed once and replayed for every configuration.
+    let records = parse_records(&path)?;
+    let count = count_records(&records, engine.label());
+    let configurations = test_configurations(&path)?;
+
+    // Borrow the parse-once state so every combination reuses it. Each field is
+    // `Copy` or a shared reference, so the closure below stays callable per
+    // combination and its future stays `Send` for the spawned task.
+    let matrix = MatrixRunner {
+        engine,
+        path: &path,
+        relative_path: &relative_path,
+        records: &records,
+        filters,
+        currently_executing_sql_tracker: &currently_executing_sql_tracker,
+        validator,
+        colored_output,
+        mp: &mp,
+        mp_style: &mp_style,
+        count,
     };
-    setup_scratch_dir(&relative_path)?;
+    let matrix = &matrix;
 
-    let count: u64 = get_record_count(&path, "Datafusion".to_string());
-    let pb = mp.add(ProgressBar::new(count));
-
-    pb.set_style(mp_style);
-    pb.set_message(format!("{:?}", &relative_path));
-
-    let mut runner = sqllogictest::Runner::new(|| async {
-        Ok(DataFusion::new(
-            test_ctx.session_ctx().clone(),
-            relative_path.clone(),
-            pb.clone(),
-        )
-        .with_currently_executing_sql_tracker(currently_executing_sql_tracker.clone()))
-    });
-    runner.add_label("Datafusion");
-    runner.with_column_validator(strict_column_validator);
-    runner.with_normalizer(value_normalizer);
-    runner.with_validator(validator);
-    let result = run_file_in_runner(path, runner, filters).await;
-    pb.finish_and_clear();
-    result
+    // The single dispatch through the configMatrix loop.
+    run_each_configuration(configurations, |configuration| async move {
+        matrix.run_combination(configuration.settings()).await
+    })
+    .await
 }
 
-async fn run_file_in_runner<D: AsyncDB, M: MakeConnection<Conn = D>>(
-    path: PathBuf,
-    mut runner: sqllogictest::Runner<D, M>,
+/// Everything a matrix run needs to replay one file's records for a single
+/// combination. Holds the parse-once state by reference so it is shared across
+/// combinations rather than re-parsed.
+struct MatrixRunner<'a> {
+    engine: Engine,
+    path: &'a Path,
+    relative_path: &'a Path,
+    records: &'a [Record<DFColumnType>],
+    filters: &'a [Filter],
+    currently_executing_sql_tracker: &'a CurrentlyExecutingSqlTracker,
+    validator: Validator,
+    colored_output: bool,
+    mp: &'a MultiProgress,
+    mp_style: &'a ProgressStyle,
+    count: u64,
+}
+
+impl MatrixRunner<'_> {
+    /// Set up the context for one combination, apply its overrides, dispatch to
+    /// the engine, and finalize. `settings` are this combination's overrides.
+    async fn run_combination(&self, settings: &[(String, String)]) -> Result<()> {
+        let Some((test_ctx, pb)) = self.setup_combination(settings).await? else {
+            info!("Skipping: {}", self.path.display());
+            return Ok(());
+        };
+
+        match self.engine {
+            Engine::DataFusion => self.run_datafusion(&test_ctx, pb).await,
+            #[cfg(feature = "substrait")]
+            Engine::SubstraitRoundTrip { optimize } => {
+                self.run_substrait_round_trip(&test_ctx, pb, optimize).await
+            }
+            Engine::UnparserRoundTrip { optimize } => {
+                self.run_unparser_round_trip(&test_ctx, pb, optimize).await
+            }
+        }
+    }
+
+    /// Per-combination setup: build the test context, apply this combination's
+    /// configMatrix overrides, and create the progress bar. Returns `Ok(None)`
+    /// when the file should be skipped (unsupported feature); the caller logs it.
+    async fn setup_combination(
+        &self,
+        settings: &[(String, String)],
+    ) -> Result<Option<(TestContext, ProgressBar)>> {
+        let Some(test_ctx) = TestContext::try_new_for_test_file(self.relative_path).await
+        else {
+            return Ok(None);
+        };
+        setup_scratch_dir(self.relative_path)?;
+        // Before the engine is built: it snapshots config to detect drift.
+        test_ctx
+            .apply_config_overrides(settings, self.relative_path)
+            .await?;
+
+        let pb = self.mp.add(ProgressBar::new(self.count));
+        pb.set_style(self.mp_style.clone());
+        pb.set_message(self.relative_path.display().to_string());
+        Ok(Some((test_ctx, pb)))
+    }
+
+    /// Default engine. Also collects any config the file left modified and shuts
+    /// the runner's connections down afterward.
+    async fn run_datafusion(
+        &self,
+        test_ctx: &TestContext,
+        pb: ProgressBar,
+    ) -> Result<()> {
+        // If DataFusion configuration has changed during test file runs, errors
+        // will be pushed to this vec.
+        // HACK: managed externally because `sqllogictest` is an external
+        // dependency, and it doesn't have an API to directly access the inner
+        // runner.
+        let config_change_errors = Arc::new(Mutex::new(Vec::new()));
+        let mut runner = sqllogictest::Runner::new(|| async {
+            Ok(DataFusion::new(
+                test_ctx.session_ctx().clone(),
+                self.relative_path.to_path_buf(),
+                pb.clone(),
+            )
+            .with_currently_executing_sql_tracker(
+                self.currently_executing_sql_tracker.clone(),
+            )
+            .with_config_change_errors(Arc::clone(&config_change_errors)))
+        });
+        let result = self.drive_runner(&mut runner, &pb).await;
+
+        runner.shutdown_async().await;
+
+        // A correctness failure takes precedence; otherwise surface any config
+        // the file left modified.
+        result.and_then(|()| config_change_result(&config_change_errors))
+    }
+
+    /// Substrait round-trip engine: each query's logical plan is converted to
+    /// Substrait and back before execution.
+    #[cfg(feature = "substrait")]
+    async fn run_substrait_round_trip(
+        &self,
+        test_ctx: &TestContext,
+        pb: ProgressBar,
+        optimize: bool,
+    ) -> Result<()> {
+        let mut runner = sqllogictest::Runner::new(|| async {
+            Ok(DataFusionSubstraitRoundTrip::new(
+                test_ctx.session_ctx().clone(),
+                self.relative_path.to_path_buf(),
+                pb.clone(),
+            )
+            .with_optimization(optimize)
+            .with_currently_executing_sql_tracker(
+                self.currently_executing_sql_tracker.clone(),
+            ))
+        });
+        self.drive_runner(&mut runner, &pb).await
+    }
+
+    /// Unparser round-trip engine: each query's logical plan is unparsed to SQL
+    /// and the SQL is planned again before execution.
+    async fn run_unparser_round_trip(
+        &self,
+        test_ctx: &TestContext,
+        pb: ProgressBar,
+        optimize: bool,
+    ) -> Result<()> {
+        let mut runner = sqllogictest::Runner::new(|| async {
+            Ok(DataFusionUnparserRoundTrip::new(
+                test_ctx.session_ctx().clone(),
+                self.relative_path.to_path_buf(),
+                pb.clone(),
+            )
+            .with_optimization(optimize)
+            .with_currently_executing_sql_tracker(
+                self.currently_executing_sql_tracker.clone(),
+            ))
+        });
+        self.drive_runner(&mut runner, &pb).await
+    }
+
+    /// Label the runner, install the shared validators, replay the records, and
+    /// clear the progress bar. Engine-independent, so every engine shares it.
+    async fn drive_runner<D, M>(
+        &self,
+        runner: &mut sqllogictest::Runner<D, M>,
+        pb: &ProgressBar,
+    ) -> Result<()>
+    where
+        D: AsyncDB<ColumnType = DFColumnType>,
+        M: MakeConnection<Conn = D>,
+    {
+        runner.add_label(self.engine.label());
+        runner.with_column_validator(strict_column_validator);
+        runner.with_normalizer(value_normalizer);
+        runner.with_validator(self.validator);
+        let result = run_file_in_runner(
+            self.path,
+            self.records,
+            runner,
+            self.filters,
+            self.colored_output,
+        )
+        .await;
+        pb.finish_and_clear();
+        result
+    }
+}
+
+async fn run_file_in_runner<D, M>(
+    path: &Path,
+    records: &[Record<DFColumnType>],
+    runner: &mut sqllogictest::Runner<D, M>,
     filters: &[Filter],
-) -> Result<()> {
-    let path = path.canonicalize()?;
-    let records =
-        parse_file(&path).map_err(|e| DataFusionError::External(Box::new(e)))?;
+    colored_output: bool,
+) -> Result<()>
+where
+    D: AsyncDB<ColumnType = DFColumnType>,
+    M: MakeConnection<Conn = D>,
+{
     let mut errs = vec![];
-    for record in records.into_iter() {
+    for record in records {
         if let Record::Halt { .. } = record {
             break;
         }
-        if should_skip_record::<D>(&record, filters) {
+        if should_skip_record::<D>(record, filters) {
             continue;
         }
-        if let Err(err) = runner.run_async(record).await {
-            errs.push(format!("{err}"));
+        if let Err(err) = runner.run_async(record.clone()).await {
+            if colored_output {
+                errs.push(format!("{}", err.display(true)));
+            } else {
+                errs.push(format!("{err}"));
+            }
         }
     }
 
     if !errs.is_empty() {
+        let path = path.canonicalize()?;
         let mut msg = format!("{} errors in file {}\n\n", errs.len(), path.display());
         for (i, err) in errs.iter().enumerate() {
             if i >= ERRS_PER_FILE_LIMIT {
-                msg.push_str(&format!(
+                write!(
+                    msg,
                     "... other {} errors in {} not shown ...\n\n",
                     errs.len() - ERRS_PER_FILE_LIMIT,
                     path.display()
-                ));
+                )
+                .ok();
                 break;
             }
-            msg.push_str(&format!("{}. {err}\n\n", i + 1));
+            write!(msg, "{}. {err}\n\n", i + 1).ok();
         }
         return Err(DataFusionError::External(msg.into()));
     }
@@ -409,41 +827,28 @@ async fn run_file_in_runner<D: AsyncDB, M: MakeConnection<Conn = D>>(
     Ok(())
 }
 
-#[expect(clippy::needless_pass_by_value)]
-fn get_record_count(path: &PathBuf, label: String) -> u64 {
-    let records: Vec<Record<<DataFusion as AsyncDB>::ColumnType>> =
-        parse_file(path).unwrap();
-    let mut count: u64 = 0;
+fn parse_records(path: &Path) -> Result<Vec<Record<DFColumnType>>> {
+    parse_file(path).map_err(|e| DataFusionError::External(Box::new(e)))
+}
 
-    records.iter().for_each(|rec| match rec {
-        Record::Query { conditions, .. } => {
-            if conditions.is_empty()
-                || !conditions.contains(&Condition::SkipIf {
-                    label: label.clone(),
-                })
-                || conditions.contains(&Condition::OnlyIf {
-                    label: label.clone(),
-                })
-            {
-                count += 1;
+fn count_records(records: &[Record<DFColumnType>], label: &str) -> u64 {
+    let skip_if = Condition::SkipIf {
+        label: label.to_string(),
+    };
+    let only_if = Condition::OnlyIf {
+        label: label.to_string(),
+    };
+    records
+        .iter()
+        .filter(|rec| match rec {
+            Record::Query { conditions, .. } | Record::Statement { conditions, .. } => {
+                conditions.is_empty()
+                    || !conditions.contains(&skip_if)
+                    || conditions.contains(&only_if)
             }
-        }
-        Record::Statement { conditions, .. } => {
-            if conditions.is_empty()
-                || !conditions.contains(&Condition::SkipIf {
-                    label: label.clone(),
-                })
-                || conditions.contains(&Condition::OnlyIf {
-                    label: label.clone(),
-                })
-            {
-                count += 1;
-            }
-        }
-        _ => {}
-    });
-
-    count
+            _ => false,
+        })
+        .count() as u64
 }
 
 #[cfg(feature = "postgres")]
@@ -462,11 +867,12 @@ async fn run_test_file_with_postgres(
     } = test_file;
     setup_scratch_dir(&relative_path)?;
 
-    let count: u64 = get_record_count(&path, "postgresql".to_string());
+    let records = parse_records(&path)?;
+    let count = count_records(&records, "postgresql");
     let pb = mp.add(ProgressBar::new(count));
 
     pb.set_style(mp_style);
-    pb.set_message(format!("{:?}", &relative_path));
+    pb.set_message(relative_path.display().to_string());
 
     let mut runner = sqllogictest::Runner::new(|| {
         Postgres::connect_with_tracked_sql(
@@ -479,12 +885,16 @@ async fn run_test_file_with_postgres(
     runner.with_column_validator(strict_column_validator);
     runner.with_normalizer(value_normalizer);
     runner.with_validator(validator);
-    let result = run_file_in_runner(path, runner, filters).await;
+    let result = run_file_in_runner(&path, &records, &mut runner, filters, false).await;
     pb.finish_and_clear();
     result
 }
 
 #[cfg(not(feature = "postgres"))]
+#[expect(
+    clippy::unused_async,
+    reason = "matches the postgres-enabled implementation"
+)]
 async fn run_test_file_with_postgres(
     _test_file: TestFile,
     _validator: Validator,
@@ -511,25 +921,41 @@ async fn run_complete_file(
 
     info!("Using complete mode to complete: {}", path.display());
 
+    // `update_test_file` rewrites the file from a single run, so it cannot hold
+    // one expected-output set per configuration.
+    let declares_config_matrix =
+        test_configurations(&path)?.iter().any(|c| !c.is_empty());
+    if declares_config_matrix {
+        return exec_err!(
+            "Cannot use --complete on {}: it declares `# configMatrix:` \
+             directives, and completion would overwrite the file with the \
+             output of a single configuration",
+            relative_path.display()
+        );
+    }
+
     let Some(test_ctx) = TestContext::try_new_for_test_file(&relative_path).await else {
         info!("Skipping: {}", path.display());
         return Ok(());
     };
     setup_scratch_dir(&relative_path)?;
 
-    let count: u64 = get_record_count(&path, "Datafusion".to_string());
+    // `update_test_file` re-parses the file itself, so only the count is needed.
+    let count = count_records(&parse_records(&path)?, "Datafusion");
     let pb = mp.add(ProgressBar::new(count));
 
     pb.set_style(mp_style);
-    pb.set_message(format!("{:?}", &relative_path));
+    pb.set_message(relative_path.display().to_string());
 
+    let config_change_errors = Arc::new(Mutex::new(Vec::new()));
     let mut runner = sqllogictest::Runner::new(|| async {
         Ok(DataFusion::new(
             test_ctx.session_ctx().clone(),
             relative_path.clone(),
             pb.clone(),
         )
-        .with_currently_executing_sql_tracker(currently_executing_sql_tracker.clone()))
+        .with_currently_executing_sql_tracker(currently_executing_sql_tracker.clone())
+        .with_config_change_errors(Arc::clone(&config_change_errors)))
     });
 
     let col_separator = " ";
@@ -547,7 +973,9 @@ async fn run_complete_file(
 
     pb.finish_and_clear();
 
-    res
+    res?;
+    runner.shutdown_async().await;
+    config_change_result(&config_change_errors)
 }
 
 #[cfg(feature = "postgres")]
@@ -569,11 +997,11 @@ async fn run_complete_file_with_postgres(
     );
     setup_scratch_dir(&relative_path)?;
 
-    let count: u64 = get_record_count(&path, "postgresql".to_string());
+    let count = count_records(&parse_records(&path)?, "postgresql");
     let pb = mp.add(ProgressBar::new(count));
 
     pb.set_style(mp_style);
-    pb.set_message(format!("{:?}", &relative_path));
+    pb.set_message(relative_path.display().to_string());
 
     let mut runner = sqllogictest::Runner::new(|| {
         Postgres::connect_with_tracked_sql(
@@ -606,6 +1034,10 @@ async fn run_complete_file_with_postgres(
 }
 
 #[cfg(not(feature = "postgres"))]
+#[expect(
+    clippy::unused_async,
+    reason = "matches the postgres-enabled implementation"
+)]
 async fn run_complete_file_with_postgres(
     _test_file: TestFile,
     _validator: Validator,
@@ -617,77 +1049,68 @@ async fn run_complete_file_with_postgres(
     plan_err!("Can not run with postgres as postgres feature is not enabled")
 }
 
-/// Represents a parsed test file
-#[derive(Debug)]
-struct TestFile {
-    /// The absolute path to the file
-    pub path: PathBuf,
-    /// The relative path of the file (used for display)
-    pub relative_path: PathBuf,
-}
-
-impl TestFile {
-    fn new(path: PathBuf) -> Self {
-        let p = path.to_string_lossy();
-        let relative_path = PathBuf::from(if p.starts_with(TEST_DIRECTORY) {
-            p.strip_prefix(TEST_DIRECTORY).unwrap()
-        } else if p.starts_with(DATAFUSION_TESTING_TEST_DIRECTORY) {
-            p.strip_prefix(DATAFUSION_TESTING_TEST_DIRECTORY).unwrap()
-        } else {
-            ""
-        });
-
-        Self {
-            path,
-            relative_path,
-        }
-    }
-
-    fn is_slt_file(&self) -> bool {
-        self.path.extension() == Some(OsStr::new("slt"))
-    }
-
-    fn check_sqlite(&self, options: &Options) -> bool {
-        if !self.relative_path.starts_with(SQLITE_PREFIX) {
-            return true;
-        }
-
-        options.include_sqlite
-    }
-
-    fn check_tpch(&self, options: &Options) -> bool {
-        if !self.relative_path.starts_with("tpch") {
-            return true;
-        }
-
-        options.include_tpch
-    }
-}
-
 fn read_test_files(options: &Options) -> Result<Vec<TestFile>> {
-    let mut paths = read_dir_recursive(TEST_DIRECTORY)?
+    let prefixes: &[&str] = if options.include_sqlite {
+        &[TEST_DIRECTORY, DATAFUSION_TESTING_TEST_DIRECTORY]
+    } else {
+        &[TEST_DIRECTORY]
+    };
+
+    let directories = prefixes
+        .iter()
+        .map(|prefix| {
+            read_dir_recursive(prefix).map_err(|e| {
+                exec_datafusion_err!("Error reading test directory {prefix}: {e}")
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut paths = directories
         .into_iter()
-        .map(TestFile::new)
+        .flatten()
+        .map(|p| TestFile::new(p, prefixes))
         .filter(|f| options.check_test_file(&f.path))
         .filter(|f| f.is_slt_file())
-        .filter(|f| f.check_tpch(options))
-        .filter(|f| f.check_sqlite(options))
+        .filter(|f| !f.relative_path_starts_with(TPCH_PREFIX) || options.include_tpch)
+        .filter(|f| !f.relative_path_starts_with(SQLITE_PREFIX) || options.include_sqlite)
+        .filter(|f| {
+            !f.relative_path_starts_with(ENCRYPTED_PARQUET_FILE)
+                || cfg!(feature = "parquet_encryption")
+        })
         .filter(|f| options.check_pg_compat_file(f.path.as_path()))
         .collect::<Vec<_>>();
-    if options.include_sqlite {
-        let mut sqlite_paths = read_dir_recursive(DATAFUSION_TESTING_TEST_DIRECTORY)?
-            .into_iter()
-            .map(TestFile::new)
-            .filter(|f| options.check_test_file(&f.path))
-            .filter(|f| f.is_slt_file())
-            .filter(|f| f.check_sqlite(options))
-            .filter(|f| options.check_pg_compat_file(f.path.as_path()))
-            .collect::<Vec<_>>();
 
-        paths.append(&mut sqlite_paths)
+    if let Some(list) = &options.unparser_known_failures {
+        let known_failures = read_known_failures(list)?;
+        // A stale entry (renamed or deleted file) would otherwise go unnoticed.
+        if let Some(missing) = known_failures
+            .iter()
+            .find(|p| !Path::new(TEST_DIRECTORY).join(p).is_file())
+        {
+            return exec_err!(
+                "{} lists {}, which is not a file in {TEST_DIRECTORY}",
+                list.display(),
+                missing.display()
+            );
+        }
+        paths.retain(|f| !known_failures.contains(&f.relative_path));
     }
 
+    paths.sort_unstable();
     Ok(paths)
+}
+
+/// Reads a known-failures list: one path relative to `test_files` per line.
+/// Blank lines and lines that start with `#` are ignored.
+fn read_known_failures(list: &Path) -> Result<HashSet<PathBuf>> {
+    let content = fs::read_to_string(list)
+        .map_err(|e| exec_datafusion_err!("Error reading {}: {e}", list.display()))?;
+    Ok(content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(PathBuf::from)
+        .collect())
 }
 
 /// Parsed command line options
@@ -716,6 +1139,37 @@ struct Options {
         help = "Before executing each query, convert its logical plan to Substrait and from Substrait back to its logical plan"
     )]
     substrait_round_trip: bool,
+
+    #[clap(
+        long,
+        requires = "substrait_round_trip",
+        help = "Optimize logical plans before serializing them in Substrait round-trip mode"
+    )]
+    substrait_optimize: bool,
+
+    #[clap(
+        long,
+        conflicts_with = "complete",
+        conflicts_with = "postgres_runner",
+        conflicts_with = "substrait_round_trip",
+        help = "Before executing each query, unparse its logical plan to SQL and plan that SQL again"
+    )]
+    unparser_round_trip: bool,
+
+    #[clap(
+        long,
+        requires = "unparser_round_trip",
+        help = "Optimize logical plans before unparsing them in unparser round-trip mode"
+    )]
+    unparser_optimize: bool,
+
+    #[clap(
+        long,
+        value_name = "FILE",
+        requires = "unparser_round_trip",
+        help = "Skip the .slt files listed in FILE, one path relative to test_files per line"
+    )]
+    unparser_known_failures: Option<PathBuf>,
 
     #[clap(long, env = "INCLUDE_SQLITE", help = "Include sqlite files")]
     include_sqlite: bool,
@@ -772,6 +1226,40 @@ struct Options {
         default_value_t = get_available_parallelism()
     )]
     test_threads: usize,
+
+    #[clap(
+        long,
+        env = "SLT_TIMING_SUMMARY",
+        default_value_t = false,
+        help = "Print deterministic per-file timing summary"
+    )]
+    timing_summary: bool,
+
+    #[clap(
+        long,
+        env = "SLT_MEMORY_DRIFT",
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        help = "Log drift between MemoryPool reservations and allocated bytes (RUST_LOG=datafusion_execution::memory_pool=info to log each rise of --memory-drift-log-threshold bytes)"
+    )]
+    memory_drift: bool,
+
+    #[clap(
+        long,
+        env = "SLT_MEMORY_DRIFT_LOG_THRESHOLD",
+        value_name = "BYTES",
+        default_value_t = DEFAULT_DRIFT_LOG_THRESHOLD,
+        help = "Rise in memory drift, in bytes, needed before another line is logged"
+    )]
+    memory_drift_log_threshold: usize,
+
+    #[clap(
+        long,
+        value_name = "MODE",
+        help = "Control colored output",
+        default_value_t = ColorChoice::Auto
+    )]
+    color: ColorChoice,
 }
 
 impl Options {
@@ -811,6 +1299,37 @@ impl Options {
 
         if self.show_output {
             eprintln!("WARNING: Ignoring `--show-output` compatibility option");
+        }
+    }
+
+    /// Determine if colour output should be enabled, respecting --color, NO_COLOR, CARGO_TERM_COLOR, and terminal detection
+    fn is_colored(&self) -> bool {
+        // NO_COLOR takes precedence
+        if std::env::var_os("NO_COLOR").is_some() {
+            return false;
+        }
+
+        match self.color {
+            ColorChoice::Always => true,
+            ColorChoice::Never => false,
+            ColorChoice::Auto => {
+                // CARGO_TERM_COLOR takes precedence over auto-detection
+                let cargo_term_color = <ColorChoice as FromStr>::from_str(
+                    &std::env::var("CARGO_TERM_COLOR")
+                        .unwrap_or_else(|_| "auto".to_string()),
+                )
+                .unwrap_or(ColorChoice::Auto);
+                match cargo_term_color {
+                    ColorChoice::Always => true,
+                    ColorChoice::Never => false,
+                    ColorChoice::Auto => {
+                        // Auto for both CLI argument and CARGO_TERM_COLOR,
+                        // then use colors by default for non-dumb terminals
+                        stdout().is_terminal()
+                            && std::env::var("TERM").unwrap_or_default() != "dumb"
+                    }
+                }
+            }
         }
     }
 }

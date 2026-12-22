@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Tests for runtime configuration SQL interface
 
@@ -23,14 +10,24 @@ use std::time::Duration;
 use datafusion::execution::context::SessionContext;
 use datafusion::execution::context::TaskContext;
 use datafusion::prelude::SessionConfig;
-use datafusion_execution::cache::DefaultListFilesCache;
-use datafusion_execution::cache::cache_manager::CacheManagerConfig;
+use datafusion_common::{Result, assert_contains, exec_err};
+use datafusion_execution::cache::cache_manager::{
+    CacheManagerConfig, DEFAULT_FILE_STATISTICS_MEMORY_LIMIT,
+    DEFAULT_LIST_FILES_CACHE_MEMORY_LIMIT,
+};
+use datafusion_execution::cache::default_cache::DefaultCache;
+use datafusion_execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+use datafusion_execution::{SpillFile, TempFileFactory};
 use datafusion_physical_plan::common::collect;
+
+use super::plan_and_collect;
+use crate::helper::plan_metrics::plan_spill_count;
 
 #[tokio::test]
 async fn test_memory_limit_with_spill() {
-    let ctx = SessionContext::new();
+    let ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
 
     ctx.sql("SET datafusion.runtime.memory_limit = '1M'")
         .await
@@ -46,16 +43,20 @@ async fn test_memory_limit_with_spill() {
         .await
         .unwrap();
 
-    let query = "select * from generate_series(1,10000000) as t1(v1) order by v1;";
+    // Two MiB of input exceeds the one MiB pool without a large fixture.
+    let query = "select * from generate_series(1,262144) as t1(v1) order by v1 desc;";
     let df = ctx.sql(query).await.unwrap();
 
     let plan = df.create_physical_plan().await.unwrap();
     let task_ctx = Arc::new(TaskContext::from(&ctx.state()));
     let stream = plan.execute(0, task_ctx).unwrap();
 
-    let _results = collect(stream).await;
-    let metrics = plan.metrics().unwrap();
-    let spill_count = metrics.spill_count().unwrap();
+    let results = collect(stream).await.unwrap();
+    assert_eq!(
+        results.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        262_144
+    );
+    let spill_count = plan_spill_count(plan.as_ref());
     assert!(spill_count > 0, "Expected spills but none occurred");
 }
 
@@ -76,7 +77,7 @@ async fn test_no_spill_with_adequate_memory() {
         .await
         .unwrap();
 
-    let query = "select * from generate_series(1,100000) as t1(v1) order by v1;";
+    let query = "select * from generate_series(1,100000) as t1(v1) order by v1 desc;";
     let df = ctx.sql(query).await.unwrap();
 
     let plan = df.create_physical_plan().await.unwrap();
@@ -84,8 +85,7 @@ async fn test_no_spill_with_adequate_memory() {
     let stream = plan.execute(0, task_ctx).unwrap();
 
     let _results = collect(stream).await;
-    let metrics = plan.metrics().unwrap();
-    let spill_count = metrics.spill_count().unwrap();
+    let spill_count = plan_spill_count(plan.as_ref());
     assert_eq!(spill_count, 0, "Expected no spills but some occurred");
 }
 
@@ -112,7 +112,7 @@ async fn test_multiple_configs() {
     assert!(result.is_ok(), "Should not fail due to memory limit");
 
     let state = ctx.state();
-    let batch_size = state.config().options().execution.batch_size;
+    let batch_size = state.config().options().execution.batch_size.get();
     assert_eq!(batch_size, 2048);
 }
 
@@ -127,7 +127,7 @@ async fn test_memory_limit_enforcement() {
         .await
         .unwrap();
 
-    let query = "select * from generate_series(1,100000) as t1(v1) order by v1;";
+    let query = "select * from generate_series(1,100000) as t1(v1) order by v1 desc;";
     let result = ctx.sql(query).await.unwrap().collect().await;
 
     assert!(result.is_err(), "Should fail due to memory limit");
@@ -145,7 +145,7 @@ async fn test_memory_limit_enforcement() {
 }
 
 #[tokio::test]
-async fn test_invalid_memory_limit() {
+async fn test_invalid_memory_limit_when_unit_is_invalid() {
     let ctx = SessionContext::new();
 
     let result = ctx
@@ -154,7 +154,26 @@ async fn test_invalid_memory_limit() {
 
     assert!(result.is_err());
     let error_message = result.unwrap_err().to_string();
-    assert!(error_message.contains("Unsupported unit 'X'"));
+    assert!(error_message.contains(
+        "Invalid value '100X' for 'datafusion.runtime.memory_limit': \
+         invalid byte size: unsupported unit 'X', expected K, M or G"
+    ));
+}
+
+#[tokio::test]
+async fn test_invalid_memory_limit_when_limit_is_not_numeric() {
+    let ctx = SessionContext::new();
+
+    let result = ctx
+        .sql("SET datafusion.runtime.memory_limit = 'invalidM'")
+        .await;
+
+    assert!(result.is_err());
+    let error_message = result.unwrap_err().to_string();
+    assert!(error_message.contains(
+        "Invalid value 'invalidM' for 'datafusion.runtime.memory_limit': \
+         invalid byte size: expected digits"
+    ));
 }
 
 #[tokio::test]
@@ -182,7 +201,7 @@ async fn test_max_temp_directory_size_enforcement() {
         .await
         .unwrap();
 
-    let query = "select * from generate_series(1,100000) as t1(v1) order by v1;";
+    let query = "select * from generate_series(1,100000) as t1(v1) order by v1 desc;";
     let result = ctx.sql(query).await.unwrap().collect().await;
 
     assert!(
@@ -203,6 +222,98 @@ async fn test_max_temp_directory_size_enforcement() {
         result.is_ok(),
         "Should not fail due to max temp directory size limit"
     );
+}
+
+#[tokio::test]
+async fn test_temp_directory_runtime_config() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let ctx = SessionContext::new();
+    let spills_to_dir = |ctx: &SessionContext| {
+        let file = ctx.runtime_env().disk_manager.create_tmp_file("Testing");
+        file.unwrap().path().unwrap().starts_with(dir.path())
+    };
+
+    let set_dir = format!(
+        "SET datafusion.runtime.temp_directory = '{}'",
+        dir.path().display()
+    );
+    plan_and_collect(&ctx, &set_dir).await.unwrap();
+    plan_and_collect(
+        &ctx,
+        "SET datafusion.runtime.max_temp_directory_size = '10G'",
+    )
+    .await
+    .unwrap();
+    assert!(spills_to_dir(&ctx));
+
+    plan_and_collect(&ctx, "RESET datafusion.runtime.temp_directory")
+        .await
+        .unwrap();
+    assert!(!spills_to_dir(&ctx));
+}
+
+#[tokio::test]
+async fn test_disk_limit_keeps_disk_manager_mode() {
+    struct FailingFactory;
+    impl TempFileFactory for FailingFactory {
+        fn create_temp_file(&self, _: &str) -> Result<Arc<dyn SpillFile>> {
+            exec_err!("custom factory")
+        }
+    }
+
+    for (disk_manager, expected_error) in [
+        (
+            DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+            "DiskManager is disabled",
+        ),
+        (
+            DiskManagerBuilder::default()
+                .with_temp_file_factory(Arc::new(FailingFactory)),
+            "custom factory",
+        ),
+    ] {
+        let rt = RuntimeEnvBuilder::new()
+            .with_disk_manager_builder(disk_manager)
+            .build_arc()
+            .unwrap();
+        let ctx = SessionContext::new_with_config_rt(SessionConfig::default(), rt);
+        plan_and_collect(
+            &ctx,
+            "SET datafusion.runtime.max_temp_directory_size = '10G'",
+        )
+        .await
+        .unwrap();
+        let result = ctx.runtime_env().disk_manager.create_tmp_file("Testing");
+        assert_contains!(result.err().unwrap().to_string(), expected_error);
+    }
+}
+
+#[tokio::test]
+async fn test_max_spill_merge_fan_in_runtime_config() {
+    let ctx = SessionContext::new();
+
+    ctx.sql("SET datafusion.runtime.max_spill_merge_fan_in = '8'")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(ctx.runtime_env().disk_manager.max_spill_merge_fan_in(), 8);
+
+    ctx.sql("RESET datafusion.runtime.max_spill_merge_fan_in")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(ctx.runtime_env().disk_manager.max_spill_merge_fan_in(), 0);
+
+    let error = ctx
+        .sql("SET datafusion.runtime.max_spill_merge_fan_in = '-1'")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Failed to parse non-negative integer"));
 }
 
 #[tokio::test]
@@ -240,7 +351,8 @@ async fn test_test_metadata_cache_limit() {
 
 #[tokio::test]
 async fn test_list_files_cache_limit() {
-    let list_files_cache = Arc::new(DefaultListFilesCache::default());
+    let list_files_cache =
+        Arc::new(DefaultCache::new(DEFAULT_LIST_FILES_CACHE_MEMORY_LIMIT));
 
     let rt = RuntimeEnvBuilder::new()
         .with_cache_manager(
@@ -283,7 +395,8 @@ async fn test_list_files_cache_limit() {
 
 #[tokio::test]
 async fn test_list_files_cache_ttl() {
-    let list_files_cache = Arc::new(DefaultListFilesCache::default());
+    let list_files_cache =
+        Arc::new(DefaultCache::new(DEFAULT_LIST_FILES_CACHE_MEMORY_LIMIT));
 
     let rt = RuntimeEnvBuilder::new()
         .with_cache_manager(
@@ -316,13 +429,59 @@ async fn test_list_files_cache_ttl() {
     };
 
     update_limit(&ctx, "1m").await;
-    assert_eq!(get_limit(&ctx), Duration::from_secs(60));
+    assert_eq!(get_limit(&ctx), Duration::from_mins(1));
 
     update_limit(&ctx, "30s").await;
     assert_eq!(get_limit(&ctx), Duration::from_secs(30));
 
     update_limit(&ctx, "1m30s").await;
     assert_eq!(get_limit(&ctx), Duration::from_secs(90));
+}
+
+#[tokio::test]
+async fn test_file_statistics_cache_limit() {
+    let file_statistics_cache =
+        Arc::new(DefaultCache::new(DEFAULT_FILE_STATISTICS_MEMORY_LIMIT));
+
+    let rt = RuntimeEnvBuilder::new()
+        .with_cache_manager(
+            CacheManagerConfig::default()
+                .with_file_statistics_cache(Some(file_statistics_cache)),
+        )
+        .build_arc()
+        .unwrap();
+
+    let ctx = SessionContext::new_with_config_rt(SessionConfig::default(), rt);
+
+    let update_limit = async |ctx: &SessionContext, limit: &str| {
+        ctx.sql(
+            format!("SET datafusion.runtime.file_statistics_cache_limit = '{limit}'")
+                .as_str(),
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    };
+
+    let get_limit = |ctx: &SessionContext| -> usize {
+        ctx.task_ctx()
+            .runtime_env()
+            .cache_manager
+            .get_file_statistic_cache()
+            .unwrap()
+            .cache_limit()
+    };
+
+    update_limit(&ctx, "1M").await;
+    assert_eq!(get_limit(&ctx), 1024 * 1024);
+
+    update_limit(&ctx, "42G").await;
+    assert_eq!(get_limit(&ctx), 42 * 1024 * 1024 * 1024);
+
+    update_limit(&ctx, "23K").await;
+    assert_eq!(get_limit(&ctx), 23 * 1024);
 }
 
 #[tokio::test]

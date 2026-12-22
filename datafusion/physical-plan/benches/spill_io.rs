@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use arrow::array::{
     Date32Builder, Decimal128Builder, Int32Builder, Int64Builder, RecordBatch,
@@ -547,7 +534,7 @@ fn benchmark_spill_batches_for_all_codec(
         let write_throughput = (mem_bytes as u128 / write_time.as_millis().max(1)) * 1000;
 
         // calculate compression ratio
-        let disk_bytes = std::fs::metadata(spill_file.path())
+        let disk_bytes = std::fs::metadata(spill_file.path().unwrap())
             .expect("metadata read fail")
             .len() as usize;
         let ratio = mem_bytes as f64 / disk_bytes.max(1) as f64;

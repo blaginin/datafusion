@@ -1,19 +1,6 @@
-# Licensed to the Apache Software Foundation (ASF) under one
-# or more contributor license agreements.  See the NOTICE file
-# distributed with this work for additional information
-# regarding copyright ownership.  The ASF licenses this file
-# to you under the Apache License, Version 2.0 (the
-# "License"); you may not use this file except in compliance
-# with the License.  You may obtain a copy of the License at
-#
-#   http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing,
-# software distributed under the License is distributed on an
-# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-# KIND, either express or implied.  See the License for the
-# specific language governing permissions and limitations
-# under the License.
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+# SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 # a backslash in a string literal is not a special character
 query T
@@ -63,6 +50,43 @@ query T
 SELECT substr('alphabet', 3, 20)
 ----
 phabet
+
+# start_pos and length accept any integer type, e.g. UInt64 from cardinality
+# https://github.com/apache/datafusion/issues/28327
+query T
+SELECT substr(NULL, cardinality(NULL))
+----
+NULL
+
+query TTTTTTTT
+SELECT
+    substr('alphabet', arrow_cast(3, 'UInt64')),
+    substr('alphabet', 3, arrow_cast(2, 'UInt64')),
+    substr('alphabet', arrow_cast(3, 'UInt32')),
+    substr('alphabet', arrow_cast(3, 'UInt16')),
+    substr('alphabet', arrow_cast(3, 'UInt8')),
+    substr('alphabet', arrow_cast(3, 'Int16')),
+    substr('alphabet', arrow_cast(3, 'Int8')),
+    substr('alphabet', cardinality([1, 2, 3]))
+----
+phabet ph phabet phabet phabet phabet phabet phabet
+
+# non-constant UInt64, negative narrow signed start, typed unsigned NULL
+query TTT
+SELECT
+    substr('alphabet', cardinality(arr)),
+    substr('alphabet', arrow_cast(-1, 'Int8'), 4),
+    substr('alphabet', arrow_cast(NULL, 'UInt64'))
+FROM (VALUES ([1, 2, 3])) AS t(arr)
+----
+phabet al NULL
+
+# a UInt64 start beyond Int64 range is a cast error, not a silent wrap
+query error Can't cast value 18446744073709551615 to type Int64
+SELECT substr('alphabet', arrow_cast(18446744073709551615, 'UInt64'))
+
+query error Function 'substr' requires Int64, but received Float64
+SELECT substr('alphabet', 1.5)
 
 query TT
 select
@@ -138,10 +162,10 @@ SELECT substr(1, 3)
 statement error Function 'substr' failed to match any signature
 SELECT substr(1, 3, 4)
 
-statement error Execution error: negative substring length not allowed
+statement error Execution error: negative count not allowed
 select substr(arrow_cast('foo', 'Utf8View'), 1, -1);
 
-statement error Execution error: negative substring length not allowed
+statement error Execution error: negative count not allowed
 select substr('', 1, -1);
 
 # StringView scalar to StringView scalar
@@ -312,6 +336,167 @@ SELECT lpad(NULL, 5, 'xy')
 ----
 NULL
 
+# lpad counts Unicode codepoints, not grapheme clusters.
+# chr(769) is U+0301 COMBINING ACUTE ACCENT — 'e' || chr(769) is 2 codepoints
+# but renders as a single grapheme cluster.
+
+# Input with combining character: 'e' + combining accent + 'x' = 3 codepoints.
+# Padding to 4 means 1 space prepended.
+query BII
+SELECT lpad('e' || chr(769) || 'x', 4) = ' ' || 'e' || chr(769) || 'x',
+       character_length('e' || chr(769) || 'x'),
+       character_length(lpad('e' || chr(769) || 'x', 4))
+----
+true 3 4
+
+# Truncating input with combining character: 'e' + combining accent + 'x' + 'y'
+# = 4 codepoints. Truncating to 3 keeps first 3 codepoints: 'e' + combining accent + 'x'.
+query BI
+SELECT lpad('e' || chr(769) || 'xy', 3) = 'e' || chr(769) || 'x',
+       character_length(lpad('e' || chr(769) || 'xy', 3))
+----
+true 3
+
+# Fill string with combining character: fill is 'e' + combining accent = 2 codepoints.
+# Padding 'x' (1 codepoint) to length 5 means 4 fill codepoints = 2 cycles of fill.
+query BI
+SELECT lpad('x', 5, 'e' || chr(769)) = 'e' || chr(769) || 'e' || chr(769) || 'x',
+       character_length(lpad('x', 5, 'e' || chr(769)))
+----
+true 5
+
+# lpad with string, length, and fill arrays in every string width
+query BBB
+SELECT
+  lpad(arrow_cast(column1, 'Utf8'), column2, arrow_cast(column3, 'Utf8')) IS NOT DISTINCT FROM column4,
+  lpad(arrow_cast(column1, 'LargeUtf8'), column2, arrow_cast(column3, 'LargeUtf8')) IS NOT DISTINCT FROM column4,
+  lpad(arrow_cast(column1, 'Utf8View'), column2, arrow_cast(column3, 'Utf8View')) IS NOT DISTINCT FROM column4
+FROM (VALUES
+  ('hi', 5, 'xy', 'xyxhi'),
+  ('abcdef', 3, 'z', 'abc'),
+  ('é', 4, '好', '好好好é'),
+  ('hi', 5, '', 'hi'),
+  (NULL, 5, 'x', NULL),
+  ('hi', NULL, 'x', NULL),
+  ('hi', 5, NULL, NULL)
+) AS t(column1, column2, column3, column4);
+----
+true true true
+true true true
+true true true
+true true true
+true true true
+true true true
+true true true
+
+# lpad array path with the default fill
+query BBB
+SELECT
+  lpad(arrow_cast(column1, 'Utf8'), column2) IS NOT DISTINCT FROM column3,
+  lpad(arrow_cast(column1, 'LargeUtf8'), column2) IS NOT DISTINCT FROM column3,
+  lpad(arrow_cast(column1, 'Utf8View'), column2) IS NOT DISTINCT FROM column3
+FROM (VALUES ('hi', 5, '   hi'), ('abcdef', 3, 'abc'), (NULL, 5, NULL)) AS t(column1, column2, column3);
+----
+true true true
+true true true
+true true true
+
+# lpad array path where only part of a multi-character fill fits
+query TT
+SELECT lpad(column1, column2, column3), lpad(arrow_cast(column1, 'Utf8View'), column2, arrow_cast(column3, 'Utf8View'))
+FROM (VALUES ('josé', 6, 'ñéx'), ('josé', 9, 'ñéx')) AS t(column1, column2, column3);
+----
+ñéjosé ñéjosé
+ñéxñéjosé ñéxñéjosé
+
+# lpad array path with a Unicode string, a zero length and a NULL length
+query T
+SELECT lpad(column1, column2) FROM (VALUES ('josé', 6), ('hi', 0), ('hello', 3), ('hi', NULL)) AS t(column1, column2);
+----
+  josé
+(empty)
+hel
+NULL
+
+# lpad array path with different string widths for the input and the fill
+query BBB
+SELECT
+  lpad(arrow_cast(column1, 'Utf8View'), column2, arrow_cast(column3, 'LargeUtf8')) IS NOT DISTINCT FROM column4,
+  lpad(arrow_cast(column1, 'LargeUtf8'), column2, arrow_cast(column3, 'Utf8View')) IS NOT DISTINCT FROM column4,
+  lpad(arrow_cast(column1, 'Utf8'), column2, arrow_cast(column3, 'Utf8View')) IS NOT DISTINCT FROM column4
+FROM (VALUES ('hi', 5, 'xy', 'xyxhi'), ('josé', 5, 'ñ', 'ñjosé'), (NULL, 4, 'ab', NULL)) AS t(column1, column2, column3, column4);
+----
+true true true
+true true true
+true true true
+
+# a length column above i32::MAX is an error on the array path
+query error lpad requested length 2147483648 too large
+SELECT lpad('hi', column1) FROM (VALUES (2147483648), (1)) AS t(column1);
+
+# a negative length column is treated as 0 on the array path
+query T
+SELECT lpad('hi', column1, 'x') FROM (VALUES (-1), (3)) AS t(column1);
+----
+(empty)
+xhi
+
+# a length column far above i32::MAX is an error on the array path
+query error lpad requested length 9223372036854775807 too large
+SELECT lpad('hi', column1) FROM (VALUES (9223372036854775807), (1)) AS t(column1);
+
+# a large scalar target length skips the scalar fast path
+query I
+SELECT character_length(lpad('x', 16385, 'a'));
+----
+16385
+
+# a length above i32::MAX is an error only on a row whose string and fill are
+# non-NULL, whether the length is a literal or a column
+query T
+SELECT lpad(s, 2147483648) FROM (VALUES (NULL::text)) AS t(s);
+----
+NULL
+
+query T
+SELECT lpad(s, n) FROM (VALUES (NULL::text, 2147483648)) AS t(s, n);
+----
+NULL
+
+query T
+SELECT lpad(s, 2147483648, f) FROM (VALUES ('a', NULL::text)) AS t(s, f);
+----
+NULL
+
+query T
+SELECT lpad(s, n, f) FROM (VALUES ('a', 2147483648, NULL::text)) AS t(s, n, f);
+----
+NULL
+
+query TT
+SELECT lpad(NULL, 2147483648), lpad('a', 2147483648, NULL);
+----
+NULL NULL
+
+query error lpad requested length 2147483648 too large
+SELECT lpad(s, 2147483648) FROM (VALUES (NULL::text), ('a')) AS t(s);
+
+# invalid argument count/type and excessive target length
+query error 'lpad' does not support zero arguments
+SELECT lpad();
+
+query error Failed to coerce arguments to satisfy a call to 'lpad' function: coercion from Utf8 to the signature
+SELECT lpad('x');
+
+query error Failed to coerce arguments to satisfy a call to 'lpad' function: coercion from Utf8, Int64, Utf8, Utf8 to the signature
+SELECT lpad('x', 2, 'y', 'z');
+
+query error Failed to coerce arguments to satisfy a call to 'lpad' function: coercion from Utf8, Utf8 to the signature
+SELECT lpad('x', 'bad');
+
+query error lpad requested length 2147483648 too large
+SELECT lpad('x', 2147483648, 'y');
+
 query T
 SELECT regexp_replace('foobar', 'bar', 'xx', 'gi')
 ----
@@ -348,10 +533,44 @@ SELECT repeat('foo', 3)
 foofoofoo
 
 query T
+SELECT repeat(arrow_cast('foo', 'LargeUtf8'), 3)
+----
+foofoofoo
+
+query T
+SELECT repeat(arrow_cast('foo', 'Utf8View'), 3)
+----
+foofoofoo
+
+query T
 SELECT repeat(arrow_cast('foo', 'Dictionary(Int32, Utf8)'), 3)
 ----
 foofoofoo
 
+query error DataFusion error: Execution error: string size overflow on repeat, max size is 2147483647, but got \d+
+SELECT repeat(x, 9223372036854775807)
+FROM (VALUES ('abc')) AS t(x);
+
+query error
+SELECT repeat('a', 1048576) AS s FROM generate_series(1, 2048);
+----
+DataFusion error: Arrow error: Offset overflow error: 2147483648
+
+
+query T
+SELECT arrow_typeof(repeat('foo', 3))
+----
+Utf8
+
+query T
+SELECT arrow_typeof(repeat(arrow_cast('foo', 'LargeUtf8'), 3))
+----
+LargeUtf8
+
+query T
+SELECT arrow_typeof(repeat(arrow_cast('foo', 'Utf8View'), 3))
+----
+Utf8View
 
 query T
 SELECT replace('foobar', 'bar', 'hello')
@@ -373,6 +592,26 @@ SELECT replace(arrow_cast('foobar', 'LargeUtf8'), arrow_cast('bar', 'LargeUtf8')
 ----
 foohello
 
+# PostgreSQL compatibility: empty search string is a no-op (issue #22253)
+query T
+SELECT replace('abc', '', 'x')
+----
+abc
+
+query T
+SELECT replace(arrow_cast('abc', 'Dictionary(Int32, Utf8)'), '', 'x')
+----
+abc
+
+query T
+SELECT replace(arrow_cast('abc', 'Utf8View'), arrow_cast('', 'Utf8View'), arrow_cast('x', 'Utf8View'))
+----
+abc
+
+query T
+SELECT replace(arrow_cast('abc', 'LargeUtf8'), arrow_cast('', 'LargeUtf8'), arrow_cast('x', 'LargeUtf8'))
+----
+abc
 
 query T
 SELECT reverse('abcde')
@@ -390,9 +629,29 @@ SELECT reverse(arrow_cast('abcde', 'Utf8View'))
 edcba
 
 query T
+SELECT arrow_typeof(reverse('abcde'))
+----
+Utf8
+
+query T
+SELECT arrow_typeof(reverse(arrow_cast('abcde', 'LargeUtf8')))
+----
+LargeUtf8
+
+query T
+SELECT arrow_typeof(reverse(arrow_cast('abcde', 'Utf8View')))
+----
+Utf8View
+
+query T
 SELECT reverse(arrow_cast('abcde', 'Dictionary(Int32, Utf8)'))
 ----
 edcba
+
+query T
+SELECT arrow_typeof(reverse(arrow_cast('abcde', 'Dictionary(Int32, Utf8)')))
+----
+Dictionary(Int32, Utf8)
 
 query T
 SELECT reverse('loẅks')
@@ -543,6 +802,167 @@ query T
 SELECT rpad(arrow_cast(NULL, 'Utf8View'), 5, 'xy')
 ----
 NULL
+
+# rpad counts Unicode codepoints, not grapheme clusters.
+# chr(769) is U+0301 COMBINING ACUTE ACCENT.
+
+# Input with combining character: 'e' + combining accent + 'x' = 3 codepoints.
+# Padding to 4 means 1 space appended.
+query BII
+SELECT rpad('e' || chr(769) || 'x', 4) = 'e' || chr(769) || 'x' || ' ',
+       character_length('e' || chr(769) || 'x'),
+       character_length(rpad('e' || chr(769) || 'x', 4))
+----
+true 3 4
+
+# Truncating input with combining character: 'e' + combining accent + 'x' + 'y'
+# = 4 codepoints. Truncating to 3 keeps first 3 codepoints: 'e' + combining accent + 'x'.
+query BI
+SELECT rpad('e' || chr(769) || 'xy', 3) = 'e' || chr(769) || 'x',
+       character_length(rpad('e' || chr(769) || 'xy', 3))
+----
+true 3
+
+# Fill string with combining character: fill is 'e' + combining accent = 2 codepoints.
+# Padding 'x' (1 codepoint) to length 5 means 4 fill codepoints = 2 cycles of fill.
+query BI
+SELECT rpad('x', 5, 'e' || chr(769)) = 'x' || 'e' || chr(769) || 'e' || chr(769),
+       character_length(rpad('x', 5, 'e' || chr(769)))
+----
+true 5
+
+# rpad with string, length, and fill arrays in every string width
+query BBB
+SELECT
+  rpad(arrow_cast(column1, 'Utf8'), column2, arrow_cast(column3, 'Utf8')) IS NOT DISTINCT FROM column4,
+  rpad(arrow_cast(column1, 'LargeUtf8'), column2, arrow_cast(column3, 'LargeUtf8')) IS NOT DISTINCT FROM column4,
+  rpad(arrow_cast(column1, 'Utf8View'), column2, arrow_cast(column3, 'Utf8View')) IS NOT DISTINCT FROM column4
+FROM (VALUES
+  ('hi', 5, 'xy', 'hixyx'),
+  ('abcdef', 3, 'z', 'abc'),
+  ('é', 4, '好', 'é好好好'),
+  ('hi', 5, '', 'hi'),
+  (NULL, 5, 'x', NULL),
+  ('hi', NULL, 'x', NULL),
+  ('hi', 5, NULL, NULL)
+) AS t(column1, column2, column3, column4);
+----
+true true true
+true true true
+true true true
+true true true
+true true true
+true true true
+true true true
+
+# rpad array path with the default fill
+query BBB
+SELECT
+  rpad(arrow_cast(column1, 'Utf8'), column2) IS NOT DISTINCT FROM column3,
+  rpad(arrow_cast(column1, 'LargeUtf8'), column2) IS NOT DISTINCT FROM column3,
+  rpad(arrow_cast(column1, 'Utf8View'), column2) IS NOT DISTINCT FROM column3
+FROM (VALUES ('hi', 5, 'hi   '), ('abcdef', 3, 'abc'), (NULL, 5, NULL)) AS t(column1, column2, column3);
+----
+true true true
+true true true
+true true true
+
+# rpad array path where only part of a multi-character fill fits
+query TT
+SELECT rpad(column1, column2, column3), rpad(arrow_cast(column1, 'Utf8View'), column2, arrow_cast(column3, 'Utf8View'))
+FROM (VALUES ('josé', 6, 'ñéx'), ('josé', 9, 'ñéx')) AS t(column1, column2, column3);
+----
+joséñé joséñé
+joséñéxñé joséñéxñé
+
+# rpad array path with a Unicode string, a zero length and a NULL length; the
+# trailing '|' keeps the padding visible, since trailing whitespace is trimmed
+query T
+SELECT rpad(column1, column2) || '|' FROM (VALUES ('josé', 6), ('hi', 0), ('hello', 3), ('hi', NULL)) AS t(column1, column2);
+----
+josé  |
+|
+hel|
+NULL
+
+# rpad array path with different string widths for the input and the fill
+query BBB
+SELECT
+  rpad(arrow_cast(column1, 'Utf8View'), column2, arrow_cast(column3, 'LargeUtf8')) IS NOT DISTINCT FROM column4,
+  rpad(arrow_cast(column1, 'LargeUtf8'), column2, arrow_cast(column3, 'Utf8View')) IS NOT DISTINCT FROM column4,
+  rpad(arrow_cast(column1, 'Utf8'), column2, arrow_cast(column3, 'Utf8View')) IS NOT DISTINCT FROM column4
+FROM (VALUES ('hi', 4, 'ab', 'hiab'), ('josé', 5, 'ñ', 'joséñ'), (NULL, 4, 'ab', NULL)) AS t(column1, column2, column3, column4);
+----
+true true true
+true true true
+true true true
+
+# a length column above i32::MAX is an error on the array path
+query error rpad requested length 2147483648 too large
+SELECT rpad('hi', column1) FROM (VALUES (2147483648), (1)) AS t(column1);
+
+# a negative length column is treated as 0 on the array path
+query T
+SELECT rpad('hi', column1, 'x') FROM (VALUES (-1), (3)) AS t(column1);
+----
+(empty)
+hix
+
+# a length column far above i32::MAX is an error on the array path
+query error rpad requested length 9223372036854775807 too large
+SELECT rpad('hi', column1) FROM (VALUES (9223372036854775807), (1)) AS t(column1);
+
+# a large scalar target length skips the scalar fast path
+query I
+SELECT character_length(rpad('x', 16385, 'a'));
+----
+16385
+
+# a length above i32::MAX is an error only on a row whose string and fill are
+# non-NULL, whether the length is a literal or a column
+query T
+SELECT rpad(s, 2147483648) FROM (VALUES (NULL::text)) AS t(s);
+----
+NULL
+
+query T
+SELECT rpad(s, n) FROM (VALUES (NULL::text, 2147483648)) AS t(s, n);
+----
+NULL
+
+query T
+SELECT rpad(s, 2147483648, f) FROM (VALUES ('a', NULL::text)) AS t(s, f);
+----
+NULL
+
+query T
+SELECT rpad(s, n, f) FROM (VALUES ('a', 2147483648, NULL::text)) AS t(s, n, f);
+----
+NULL
+
+query TT
+SELECT rpad(NULL, 2147483648), rpad('a', 2147483648, NULL);
+----
+NULL NULL
+
+query error rpad requested length 2147483648 too large
+SELECT rpad(s, 2147483648) FROM (VALUES (NULL::text), ('a')) AS t(s);
+
+# invalid argument count/type and excessive target length
+query error 'rpad' does not support zero arguments
+SELECT rpad();
+
+query error Failed to coerce arguments to satisfy a call to 'rpad' function: coercion from Utf8 to the signature
+SELECT rpad('x');
+
+query error Failed to coerce arguments to satisfy a call to 'rpad' function: coercion from Utf8, Int64, Utf8, Utf8 to the signature
+SELECT rpad('x', 2, 'y', 'z');
+
+query error Failed to coerce arguments to satisfy a call to 'rpad' function: coercion from Utf8, Utf8 to the signature
+SELECT rpad('x', 'bad');
+
+query error rpad requested length 2147483648 too large
+SELECT rpad('x', 2147483648, 'y');
 
 query I
 SELECT char_length('')
@@ -812,6 +1232,16 @@ query I
 SELECT find_in_set(arrow_cast('', 'Utf8View'), arrow_cast('a,b,c,d,a', 'Utf8View'))
 ----
 0
+
+# invalid scalar argument count and type
+query error 'find_in_set' does not support zero arguments
+SELECT find_in_set();
+
+query error Failed to coerce arguments to satisfy a call to 'find_in_set' function
+SELECT find_in_set('a');
+
+query error Failed to coerce arguments to satisfy a call to 'find_in_set' function
+SELECT find_in_set('a', 'a,b', 'extra');
 
 
 query T
@@ -1759,7 +2189,7 @@ SELECT
 ----
 48 176 32 40
 
-query IIII
+query ????
 SELECT
   bit_length(arrow_cast('Andrew', 'Dictionary(Int32, Utf8)')),
   bit_length(arrow_cast('datafusion数据融合', 'Dictionary(Int32, Utf8)')),
@@ -1768,3 +2198,49 @@ SELECT
 ;
 ----
 48 176 32 40
+
+# translate preserves input string type
+
+query T
+SELECT translate(arrow_cast('12345', 'Utf8View'), '143', 'ax')
+----
+a2x5
+
+query T
+SELECT arrow_typeof(translate('12345', '143', 'ax'))
+----
+Utf8
+
+query T
+SELECT arrow_typeof(translate(arrow_cast('12345', 'LargeUtf8'), '143', 'ax'))
+----
+LargeUtf8
+
+query T
+SELECT arrow_typeof(translate(arrow_cast('12345', 'Utf8View'), '143', 'ax'))
+----
+Utf8View
+
+# translate operates on Unicode codepoints, not grapheme clusters.
+# chr(769) is U+0301 COMBINING ACUTE ACCENT.
+
+# Replacing a combining accent (a single codepoint) with another character.
+# 'e' || chr(769) is 2 codepoints; translating chr(769) → 'X' replaces just the accent.
+query B
+SELECT translate('e' || chr(769), chr(769), 'X') = 'eX'
+----
+true
+
+# Replacing the base character but not the combining accent.
+query B
+SELECT translate('e' || chr(769) || 'y', 'e', 'a') = 'a' || chr(769) || 'y'
+----
+true
+
+# Deleting a combining accent (from longer than to).
+# 'e' || chr(769) || 'x' with chr(769) in `from` but no corresponding `to` entry → deleted.
+query BI
+SELECT translate('e' || chr(769) || 'x', chr(769), '') = 'ex',
+       character_length(translate('e' || chr(769) || 'x', chr(769), ''))
+----
+true 2

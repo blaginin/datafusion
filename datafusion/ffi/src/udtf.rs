@@ -1,52 +1,54 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::any::Any;
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use abi_stable::StableAbi;
-use abi_stable::std_types::{RResult, RVec};
-use datafusion_catalog::{TableFunctionImpl, TableProvider};
+use datafusion_catalog::{TableFunctionArgs, TableFunctionImpl, TableProvider};
+use datafusion_common::DataFusionError;
 use datafusion_common::error::Result;
 use datafusion_execution::TaskContext;
-use datafusion_expr::Expr;
-use datafusion_proto::logical_plan::from_proto::parse_exprs;
-use datafusion_proto::logical_plan::to_proto::serialize_exprs;
+use datafusion_proto::bytes::{
+    logical_exprs_from_bytes_with_extension_codec,
+    logical_exprs_to_bytes_with_extension_codec,
+};
 use datafusion_proto::logical_plan::{
     DefaultLogicalExtensionCodec, LogicalExtensionCodec,
 };
-use datafusion_proto::protobuf::LogicalExprList;
-use prost::Message;
+use datafusion_session::Session;
+use stabby::vec::Vec as SVec;
 use tokio::runtime::Handle;
 
 use crate::execution::FFI_TaskContextProvider;
 use crate::proto::logical_extension_codec::FFI_LogicalExtensionCodec;
+use crate::session::{FFI_SessionRef, ForeignSession};
 use crate::table_provider::FFI_TableProvider;
-use crate::util::FFIResult;
-use crate::{df_result, rresult_return};
+use crate::util::FFI_Result;
+use crate::{df_result, sresult_return};
 
 /// A stable struct for sharing a [`TableFunctionImpl`] across FFI boundaries.
 #[repr(C)]
-#[derive(Debug, StableAbi)]
+#[derive(Debug)]
 pub struct FFI_TableFunction {
-    /// Equivalent to the `call` function of the TableFunctionImpl.
+    /// Equivalent to the [`TableFunctionImpl::call`].
     /// The arguments are Expr passed as protobuf encoded bytes.
-    pub call:
-        unsafe extern "C" fn(udtf: &Self, args: RVec<u8>) -> FFIResult<FFI_TableProvider>,
+    #[deprecated(
+        since = "53.0.0",
+        note = "See TableFunctionImpl::call deprecation note"
+    )]
+    pub call: unsafe extern "C" fn(
+        udtf: &Self,
+        args: SVec<u8>,
+    ) -> FFI_Result<FFI_TableProvider>,
+
+    /// Equivalent to the [`TableFunctionImpl::call_with_args`].
+    call_with_args: unsafe extern "C" fn(
+        udtf: &Self,
+        args: SVec<u8>,
+        session: FFI_SessionRef,
+    ) -> FFI_Result<FFI_TableProvider>,
 
     pub logical_codec: FFI_LogicalExtensionCodec,
 
@@ -89,25 +91,63 @@ impl FFI_TableFunction {
 
 unsafe extern "C" fn call_fn_wrapper(
     udtf: &FFI_TableFunction,
-    args: RVec<u8>,
-) -> FFIResult<FFI_TableProvider> {
+    args: SVec<u8>,
+) -> FFI_Result<FFI_TableProvider> {
     let runtime = udtf.runtime();
     let udtf_inner = udtf.inner();
 
     let ctx: Arc<TaskContext> =
-        rresult_return!((&udtf.logical_codec.task_ctx_provider).try_into());
+        sresult_return!((&udtf.logical_codec.task_ctx_provider).try_into());
     let codec: Arc<dyn LogicalExtensionCodec> = (&udtf.logical_codec).into();
 
-    let proto_filters = rresult_return!(LogicalExprList::decode(args.as_ref()));
-
-    let args = rresult_return!(parse_exprs(
-        proto_filters.expr.iter(),
+    let args = sresult_return!(logical_exprs_from_bytes_with_extension_codec(
+        args.as_ref(),
         ctx.as_ref(),
-        codec.as_ref()
+        codec.as_ref(),
     ));
 
-    let table_provider = rresult_return!(udtf_inner.call(&args));
-    RResult::ROk(FFI_TableProvider::new_with_ffi_codec(
+    #[expect(deprecated)]
+    let table_provider = sresult_return!(udtf_inner.call(&args));
+    FFI_Result::Ok(FFI_TableProvider::new_with_ffi_codec(
+        table_provider,
+        false,
+        runtime,
+        udtf.logical_codec.clone(),
+    ))
+}
+
+unsafe extern "C" fn call_with_args_wrapper(
+    udtf: &FFI_TableFunction,
+    args: SVec<u8>,
+    session: FFI_SessionRef,
+) -> FFI_Result<FFI_TableProvider> {
+    let runtime = udtf.runtime();
+    let udtf_inner = udtf.inner();
+
+    let ctx: Arc<TaskContext> =
+        sresult_return!((&udtf.logical_codec.task_ctx_provider).try_into());
+    let codec: Arc<dyn LogicalExtensionCodec> = (&udtf.logical_codec).into();
+
+    let args = sresult_return!(logical_exprs_from_bytes_with_extension_codec(
+        args.as_ref(),
+        ctx.as_ref(),
+        codec.as_ref(),
+    ));
+
+    let mut foreign_session = None;
+    let session = sresult_return!(
+        session
+            .as_local()
+            .map(Ok::<&dyn Session, DataFusionError>)
+            .unwrap_or_else(|| {
+                foreign_session = Some(ForeignSession::try_from(&session)?);
+                Ok(foreign_session.as_ref().unwrap())
+            })
+    );
+    let table_provider = sresult_return!(
+        udtf_inner.call_with_args(TableFunctionArgs::new(&args, session))
+    );
+    FFI_Result::Ok(FFI_TableProvider::new_with_ffi_codec(
         table_provider,
         false,
         runtime,
@@ -119,7 +159,7 @@ unsafe extern "C" fn release_fn_wrapper(udtf: &mut FFI_TableFunction) {
     unsafe {
         debug_assert!(!udtf.private_data.is_null());
         let private_data =
-            Box::from_raw(udtf.private_data as *mut TableFunctionPrivateData);
+            Box::from_raw(udtf.private_data.cast::<TableFunctionPrivateData>());
         drop(private_data);
         udtf.private_data = std::ptr::null_mut();
     }
@@ -166,14 +206,22 @@ impl FFI_TableFunction {
         runtime: Option<Handle>,
         logical_codec: FFI_LogicalExtensionCodec,
     ) -> Self {
+        if let Some(udtf) =
+            (Arc::clone(&udtf) as Arc<dyn Any>).downcast_ref::<ForeignTableFunction>()
+        {
+            return udtf.0.clone();
+        }
+
         let private_data = Box::new(TableFunctionPrivateData { udtf, runtime });
 
         Self {
+            #[expect(deprecated)]
             call: call_fn_wrapper,
+            call_with_args: call_with_args_wrapper,
             logical_codec,
             clone: clone_fn_wrapper,
             release: release_fn_wrapper,
-            private_data: Box::into_raw(private_data) as *mut c_void,
+            private_data: Box::into_raw(private_data).cast::<c_void>(),
             library_marker_id: crate::get_library_marker_id,
         }
     }
@@ -208,14 +256,33 @@ impl From<FFI_TableFunction> for Arc<dyn TableFunctionImpl> {
 }
 
 impl TableFunctionImpl for ForeignTableFunction {
-    fn call(&self, args: &[Expr]) -> Result<Arc<dyn TableProvider>> {
+    fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
+        let session = FFI_SessionRef::new(
+            args.session(),
+            self.0.runtime(),
+            self.0.logical_codec.clone(),
+        );
         let codec: Arc<dyn LogicalExtensionCodec> = (&self.0.logical_codec).into();
-        let expr_list = LogicalExprList {
-            expr: serialize_exprs(args, codec.as_ref())?,
-        };
-        let filters_serialized = expr_list.encode_to_vec().into();
+        let bytes =
+            logical_exprs_to_bytes_with_extension_codec(args.exprs(), codec.as_ref())?;
+        let args_serialized = SVec::from(bytes.as_ref());
 
-        let table_provider = unsafe { (self.0.call)(&self.0, filters_serialized) };
+        let table_provider =
+            unsafe { (self.0.call_with_args)(&self.0, args_serialized, session) };
+
+        let table_provider = df_result!(table_provider)?;
+        let table_provider: Arc<dyn TableProvider> = (&table_provider).into();
+
+        Ok(table_provider)
+    }
+
+    fn call(&self, args: &[datafusion_expr::Expr]) -> Result<Arc<dyn TableProvider>> {
+        let codec: Arc<dyn LogicalExtensionCodec> = (&self.0.logical_codec).into();
+        let bytes = logical_exprs_to_bytes_with_extension_codec(args, codec.as_ref())?;
+        let args_serialized = SVec::from(bytes.as_ref());
+
+        #[expect(deprecated)]
+        let table_provider = unsafe { (self.0.call)(&self.0, args_serialized) };
 
         let table_provider = df_result!(table_provider)?;
         let table_provider: Arc<dyn TableProvider> = (&table_provider).into();
@@ -235,7 +302,9 @@ mod tests {
     use datafusion::logical_expr::ptr_eq::arc_ptr_eq;
     use datafusion::prelude::{SessionContext, lit};
     use datafusion::scalar::ScalarValue;
+    use datafusion_catalog::TableFunctionArgs;
     use datafusion_execution::TaskContextProvider;
+    use datafusion_expr::Expr;
 
     use super::*;
 
@@ -243,8 +312,12 @@ mod tests {
     struct TestUDTF {}
 
     impl TableFunctionImpl for TestUDTF {
-        fn call(&self, args: &[Expr]) -> Result<Arc<dyn TableProvider>> {
+        fn call_with_args(
+            &self,
+            args: TableFunctionArgs,
+        ) -> Result<Arc<dyn TableProvider>> {
             let args = args
+                .exprs()
                 .iter()
                 .map(|arg| {
                     if let Expr::Literal(scalar, _) = arg {
@@ -334,7 +407,10 @@ mod tests {
 
         let foreign_udf: Arc<dyn TableFunctionImpl> = local_udtf.into();
 
-        let table = foreign_udf.call(&[lit(6_u64), lit("one"), lit(2.0), lit(3_u64)])?;
+        let table = foreign_udf.call_with_args(TableFunctionArgs::new(
+            &[lit(6_u64), lit("one"), lit(2.0), lit(3_u64)],
+            &ctx.state(),
+        ))?;
 
         let _ = ctx.register_table("test-table", table)?;
 

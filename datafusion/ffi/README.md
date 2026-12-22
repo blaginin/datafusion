@@ -1,27 +1,13 @@
-<!---
-  Licensed to the Apache Software Foundation (ASF) under one
-  or more contributor license agreements.  See the NOTICE file
-  distributed with this work for additional information
-  regarding copyright ownership.  The ASF licenses this file
-  to you under the Apache License, Version 2.0 (the
-  "License"); you may not use this file except in compliance
-  with the License.  You may obtain a copy of the License at
-
-    http://www.apache.org/licenses/LICENSE-2.0
-
-  Unless required by applicable law or agreed to in writing,
-  software distributed under the License is distributed on an
-  "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-  KIND, either express or implied.  See the License for the
-  specific language governing permissions and limitations
-  under the License.
+<!--
+SPDX-License-Identifier: Apache-2.0
+SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 -->
 
 # Apache DataFusion Foreign Function Interface
 
 This crate contains code to allow interoperability of [Apache DataFusion] with
-functions from other libraries and/or DataFusion versions using a stable
-interface.
+functions from other libraries using a stable interface.
 
 One of the limitations of the Rust programming language is that there is no
 stable [Rust ABI] (Application Binary Interface). If a library is compiled with
@@ -30,28 +16,45 @@ program compiled by a different Rust compiler, there is no guarantee that you
 can access the data structures. In order to share code between libraries loaded
 at runtime, you need to use Rust's [FFI] (Foreign Function Interface (FFI)).
 
-The purpose of this crate is to define interfaces between DataFusion libraries
-that will remain stable across different versions of DataFusion. This allows
-users to write libraries that can interface between each other at runtime rather
-than require compiling all of the code into a single executable.
+The purpose of this crate is to pass DataFusion runtime structures between
+libraries running in the same process without being compiled into a single
+executable, such as Python modules that are each a separate dynamically loaded
+library.
 
-In general, it is recommended to run the same version of DataFusion by both the
-producer and consumer of the data and functions shared across the [FFI], but
-this is not strictly required.
+Both sides of the [FFI] boundary must use the same major version of this crate.
+See [Version Compatibility](#version-compatibility) for details.
 
 See [API Docs] for details and examples.
+
+## Version Compatibility
+
+The interfaces in this crate are **not** stable across major versions of
+DataFusion, though they are stable across Rust compiler versions. Both the
+producer and consumer of any struct shared across the [FFI] boundary must be
+built against the same major version of `datafusion-ffi`.
+
+The `FFI_*` structs can and do change between major versions. Nothing checks the
+layout at runtime, so exchanging these structs between libraries built against
+different major versions is undefined behavior and can result in a crash or
+incorrect results.
+
+When you upgrade DataFusion to a new major version, rebuild every library that
+shares structs across the [FFI] boundary against that version.
+
+To detect a mismatch, it is recommended that libraries expose a way to get the
+[`datafusion_ffi::version`], and applications that load the library compare the
+result with their own.
 
 ## Use Cases
 
 Two use cases have been identified for this crate, but they are not intended to
 be all inclusive.
 
-1. [`datafusion-python`] which will use the FFI to provide external services such
+1. [`datafusion-python`] which uses FFI to provide external services such
    as a `TableProvider` without needing to re-export the entire `datafusion-python`
-   code base. With `datafusion-ffi` these packages do not need `datafusion-python`
-   as a dependency at all.
-2. Users may want to create a modular interface that allows runtime loading of
-   libraries. For example, you may wish to design a program that only uses the
+   code base.
+2. Users may want to create a modular interface that loads libraries at
+   runtime. For example, you may wish to design a program that only uses the
    built in table sources, but also allows for extension from the community led
    [datafusion-contrib] repositories. You could enable module loading so that
    users could at runtime load a library to access additional data sources.
@@ -65,13 +68,38 @@ to work across Rust libraries. In general, you can use Rust's [FFI] to
 operate across different programming languages, but that is not the design
 intent of this crate. Instead, we are using external crates that provide
 stable interfaces that closely mirror the Rust native approach. To learn more
-about this approach see the [abi_stable] and [async-ffi] crates.
+about this approach see the [stabby] and [async-ffi] crates.
 
 If you have a library in another language that you wish to interface to
 DataFusion the recommendation is to create a Rust wrapper crate to interface
 with your library and then to connect it to DataFusion using this crate.
 Alternatively, you could use [bindgen] to interface directly to the [FFI] provided
 by this crate, but that is currently not supported.
+
+## Stabby Usage
+
+This crate uses [stabby] for ABI-stable types like `stabby::string::String` and
+`stabby::vec::Vec`.
+
+We intentionally use `#[repr(C)]` for our struct definitions instead of stabby's
+`#[stabby::stabby]` macro for the following reasons:
+
+1. **Build time**: The heavy macro use greatly increases build time, especially
+   given our many interdependent types.
+
+2. **Code complexity**: Creating stabby dyn pointers for trait objects leads to
+   more complex code patterns with very little added benefit.
+
+3. **Arrow types**: Arrow's FFI types like `FFI_ArrowSchema` do not implement
+   `IStable`, and adding such implementations would be laborious and error-prone.
+
+4. **FFI_Option and FFI_Result**: We provide our own `FFI_Option<T>` and
+   `FFI_Result<T>` types using `#[repr(C, u8)]` because stabby's `Option`
+   and `Result` require inner types to be `IStable`.
+
+Instead, we use stabby for its convenient ABI-stable collection types like
+`stabby::string::String` and `stabby::vec::Vec`, while retaining flexibility
+for our complex FFI struct layouts.
 
 ## FFI Boundary
 
@@ -195,8 +223,10 @@ and it is easy to implement on any struct that implements `Session`.
 
 [apache datafusion]: https://datafusion.apache.org/
 [api docs]: http://docs.rs/datafusion-ffi/latest
+[`datafusion_ffi::version`]: https://docs.rs/datafusion-ffi/latest/datafusion_ffi/fn.version.html
 [rust abi]: https://doc.rust-lang.org/reference/abi.html
 [ffi]: https://doc.rust-lang.org/nomicon/ffi.html
+[stabby]: https://crates.io/crates/stabby
 [abi_stable]: https://crates.io/crates/abi_stable
 [async-ffi]: https://crates.io/crates/async-ffi
 [bindgen]: https://crates.io/crates/bindgen

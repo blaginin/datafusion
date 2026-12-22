@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Stream wrappers for physical operators
 
@@ -27,13 +14,11 @@ use super::metrics::ExecutionPlanMetricsSet;
 use super::metrics::{BaselineMetrics, SplitMetrics};
 use super::{ExecutionPlan, RecordBatchStream, SendableRecordBatchStream};
 use crate::displayable;
-use crate::spill::get_record_batch_memory_size;
 
 use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
 use datafusion_common::{Result, exec_err};
 use datafusion_common_runtime::JoinSet;
 use datafusion_execution::TaskContext;
-use datafusion_execution::memory_pool::MemoryReservation;
 
 use futures::ready;
 use futures::stream::BoxStream;
@@ -79,6 +64,7 @@ impl<O: Send + 'static> ReceiverStreamBuilder<O> {
 
     /// Spawn task that will be aborted if this builder (or the stream
     /// built from it) are dropped
+    #[track_caller]
     pub fn spawn<F>(&mut self, task: F)
     where
         F: Future<Output = Result<()>>,
@@ -88,6 +74,7 @@ impl<O: Send + 'static> ReceiverStreamBuilder<O> {
     }
 
     /// Same as [`Self::spawn`] but it spawns the task on the provided runtime
+    #[track_caller]
     pub fn spawn_on<F>(&mut self, task: F, handle: &Handle)
     where
         F: Future<Output = Result<()>>,
@@ -101,6 +88,7 @@ impl<O: Send + 'static> ReceiverStreamBuilder<O> {
     ///
     /// This is often used to spawn tasks that write to the sender
     /// retrieved from `Self::tx`.
+    #[track_caller]
     pub fn spawn_blocking<F>(&mut self, f: F)
     where
         F: FnOnce() -> Result<()>,
@@ -110,6 +98,7 @@ impl<O: Send + 'static> ReceiverStreamBuilder<O> {
     }
 
     /// Same as [`Self::spawn_blocking`] but it spawns the blocking task on the provided runtime
+    #[track_caller]
     pub fn spawn_blocking_on<F>(&mut self, f: F, handle: &Handle)
     where
         F: FnOnce() -> Result<()>,
@@ -133,14 +122,10 @@ impl<O: Send + 'static> ReceiverStreamBuilder<O> {
         let check = async move {
             while let Some(result) = join_set.join_next().await {
                 match result {
-                    Ok(task_result) => {
-                        match task_result {
-                            // Nothing to report
-                            Ok(_) => continue,
-                            // This means a blocking task error
-                            Err(error) => return Some(Err(error)),
-                        }
-                    }
+                    // Nothing to report
+                    Ok(Ok(())) => {}
+                    // This means a blocking task error
+                    Ok(Err(error)) => return Some(Err(error)),
                     // This means a tokio task error, likely a panic
                     Err(e) => {
                         if e.is_panic() {
@@ -265,6 +250,7 @@ impl RecordBatchReceiverStreamBuilder {
     /// This is often used to spawn tasks that write to the sender
     /// retrieved from [`Self::tx`], for examples, see the document
     /// of this type.
+    #[track_caller]
     pub fn spawn<F>(&mut self, task: F)
     where
         F: Future<Output = Result<()>>,
@@ -274,6 +260,7 @@ impl RecordBatchReceiverStreamBuilder {
     }
 
     /// Same as [`Self::spawn`] but it spawns the task on the provided runtime.
+    #[track_caller]
     pub fn spawn_on<F>(&mut self, task: F, handle: &Handle)
     where
         F: Future<Output = Result<()>>,
@@ -301,6 +288,7 @@ impl RecordBatchReceiverStreamBuilder {
     /// This is often used to spawn tasks that write to the sender
     /// retrieved from [`Self::tx`], for examples, see the document
     /// of this type.
+    #[track_caller]
     pub fn spawn_blocking<F>(&mut self, f: F)
     where
         F: FnOnce() -> Result<()>,
@@ -310,6 +298,7 @@ impl RecordBatchReceiverStreamBuilder {
     }
 
     /// Same as [`Self::spawn_blocking`] but it spawns the blocking task on the provided runtime.
+    #[track_caller]
     pub fn spawn_blocking_on<F>(&mut self, f: F, handle: &Handle)
     where
         F: FnOnce() -> Result<()>,
@@ -323,6 +312,7 @@ impl RecordBatchReceiverStreamBuilder {
     ///
     /// If the input partition produces an error, the error will be
     /// sent to the output stream and no further results are sent.
+    #[track_caller]
     pub(crate) fn run_input(
         &mut self,
         input: Arc<dyn ExecutionPlan>,
@@ -330,6 +320,11 @@ impl RecordBatchReceiverStreamBuilder {
         context: Arc<TaskContext>,
     ) {
         let output = self.tx();
+        let input_display = if log::log_enabled!(log::Level::Debug) {
+            displayable(input.as_ref()).one_line().to_string()
+        } else {
+            String::new()
+        };
 
         self.inner.spawn(async move {
             let mut stream = match input.execute(partition, context) {
@@ -338,13 +333,17 @@ impl RecordBatchReceiverStreamBuilder {
                     // is no place to send the error and no reason to continue.
                     output.send(Err(e)).await.ok();
                     debug!(
-                        "Stopping execution: error executing input: {}",
-                        displayable(input.as_ref()).one_line()
+                        "Stopping execution: error executing input: {input_display}",
                     );
                     return Ok(());
                 }
                 Ok(stream) => stream,
             };
+
+            // Drop the input early, as soon as we're done with it.
+            // Holding on to it can cause delays in cancelling the child plan when the query is
+            // cancelled.
+            drop(input);
 
             // Transfer batches from inner stream to the output tx
             // immediately.
@@ -355,8 +354,7 @@ impl RecordBatchReceiverStreamBuilder {
                 // place to send the error and no reason to continue.
                 if output.send(item).await.is_err() {
                     debug!(
-                        "Stopping execution: output is gone, plan cancelling: {}",
-                        displayable(input.as_ref()).one_line()
+                        "Stopping execution: output is gone, plan cancelling: {input_display}",
                     );
                     return Ok(());
                 }
@@ -364,10 +362,7 @@ impl RecordBatchReceiverStreamBuilder {
                 // Stop after the first error is encountered (Don't
                 // drive all streams to completion)
                 if is_err {
-                    debug!(
-                        "Stopping execution: plan returned error: {}",
-                        displayable(input.as_ref()).one_line()
-                    );
+                    debug!("Stopping execution: plan returned error: {input_display}");
                     return Ok(());
                 }
             }
@@ -406,8 +401,11 @@ pin_project! {
     pub struct RecordBatchStreamAdapter<S> {
         schema: SchemaRef,
 
+        // Wrapped in Option so we can drop the inner stream as soon as it
+        // returns `None`, releasing any upstream pipeline resources before the
+        // adapter itself is dropped.
         #[pin]
-        stream: S,
+        stream: Option<S>,
     }
 }
 
@@ -436,7 +434,10 @@ impl<S> RecordBatchStreamAdapter<S> {
     /// // ...
     /// ```
     pub fn new(schema: SchemaRef, stream: S) -> Self {
-        Self { schema, stream }
+        Self {
+            schema,
+            stream: Some(stream),
+        }
     }
 }
 
@@ -455,11 +456,29 @@ where
     type Item = Result<RecordBatch>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.project().stream.poll_next(cx)
+        let mut this = self.project();
+        let Some(inner) = this.stream.as_mut().as_pin_mut() else {
+            return Poll::Ready(None);
+        };
+        let item = ready!(inner.poll_next(cx));
+        if item.is_none() {
+            // Drop the inner stream in place to release its resources.
+            // SAFETY: the inner stream is dropped without moving it out of
+            // its pinned location; assigning `None` only runs the inner
+            // value's destructor in place, which is permitted for pinned
+            // values.
+            unsafe {
+                *this.stream.as_mut().get_unchecked_mut() = None;
+            }
+        }
+        Poll::Ready(item)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.stream.size_hint()
+        match self.stream.as_ref() {
+            Some(stream) => stream.size_hint(),
+            None => (0, Some(0)),
+        }
     }
 }
 
@@ -533,6 +552,7 @@ impl ObservedStream {
         let Some(fetch) = self.fetch else { return poll };
 
         if self.produced >= fetch {
+            self.release_inner();
             return Poll::Ready(None);
         }
 
@@ -540,11 +560,21 @@ impl ObservedStream {
             if self.produced + batch.num_rows() > fetch {
                 let batch = batch.slice(0, fetch.saturating_sub(self.produced));
                 self.produced += batch.num_rows();
+                if self.produced >= fetch {
+                    self.release_inner();
+                }
                 return Poll::Ready(Some(Ok(batch)));
-            };
+            }
             self.produced += batch.num_rows()
         }
         poll
+    }
+
+    /// Replace the inner stream with an [`EmptyRecordBatchStream`], dropping
+    /// the original stream so its upstream pipeline can be torn down.
+    fn release_inner(&mut self) {
+        let schema = self.inner.schema();
+        self.inner = Box::pin(EmptyRecordBatchStream::new(schema));
     }
 }
 
@@ -673,7 +703,12 @@ impl BatchSplitStream {
                 }
             }
             Some(Err(e)) => Poll::Ready(Some(Err(e))),
-            None => Poll::Ready(None),
+            None => {
+                // Release the input pipeline's resources.
+                let input_schema = self.input.schema();
+                self.input = Box::pin(EmptyRecordBatchStream::new(input_schema));
+                Poll::Ready(None)
+            }
         }
     }
 }
@@ -696,70 +731,6 @@ impl Stream for BatchSplitStream {
 }
 
 impl RecordBatchStream for BatchSplitStream {
-    fn schema(&self) -> SchemaRef {
-        Arc::clone(&self.schema)
-    }
-}
-
-/// A stream that holds a memory reservation for its lifetime,
-/// shrinking the reservation as batches are consumed.
-/// The original reservation must have its batch sizes calculated using [`get_record_batch_memory_size`]
-/// On error, the reservation is *NOT* freed, until the stream is dropped.
-pub(crate) struct ReservationStream {
-    schema: SchemaRef,
-    inner: SendableRecordBatchStream,
-    reservation: MemoryReservation,
-}
-
-impl ReservationStream {
-    pub(crate) fn new(
-        schema: SchemaRef,
-        inner: SendableRecordBatchStream,
-        reservation: MemoryReservation,
-    ) -> Self {
-        Self {
-            schema,
-            inner,
-            reservation,
-        }
-    }
-}
-
-impl Stream for ReservationStream {
-    type Item = Result<RecordBatch>;
-
-    fn poll_next(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Self::Item>> {
-        let res = self.inner.poll_next_unpin(cx);
-
-        match res {
-            Poll::Ready(res) => {
-                match res {
-                    Some(Ok(batch)) => {
-                        self.reservation
-                            .shrink(get_record_batch_memory_size(&batch));
-                        Poll::Ready(Some(Ok(batch)))
-                    }
-                    Some(Err(err)) => Poll::Ready(Some(Err(err))),
-                    None => {
-                        // Stream is done so free the reservation completely
-                        self.reservation.free();
-                        Poll::Ready(None)
-                    }
-                }
-            }
-            Poll::Pending => Poll::Pending,
-        }
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
-
-impl RecordBatchStream for ReservationStream {
     fn schema(&self) -> SchemaRef {
         Arc::clone(&self.schema)
     }
@@ -982,134 +953,14 @@ mod test {
                     assert_eq!(batch.num_rows(), 0);
                 }
                 Poll::Ready(Some(Err(e))) => panic!("Unexpected error: {e}"),
-                Poll::Pending => {
-                    continue;
-                }
+                // Keep polling
+                Poll::Pending => {}
             }
         }
 
         assert_eq!(
             number_of_batches, 2,
             "Should have received exactly two empty batches"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_reservation_stream_shrinks_on_poll() {
-        use arrow::array::Int32Array;
-        use datafusion_execution::memory_pool::MemoryConsumer;
-        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
-
-        let runtime = RuntimeEnvBuilder::new()
-            .with_memory_limit(10 * 1024 * 1024, 1.0)
-            .build_arc()
-            .unwrap();
-
-        let reservation = MemoryConsumer::new("test").register(&runtime.memory_pool);
-
-        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
-
-        // Create batches
-        let batch1 = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5]))],
-        )
-        .unwrap();
-        let batch2 = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(Int32Array::from(vec![6, 7, 8, 9, 10]))],
-        )
-        .unwrap();
-
-        let batch1_size = get_record_batch_memory_size(&batch1);
-        let batch2_size = get_record_batch_memory_size(&batch2);
-
-        // Reserve memory upfront
-        reservation.try_grow(batch1_size + batch2_size).unwrap();
-        let initial_reserved = runtime.memory_pool.reserved();
-        assert_eq!(initial_reserved, batch1_size + batch2_size);
-
-        // Create stream with batches
-        let stream = futures::stream::iter(vec![Ok(batch1), Ok(batch2)]);
-        let inner = Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&schema), stream))
-            as SendableRecordBatchStream;
-
-        let mut res_stream =
-            ReservationStream::new(Arc::clone(&schema), inner, reservation);
-
-        // Poll first batch
-        let result1 = res_stream.next().await;
-        assert!(result1.is_some());
-
-        // Memory should be reduced by batch1_size
-        let after_first = runtime.memory_pool.reserved();
-        assert_eq!(after_first, batch2_size);
-
-        // Poll second batch
-        let result2 = res_stream.next().await;
-        assert!(result2.is_some());
-
-        // Memory should be reduced by batch2_size
-        let after_second = runtime.memory_pool.reserved();
-        assert_eq!(after_second, 0);
-
-        // Poll None (end of stream)
-        let result3 = res_stream.next().await;
-        assert!(result3.is_none());
-
-        // Memory should still be 0
-        assert_eq!(runtime.memory_pool.reserved(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_reservation_stream_error_handling() {
-        use datafusion_execution::memory_pool::MemoryConsumer;
-        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
-
-        let runtime = RuntimeEnvBuilder::new()
-            .with_memory_limit(10 * 1024 * 1024, 1.0)
-            .build_arc()
-            .unwrap();
-
-        let reservation = MemoryConsumer::new("test").register(&runtime.memory_pool);
-
-        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
-
-        reservation.try_grow(1000).unwrap();
-        let initial = runtime.memory_pool.reserved();
-        assert_eq!(initial, 1000);
-
-        // Create a stream that errors
-        let stream = futures::stream::iter(vec![exec_err!("Test error")]);
-        let inner = Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&schema), stream))
-            as SendableRecordBatchStream;
-
-        let mut res_stream =
-            ReservationStream::new(Arc::clone(&schema), inner, reservation);
-
-        // Get the error
-        let result = res_stream.next().await;
-        assert!(result.is_some());
-        assert!(result.unwrap().is_err());
-
-        // Verify reservation is NOT automatically freed on error
-        // The reservation is only freed when poll_next returns Poll::Ready(None)
-        // After an error, the stream may continue to hold the reservation
-        // until it's explicitly dropped or polled to None
-        let after_error = runtime.memory_pool.reserved();
-        assert_eq!(
-            after_error, 1000,
-            "Reservation should still be held after error"
-        );
-
-        // Drop the stream to free the reservation
-        drop(res_stream);
-
-        // Now memory should be freed
-        assert_eq!(
-            runtime.memory_pool.reserved(),
-            0,
-            "Memory should be freed when stream is dropped"
         );
     }
 }

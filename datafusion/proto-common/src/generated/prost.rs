@@ -3,6 +3,8 @@
 pub struct ColumnRelation {
     #[prost(string, tag = "1")]
     pub relation: ::prost::alloc::string::String,
+    #[prost(string, repeated, tag = "2")]
+    pub parts: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Column {
@@ -191,7 +193,7 @@ pub struct Union {
     #[prost(int32, repeated, tag = "3")]
     pub type_ids: ::prost::alloc::vec::Vec<i32>,
 }
-/// Used for List/FixedSizeList/LargeList/Struct/Map
+/// Used for List/FixedSizeList/LargeList/ListView/LargeListView/Struct/Map
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ScalarNestedValue {
     #[prost(bytes = "vec", tag = "1")]
@@ -327,7 +329,7 @@ pub struct ScalarFixedSizeBinary {
 pub struct ScalarValue {
     #[prost(
         oneof = "scalar_value::Value",
-        tags = "33, 1, 2, 3, 23, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 32, 41, 43, 44, 20, 39, 21, 24, 35, 36, 37, 38, 26, 27, 28, 29, 22, 30, 25, 31, 34, 42, 45"
+        tags = "33, 1, 2, 3, 23, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 46, 47, 32, 41, 43, 44, 20, 39, 21, 24, 35, 36, 37, 38, 26, 27, 28, 29, 22, 30, 25, 31, 34, 42, 45"
     )]
     pub value: ::core::option::Option<scalar_value::Value>,
 }
@@ -378,6 +380,10 @@ pub mod scalar_value {
         ListValue(super::ScalarNestedValue),
         #[prost(message, tag = "18")]
         FixedSizeListValue(super::ScalarNestedValue),
+        #[prost(message, tag = "46")]
+        ListViewValue(super::ScalarNestedValue),
+        #[prost(message, tag = "47")]
+        LargeListViewValue(super::ScalarNestedValue),
         #[prost(message, tag = "32")]
         StructValue(super::ScalarNestedValue),
         #[prost(message, tag = "41")]
@@ -467,7 +473,7 @@ pub struct Decimal256 {
 pub struct ArrowType {
     #[prost(
         oneof = "arrow_type::ArrowTypeEnum",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 35, 32, 15, 34, 16, 31, 17, 18, 19, 20, 21, 22, 23, 40, 41, 24, 36, 25, 26, 27, 28, 29, 30, 33, 42"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 35, 32, 15, 34, 16, 31, 17, 18, 19, 20, 21, 22, 23, 40, 41, 24, 36, 25, 26, 27, 43, 44, 28, 29, 30, 33, 42"
     )]
     pub arrow_type_enum: ::core::option::Option<arrow_type::ArrowTypeEnum>,
 }
@@ -548,6 +554,10 @@ pub mod arrow_type {
         LargeList(::prost::alloc::boxed::Box<super::List>),
         #[prost(message, tag = "27")]
         FixedSizeList(::prost::alloc::boxed::Box<super::FixedSizeList>),
+        #[prost(message, tag = "43")]
+        ListView(::prost::alloc::boxed::Box<super::List>),
+        #[prost(message, tag = "44")]
+        LargeListView(::prost::alloc::boxed::Box<super::List>),
         #[prost(message, tag = "28")]
         Struct(super::Struct),
         #[prost(message, tag = "29")]
@@ -575,6 +585,8 @@ pub struct EmptyMessage {}
 pub struct JsonWriterOptions {
     #[prost(enumeration = "CompressionTypeVariant", tag = "1")]
     pub compression: i32,
+    #[prost(uint32, optional, tag = "2")]
+    pub compression_level: ::core::option::Option<u32>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CsvWriterOptions {
@@ -588,17 +600,17 @@ pub struct CsvWriterOptions {
     #[prost(bool, tag = "3")]
     pub has_header: bool,
     /// Optional date format for date arrays
-    #[prost(string, tag = "4")]
-    pub date_format: ::prost::alloc::string::String,
+    #[prost(string, optional, tag = "4")]
+    pub date_format: ::core::option::Option<::prost::alloc::string::String>,
     /// Optional datetime format for datetime arrays
-    #[prost(string, tag = "5")]
-    pub datetime_format: ::prost::alloc::string::String,
+    #[prost(string, optional, tag = "5")]
+    pub datetime_format: ::core::option::Option<::prost::alloc::string::String>,
     /// Optional timestamp format for timestamp arrays
-    #[prost(string, tag = "6")]
-    pub timestamp_format: ::prost::alloc::string::String,
+    #[prost(string, optional, tag = "6")]
+    pub timestamp_format: ::core::option::Option<::prost::alloc::string::String>,
     /// Optional time format for time arrays
-    #[prost(string, tag = "7")]
-    pub time_format: ::prost::alloc::string::String,
+    #[prost(string, optional, tag = "7")]
+    pub time_format: ::core::option::Option<::prost::alloc::string::String>,
     /// Optional value to represent null
     #[prost(string, tag = "8")]
     pub null_value: ::prost::alloc::string::String,
@@ -611,6 +623,24 @@ pub struct CsvWriterOptions {
     /// Optional flag whether to double quotes, instead of escaping. Defaults to `true`
     #[prost(bool, tag = "11")]
     pub double_quote: bool,
+    /// Quote style for CSV writing
+    #[prost(enumeration = "CsvQuoteStyle", tag = "12")]
+    pub quote_style: i32,
+    /// Whether to ignore leading whitespace in string values
+    #[prost(bool, tag = "13")]
+    pub ignore_leading_whitespace: bool,
+    /// Whether to ignore trailing whitespace in string values
+    #[prost(bool, tag = "14")]
+    pub ignore_trailing_whitespace: bool,
+    /// Optional compression level
+    #[prost(uint32, optional, tag = "15")]
+    pub compression_level: ::core::option::Option<u32>,
+    /// Optional timestamp format for timestamp with timezone arrays
+    #[prost(string, optional, tag = "16")]
+    pub timestamp_tz_format: ::core::option::Option<::prost::alloc::string::String>,
+    /// Optional line terminator. Empty defaults to LF; valid values are one byte or CRLF
+    #[prost(bytes = "vec", tag = "17")]
+    pub terminator: ::prost::alloc::vec::Vec<u8>,
 }
 /// Options controlling CSV format
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -672,6 +702,18 @@ pub struct CsvOptions {
     /// Optional compression level
     #[prost(uint32, optional, tag = "19")]
     pub compression_level: ::core::option::Option<u32>,
+    /// Quote style for CSV writing
+    #[prost(enumeration = "CsvQuoteStyle", tag = "20")]
+    pub quote_style: i32,
+    /// Whether to ignore leading whitespace in string values
+    #[prost(bytes = "vec", tag = "21")]
+    pub ignore_leading_whitespace: ::prost::alloc::vec::Vec<u8>,
+    /// Whether to ignore trailing whitespace in string values
+    #[prost(bytes = "vec", tag = "22")]
+    pub ignore_trailing_whitespace: ::prost::alloc::vec::Vec<u8>,
+    /// Whether to map file columns to the table schema by header name
+    #[prost(bytes = "vec", tag = "23")]
+    pub match_columns_by_header: ::prost::alloc::vec::Vec<u8>,
 }
 /// Options controlling CSV format
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -685,6 +727,9 @@ pub struct JsonOptions {
     /// Optional compression level
     #[prost(uint32, optional, tag = "3")]
     pub compression_level: ::core::option::Option<u32>,
+    /// Whether to read as newline-delimited JSON (default true). When false, expects JSON array format \[{},...\]
+    #[prost(bool, optional, tag = "4")]
+    pub newline_delimited: ::core::option::Option<bool>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TableParquetOptions {
@@ -792,6 +837,9 @@ pub struct ParquetOptions {
     /// default = false
     #[prost(bool, tag = "34")]
     pub force_filter_selections: bool,
+    /// default = false
+    #[prost(bool, tag = "42")]
+    pub enable_exact_reverse_scan: bool,
     /// default = 1024 * 1024
     #[prost(uint64, tag = "7")]
     pub data_pagesize_limit: u64,
@@ -827,14 +875,28 @@ pub struct ParquetOptions {
     /// default = false
     #[prost(bool, tag = "30")]
     pub skip_arrow_metadata: bool,
+    /// default = false
+    #[prost(bool, tag = "41")]
+    pub write_row_group_number_distinct_values: bool,
     #[prost(uint64, tag = "12")]
     pub dictionary_page_size_limit: u64,
     #[prost(uint64, tag = "18")]
     pub data_page_row_count_limit: u64,
     #[prost(uint64, tag = "15")]
     pub max_row_group_size: u64,
+    #[prost(uint64, tag = "38")]
+    pub max_in_list_size: u64,
+    /// "start_offset" or "midpoint". Empty means "start_offset".
+    #[prost(string, tag = "39")]
+    pub row_group_range_assignment: ::prost::alloc::string::String,
+    #[prost(bool, tag = "40")]
+    pub enable_rle_to_dictionary: bool,
+    #[prost(uint64, optional, tag = "43")]
+    pub dictionary_read_max_distinct_values: ::core::option::Option<u64>,
     #[prost(string, tag = "16")]
     pub created_by: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "35")]
+    pub content_defined_chunking: ::core::option::Option<ParquetCdcOptions>,
     #[prost(oneof = "parquet_options::MetadataSizeHintOpt", tags = "4")]
     pub metadata_size_hint_opt: ::core::option::Option<
         parquet_options::MetadataSizeHintOpt,
@@ -869,6 +931,16 @@ pub struct ParquetOptions {
     pub max_predicate_cache_size_opt: ::core::option::Option<
         parquet_options::MaxPredicateCacheSizeOpt,
     >,
+    #[prost(oneof = "parquet_options::MaxRowGroupBytesOpt", tags = "37")]
+    pub max_row_group_bytes_opt: ::core::option::Option<
+        parquet_options::MaxRowGroupBytesOpt,
+    >,
+    /// Optional timezone applied to INT96-coerced timestamps when `coerce_int96`
+    /// is set. When `Some`, INT96 columns coerce to
+    /// `Timestamp(<coerce_int96>, Some(<tz>))` instead of the default
+    /// `Timestamp(<coerce_int96>, None)`. No effect when `coerce_int96` is unset.
+    #[prost(oneof = "parquet_options::CoerceInt96TzOpt", tags = "36")]
+    pub coerce_int96_tz_opt: ::core::option::Option<parquet_options::CoerceInt96TzOpt>,
 }
 /// Nested message and enum types in `ParquetOptions`.
 pub mod parquet_options {
@@ -927,6 +999,32 @@ pub mod parquet_options {
         #[prost(uint64, tag = "33")]
         MaxPredicateCacheSize(u64),
     }
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum MaxRowGroupBytesOpt {
+        #[prost(uint64, tag = "37")]
+        MaxRowGroupBytes(u64),
+    }
+    /// Optional timezone applied to INT96-coerced timestamps when `coerce_int96`
+    /// is set. When `Some`, INT96 columns coerce to
+    /// `Timestamp(<coerce_int96>, Some(<tz>))` instead of the default
+    /// `Timestamp(<coerce_int96>, None)`. No effect when `coerce_int96` is unset.
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum CoerceInt96TzOpt {
+        #[prost(string, tag = "36")]
+        CoerceInt96Tz(::prost::alloc::string::String),
+    }
+}
+/// Content-defined chunking (CDC) options for writing parquet files.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ParquetCdcOptions {
+    #[prost(bool, tag = "1")]
+    pub enabled: bool,
+    #[prost(uint64, tag = "2")]
+    pub min_chunk_size: u64,
+    #[prost(uint64, tag = "3")]
+    pub max_chunk_size: u64,
+    #[prost(int32, tag = "4")]
+    pub norm_level: i32,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Precision {
@@ -958,6 +1056,18 @@ pub struct ColumnStats {
     pub distinct_count: ::core::option::Option<Precision>,
     #[prost(message, optional, tag = "6")]
     pub byte_size: ::core::option::Option<Precision>,
+}
+/// Wire encoding for `datafusion_common::format::ExplainAnalyzeCategories`.
+///
+/// If `all` is true, every category is shown (the `only` list is ignored).
+/// If `all` is false, only the categories listed in `only` are shown — an
+/// empty `only` means "plan only", i.e. suppress all metrics.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ExplainAnalyzeCategoriesNode {
+    #[prost(bool, tag = "1")]
+    pub all: bool,
+    #[prost(enumeration = "MetricCategory", repeated, tag = "2")]
+    pub only: ::prost::alloc::vec::Vec<i32>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -1185,6 +1295,38 @@ impl CompressionTypeVariant {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
+pub enum CsvQuoteStyle {
+    Necessary = 0,
+    Always = 1,
+    NonNumeric = 2,
+    Never = 3,
+}
+impl CsvQuoteStyle {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Necessary => "NECESSARY",
+            Self::Always => "ALWAYS",
+            Self::NonNumeric => "NON_NUMERIC",
+            Self::Never => "NEVER",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "NECESSARY" => Some(Self::Necessary),
+            "ALWAYS" => Some(Self::Always),
+            "NON_NUMERIC" => Some(Self::NonNumeric),
+            "NEVER" => Some(Self::Never),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
 pub enum JoinSide {
     LeftSide = 0,
     RightSide = 1,
@@ -1237,6 +1379,100 @@ impl PrecisionInfo {
             "EXACT" => Some(Self::Exact),
             "INEXACT" => Some(Self::Inexact),
             "ABSENT" => Some(Self::Absent),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ExplainFormat {
+    Indent = 0,
+    Tree = 1,
+    Pgjson = 2,
+    Graphviz = 3,
+}
+impl ExplainFormat {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Indent => "EXPLAIN_FORMAT_INDENT",
+            Self::Tree => "EXPLAIN_FORMAT_TREE",
+            Self::Pgjson => "EXPLAIN_FORMAT_PGJSON",
+            Self::Graphviz => "EXPLAIN_FORMAT_GRAPHVIZ",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "EXPLAIN_FORMAT_INDENT" => Some(Self::Indent),
+            "EXPLAIN_FORMAT_TREE" => Some(Self::Tree),
+            "EXPLAIN_FORMAT_PGJSON" => Some(Self::Pgjson),
+            "EXPLAIN_FORMAT_GRAPHVIZ" => Some(Self::Graphviz),
+            _ => None,
+        }
+    }
+}
+/// Verbosity level for `EXPLAIN ANALYZE`. Mirrors
+/// `datafusion_common::format::MetricType`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum MetricType {
+    Summary = 0,
+    Dev = 1,
+}
+impl MetricType {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Summary => "METRIC_TYPE_SUMMARY",
+            Self::Dev => "METRIC_TYPE_DEV",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "METRIC_TYPE_SUMMARY" => Some(Self::Summary),
+            "METRIC_TYPE_DEV" => Some(Self::Dev),
+            _ => None,
+        }
+    }
+}
+/// Category of an `EXPLAIN ANALYZE` metric. Mirrors
+/// `datafusion_common::format::MetricCategory`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum MetricCategory {
+    Rows = 0,
+    Bytes = 1,
+    Timing = 2,
+    Uncategorized = 3,
+}
+impl MetricCategory {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Rows => "METRIC_CATEGORY_ROWS",
+            Self::Bytes => "METRIC_CATEGORY_BYTES",
+            Self::Timing => "METRIC_CATEGORY_TIMING",
+            Self::Uncategorized => "METRIC_CATEGORY_UNCATEGORIZED",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "METRIC_CATEGORY_ROWS" => Some(Self::Rows),
+            "METRIC_CATEGORY_BYTES" => Some(Self::Bytes),
+            "METRIC_CATEGORY_TIMING" => Some(Self::Timing),
+            "METRIC_CATEGORY_UNCATEGORIZED" => Some(Self::Uncategorized),
             _ => None,
         }
     }

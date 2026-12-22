@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! SQL Unparser Roundtrip Integration Tests
 //!
@@ -37,15 +24,25 @@
 
 use std::fs::ReadDir;
 use std::future::Future;
+use std::sync::Arc;
 
 use arrow::array::RecordBatch;
+use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::Result;
-use datafusion::prelude::{ParquetReadOptions, SessionContext};
+use datafusion::datasource::empty::EmptyTable;
+use datafusion::functions_aggregate::expr_fn::count;
+use datafusion::optimizer::{
+    OptimizerRule, single_distinct_to_groupby::SingleDistinctToGroupBy,
+};
+use datafusion::prelude::{ParquetReadOptions, SessionContext, lit};
+use datafusion_catalog::memory::MemorySchemaProvider;
+use datafusion_catalog::{CatalogProvider, MemoryCatalogProvider, SchemaProvider};
 use datafusion_common::Column;
 use datafusion_expr::Expr;
-use datafusion_physical_plan::ExecutionPlanProperties;
-use datafusion_sql::unparser::Unparser;
-use datafusion_sql::unparser::dialect::DefaultDialect;
+use datafusion_sql::unparser::dialect::{
+    BigQueryDialect, DefaultDialect, DuckDBDialect, MySqlDialect,
+};
+use datafusion_sql::unparser::{Unparser, plan_to_sql};
 use itertools::Itertools;
 use recursive::{set_minimum_stack_size, set_stack_allocation_size};
 
@@ -143,16 +140,26 @@ fn tpch_queries() -> Vec<TestQuery> {
 }
 
 /// Create a new SessionContext for testing that has all Clickbench tables registered.
+///
+/// Registers the raw Parquet as `hits_raw`, then creates a `hits` view that
+/// casts `EventDate` from UInt16 (day-offset) to DATE. This mirrors the
+/// approach used by the benchmark runner in `benchmarks/src/clickbench.rs`.
 async fn clickbench_test_context() -> Result<SessionContext> {
     let ctx = SessionContext::new();
     ctx.register_parquet(
-        "hits",
+        "hits_raw",
         "tests/data/clickbench_hits_10.parquet",
         ParquetReadOptions::default(),
     )
     .await?;
-    // Sanity check we found the table by querying it's schema, it should not be empty
-    // Otherwise if the path is wrong the tests will all fail in confusing ways
+    ctx.sql(
+        r#"CREATE VIEW hits AS
+           SELECT * EXCEPT ("EventDate"),
+                  CAST(CAST("EventDate" AS INTEGER) AS DATE) AS "EventDate"
+           FROM hits_raw"#,
+    )
+    .await?;
+    // Sanity check we found the table by querying its schema
     let df = ctx.sql("SELECT * FROM hits LIMIT 1").await?;
     assert!(
         !df.schema().fields().is_empty(),
@@ -207,6 +214,726 @@ async fn sort_batches(
         df = df.sort(sort_exprs)?;
     }
     df.collect().await
+}
+
+const ISSUE_22961_QUERY: &str = r#"
+SELECT * FROM
+(
+SELECT
+        item_id,
+        order_id,
+        product_id,
+        quantity,
+        unit_price,
+        quantity * unit_price AS line_total
+    FROM
+        "warehouse"."main"."order_items"
+) oi
+JOIN (
+    SELECT
+        order_id,
+        customer_id,
+        order_date,
+        lower(STATUS) AS STATUS,
+        lower(channel) AS channel,
+        coalesce(discount_pct, 0) AS discount_pct,
+        coalesce(shipping_cost, 0) AS shipping_cost,
+        STATUS IN ('completed', 'shipped') AS is_fulfilled
+    FROM
+        "warehouse"."main"."orders"
+) o USING (order_id)
+JOIN (
+    SELECT
+        p.product_id,
+        p.category_id,
+        p.sku,
+        p.name AS product_name,
+        p.price,
+        p.cost,
+        p.weight_kg,
+        p.is_active,
+        p.stock_qty,
+        round(p.price - p.cost, 2) AS gross_margin,
+        round((p.price - p.cost) / nullif(p.price, 0), 4) AS margin_pct,
+        c.name AS category_name
+    FROM
+        "warehouse"."main"."products" p
+        LEFT JOIN "warehouse"."main"."categories" c USING (category_id)
+) p USING (product_id)
+"#;
+
+fn issue_22961_context() -> Result<SessionContext> {
+    let ctx = SessionContext::new();
+
+    let schema_provider = Arc::new(MemorySchemaProvider::new());
+    schema_provider.register_table(
+        "order_items".to_string(),
+        Arc::new(EmptyTable::new(Arc::new(Schema::new(vec![
+            Field::new("item_id", DataType::Int32, false),
+            Field::new("order_id", DataType::Int32, true),
+            Field::new("product_id", DataType::Int32, true),
+            Field::new("quantity", DataType::Int32, true),
+            Field::new("unit_price", DataType::Decimal128(10, 2), true),
+        ])))),
+    )?;
+    schema_provider.register_table(
+        "orders".to_string(),
+        Arc::new(EmptyTable::new(Arc::new(Schema::new(vec![
+            Field::new("order_id", DataType::Int32, false),
+            Field::new("customer_id", DataType::Int32, true),
+            Field::new("order_date", DataType::Date32, true),
+            Field::new("status", DataType::Utf8, true),
+            Field::new("channel", DataType::Utf8, true),
+            Field::new("discount_pct", DataType::Decimal128(5, 2), true),
+            Field::new("shipping_cost", DataType::Decimal128(8, 2), true),
+        ])))),
+    )?;
+    schema_provider.register_table(
+        "products".to_string(),
+        Arc::new(EmptyTable::new(Arc::new(Schema::new(vec![
+            Field::new("product_id", DataType::Int32, false),
+            Field::new("category_id", DataType::Int32, true),
+            Field::new("sku", DataType::Utf8, true),
+            Field::new("name", DataType::Utf8, true),
+            Field::new("price", DataType::Decimal128(10, 2), true),
+            Field::new("cost", DataType::Decimal128(10, 2), true),
+            Field::new("weight_kg", DataType::Decimal128(6, 3), true),
+            Field::new("is_active", DataType::Boolean, true),
+            Field::new("stock_qty", DataType::Int32, true),
+        ])))),
+    )?;
+    schema_provider.register_table(
+        "categories".to_string(),
+        Arc::new(EmptyTable::new(Arc::new(Schema::new(vec![
+            Field::new("category_id", DataType::Int32, false),
+            Field::new("name", DataType::Utf8, true),
+            Field::new("parent_id", DataType::Int32, true),
+            Field::new("display_rank", DataType::Int32, true),
+        ])))),
+    )?;
+
+    let catalog = Arc::new(MemoryCatalogProvider::new());
+    catalog.register_schema("main", schema_provider)?;
+    ctx.register_catalog("warehouse", catalog);
+
+    Ok(ctx)
+}
+
+#[tokio::test]
+async fn optimized_duckdb_unparse_preserves_derived_table_scope() -> Result<()> {
+    let ctx = issue_22961_context()?;
+    let plan = ctx.sql(ISSUE_22961_QUERY).await?.into_optimized_plan()?;
+    let dialect = DuckDBDialect::new();
+    let unparser = Unparser::new(&dialect);
+    let sql = unparser.plan_to_sql(&plan)?.to_string();
+
+    assert!(!sql.contains(r#""o"."__common_expr_1""#));
+    assert!(!sql.contains(r#""o"."__common_expr_2""#));
+    assert!(sql.contains(
+        r#"ON "oi"."order_id" = "o"."order_id" INNER JOIN (SELECT "p"."product_id""#
+    ));
+
+    Ok(())
+}
+
+// https://github.com/apache/datafusion/issues/23138
+//
+// CSE on `coalesce(discount_pct, 0)` factors a shared CAST into an extra inner
+// projection, so `SubqueryAlias: o` ends up over two stacked projections. When
+// the unparser renders that as nested derived tables it must qualify the
+// pass-through `order_id` with a name in scope at each level -- it must not
+// rebase it to the outer subquery alias `o`, which is not visible inside the
+// inner derived table.
+const ISSUE_23138_QUERY: &str = r#"
+SELECT * FROM
+(
+    SELECT order_id FROM "warehouse"."main"."order_items"
+) oi
+JOIN (
+    SELECT order_id, coalesce(discount_pct, 0) AS discount_pct_2
+    FROM "warehouse"."main"."orders"
+) o USING (order_id)
+"#;
+
+#[tokio::test]
+async fn optimized_duckdb_unparse_qualifies_nested_passthrough_column() -> Result<()> {
+    let ctx = issue_22961_context()?;
+    let plan = ctx.sql(ISSUE_23138_QUERY).await?.into_optimized_plan()?;
+    let dialect = DuckDBDialect::new();
+    let unparser = Unparser::new(&dialect);
+    let sql = unparser.plan_to_sql(&plan)?.to_string();
+
+    // The intermediate derived table has no `o` in scope, so the pass-through
+    // `order_id` must be unqualified there, not rebased to the subquery alias
+    // `o` (which is only the base-table alias one level deeper). The bug emitted
+    // `"o"."order_id"` inside that derived table; the fix emits a bare column.
+    let expected = concat!(
+        r#"SELECT "o"."order_id", "o"."discount_pct_2" "#,
+        r#"FROM "warehouse"."main"."order_items" AS "oi" "#,
+        r#"INNER JOIN (SELECT "order_id", "#,
+        r#"CASE WHEN "__common_expr_1" IS NOT NULL "#,
+        r#"THEN "__common_expr_1" ELSE 0.00 END AS "discount_pct_2" "#,
+        r#"FROM (SELECT CAST("o"."discount_pct" AS DECIMAL(22,2)) "#,
+        r#"AS "__common_expr_1", "o"."order_id" "#,
+        r#"FROM "warehouse"."main"."orders" AS "o")) AS "o" "#,
+        r#"ON "oi"."order_id" = "o"."order_id""#,
+    );
+    assert_eq!(sql, expected);
+
+    assert!(
+        sql.contains(r#"(SELECT "order_id", CASE WHEN"#),
+        "pass-through order_id should be unqualified in derived table: {sql}"
+    );
+    assert!(
+        !sql.contains(r#"(SELECT "o"."order_id", CASE WHEN"#),
+        "derived table must not reference out-of-scope alias o: {sql}"
+    );
+
+    Ok(())
+}
+
+// https://github.com/apache/datafusion/issues/23317
+//
+// `SingleDistinctToGroupBy` rewrites single DISTINCT aggregates into a
+// two-phase aggregate plan. The inner Aggregate defines intermediate fields
+// such as `group_alias_0`, `alias1`, and `alias2`. The unparser must preserve
+// that inner Aggregate as a derived table before the outer Aggregate
+// references those fields.
+//
+// Without `SingleDistinctToGroupBy`, the Aggregate still sits over an unnamed
+// derived Projection. In that SQL scope, base table aliases `cs` and `c` are no
+// longer visible, so aggregate expressions must refer to the derived table's
+// output columns unqualified.
+const ISSUE_23317_QUERY: &str = r#"
+WITH cohort AS (
+    SELECT
+        signup_year,
+        sum(customers) AS customers,
+        sum(revenue) AS revenue
+    FROM
+        (
+            SELECT
+                date_part('year', c.signup_date) AS signup_year,
+                count(DISTINCT cs.customer_id) AS customers,
+                round(sum(cs.total_revenue), 2) AS revenue
+            FROM
+                "warehouse"."main"."sales" cs
+                JOIN "warehouse"."main"."customers" c USING (customer_id)
+            GROUP BY
+                1
+        )
+    GROUP BY
+        signup_year
+)
+SELECT
+    *
+FROM
+    cohort
+"#;
+
+const ISSUE_23317_HAVING_QUERY: &str = r#"
+SELECT
+    date_part('year', c.signup_date) AS signup_year,
+    count(DISTINCT cs.customer_id) AS customers
+FROM
+    "warehouse"."main"."sales" cs
+    JOIN "warehouse"."main"."customers" c USING (customer_id)
+GROUP BY
+    1
+HAVING
+    count(DISTINCT cs.customer_id) > 0
+"#;
+
+const ISSUE_23317_QUALIFY_QUERY: &str = r#"
+SELECT
+    date_part('year', c.signup_date) AS signup_year,
+    count(DISTINCT cs.customer_id) AS customers,
+    row_number() OVER (ORDER BY date_part('year', c.signup_date)) AS rn
+FROM
+    "warehouse"."main"."sales" cs
+    JOIN "warehouse"."main"."customers" c USING (customer_id)
+GROUP BY
+    1
+QUALIFY
+    rn = 1 AND count(DISTINCT cs.customer_id) > 0
+"#;
+
+// https://github.com/apache/datafusion/issues/23668
+//
+// Extends the #23317 aggregate-scope fix to the window and ORDER BY clauses.
+// Reuses issue_23317_context() (same derived-projection shape).
+
+// Window sorting by an aggregate, over a derived-projection input. Already
+// correct today; this locks the OVER clause against keeping the out-of-scope
+// `cs` qualifier across the refactor.
+const ISSUE_23668_WINDOW_QUERY: &str = r#"
+SELECT
+    date_part('year', c.signup_date) AS signup_year,
+    count(DISTINCT cs.customer_id) AS customers,
+    row_number() OVER (ORDER BY count(DISTINCT cs.customer_id) DESC) AS rn
+FROM
+    "warehouse"."main"."sales" cs
+    JOIN "warehouse"."main"."customers" c USING (customer_id)
+GROUP BY
+    1
+"#;
+
+// ORDER BY an aggregate that is NOT selected, so it can't use a select alias
+// and is unprojected through the Aggregate. It must be normalized like the
+// SELECT list, not keep the out-of-scope `cs` qualifier.
+const ISSUE_23668_ORDER_BY_QUERY: &str = r#"
+SELECT
+    date_part('year', c.signup_date) AS signup_year,
+    count(DISTINCT cs.customer_id) AS customers
+FROM
+    "warehouse"."main"."sales" cs
+    JOIN "warehouse"."main"."customers" c USING (customer_id)
+GROUP BY
+    1
+ORDER BY
+    round(sum(cs.total_revenue), 2) DESC
+"#;
+
+// ORDER BY a selected aggregate keeps a top-level Sort (the direct `Sort` arm,
+// vs the projection-absorbed one above). It resolves to the select alias, so
+// this covers routing only -- the normalization in that arm isn't reachable
+// from SQL (an unselected aggregate takes the absorbed path above instead).
+const ISSUE_23668_TOP_LEVEL_SORT_QUERY: &str = r#"
+SELECT
+    date_part('year', c.signup_date) AS signup_year,
+    count(DISTINCT cs.customer_id) AS customers
+FROM
+    "warehouse"."main"."sales" cs
+    JOIN "warehouse"."main"."customers" c USING (customer_id)
+GROUP BY
+    1
+ORDER BY
+    customers DESC
+"#;
+
+fn issue_23317_context() -> Result<SessionContext> {
+    let ctx = SessionContext::new();
+
+    let schema_provider = Arc::new(MemorySchemaProvider::new());
+    schema_provider.register_table(
+        "customers".to_string(),
+        Arc::new(EmptyTable::new(Arc::new(Schema::new(vec![
+            Field::new("customer_id", DataType::Int32, false),
+            Field::new("signup_date", DataType::Date32, true),
+        ])))),
+    )?;
+    schema_provider.register_table(
+        "sales".to_string(),
+        Arc::new(EmptyTable::new(Arc::new(Schema::new(vec![
+            Field::new("customer_id", DataType::Int32, false),
+            Field::new("total_revenue", DataType::Decimal128(12, 2), true),
+        ])))),
+    )?;
+
+    let catalog = Arc::new(MemoryCatalogProvider::new());
+    catalog.register_schema("main", schema_provider)?;
+    ctx.register_catalog("warehouse", catalog);
+
+    Ok(ctx)
+}
+
+async fn assert_issue_23317_unparsed_sql_plans(
+    ctx: &SessionContext,
+    sql: &str,
+) -> Result<()> {
+    ctx.sql(sql).await?.into_optimized_plan()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn optimized_duckdb_unparse_preserves_nested_aggregate_scope() -> Result<()> {
+    let ctx = issue_23317_context()?;
+    let plan = ctx.sql(ISSUE_23317_QUERY).await?.into_optimized_plan()?;
+    let dialect = DuckDBDialect::new();
+    let unparser = Unparser::new(&dialect);
+    let sql = unparser.plan_to_sql(&plan)?.to_string();
+
+    assert_issue_23317_unparsed_sql_plans(&ctx, &sql).await?;
+
+    assert!(
+        sql.contains(concat!(
+            r#"FROM (SELECT sum("total_revenue") AS "alias2", "#,
+            r#"date_part('year', "signup_date") AS "group_alias_0", "#,
+            r#""customer_id" AS "alias1" "#
+        )),
+        "inner aggregate should define the aliases before the outer aggregate uses them: {sql}",
+    );
+    assert!(
+        !sql.contains(r#"date_part('year', "c"."signup_date") AS "group_alias_0""#),
+        "inner aggregate must not reference out-of-scope alias c: {sql}",
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn optimized_duckdb_unparse_unqualifies_aggregate_input_projection() -> Result<()> {
+    let ctx = issue_23317_context()?;
+    assert!(ctx.remove_optimizer_rule(SingleDistinctToGroupBy::new().name()));
+
+    let plan = ctx.sql(ISSUE_23317_QUERY).await?.into_optimized_plan()?;
+    let dialect = DuckDBDialect::new();
+    let unparser = Unparser::new(&dialect);
+    let sql = unparser.plan_to_sql(&plan)?.to_string();
+
+    assert_issue_23317_unparsed_sql_plans(&ctx, &sql).await?;
+
+    assert!(
+        sql.contains(
+            r#"SELECT date_part('year', "signup_date") AS "signup_year", count(DISTINCT "customer_id") AS "customers", round(sum("total_revenue"), 2) AS "revenue" FROM ("#
+        ),
+        "aggregate expressions should resolve against the derived projection output: {sql}",
+    );
+    assert!(
+        !sql.contains(r#"date_part('year', "c"."signup_date") AS "signup_year""#),
+        "derived aggregate must not reference out-of-scope alias c: {sql}",
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn optimized_duckdb_unparse_having_unqualifies_agg_input() -> Result<()> {
+    let ctx = issue_23317_context()?;
+    assert!(ctx.remove_optimizer_rule(SingleDistinctToGroupBy::new().name()));
+
+    let plan = ctx
+        .sql(ISSUE_23317_HAVING_QUERY)
+        .await?
+        .into_optimized_plan()?;
+    let dialect = DuckDBDialect::new();
+    let unparser = Unparser::new(&dialect);
+    let sql = unparser.plan_to_sql(&plan)?.to_string();
+
+    assert_issue_23317_unparsed_sql_plans(&ctx, &sql).await?;
+
+    assert!(
+        sql.contains(r#"HAVING (count(DISTINCT "customer_id") > 0)"#),
+        "HAVING aggregate should resolve against the derived projection output: {sql}",
+    );
+    assert!(
+        !sql.contains(r#"count(DISTINCT "cs"."customer_id")"#),
+        "HAVING must not reference out-of-scope alias cs: {sql}",
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn optimized_duckdb_unparse_qualify_unqualifies_agg_input() -> Result<()> {
+    let ctx = issue_23317_context()?;
+    assert!(ctx.remove_optimizer_rule(SingleDistinctToGroupBy::new().name()));
+
+    let plan = ctx
+        .sql(ISSUE_23317_QUALIFY_QUERY)
+        .await?
+        .into_optimized_plan()?;
+    let dialect = DuckDBDialect::new();
+    let unparser = Unparser::new(&dialect);
+    let sql = unparser.plan_to_sql(&plan)?.to_string();
+
+    assert_issue_23317_unparsed_sql_plans(&ctx, &sql).await?;
+
+    assert!(
+        sql.contains("QUALIFY"),
+        "expected QUALIFY clause in unparsed SQL: {sql}",
+    );
+    assert!(
+        sql.contains(r#"count(DISTINCT "customer_id") > 0"#),
+        "QUALIFY aggregate should resolve against the derived projection output: {sql}",
+    );
+    assert!(
+        !sql.contains(r#"count(DISTINCT "cs"."customer_id")"#),
+        "QUALIFY must not reference out-of-scope alias cs: {sql}",
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn optimized_duckdb_unparse_window_over_agg_unqualifies_input() -> Result<()> {
+    let ctx = issue_23317_context()?;
+    assert!(ctx.remove_optimizer_rule(SingleDistinctToGroupBy::new().name()));
+
+    let plan = ctx
+        .sql(ISSUE_23668_WINDOW_QUERY)
+        .await?
+        .into_optimized_plan()?;
+    let dialect = DuckDBDialect::new();
+    let unparser = Unparser::new(&dialect);
+    let sql = unparser.plan_to_sql(&plan)?.to_string();
+
+    assert_issue_23317_unparsed_sql_plans(&ctx, &sql).await?;
+
+    assert!(
+        sql.contains(r#"OVER (ORDER BY count(DISTINCT "customer_id")"#),
+        "window ORDER BY aggregate should resolve against the derived projection output: {sql}",
+    );
+    assert!(
+        !sql.contains(r#"count(DISTINCT "cs"."customer_id")"#),
+        "window OVER clause must not reference out-of-scope alias cs: {sql}",
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn optimized_duckdb_unparse_order_by_unqualifies_agg_input() -> Result<()> {
+    let ctx = issue_23317_context()?;
+    assert!(ctx.remove_optimizer_rule(SingleDistinctToGroupBy::new().name()));
+
+    let plan = ctx
+        .sql(ISSUE_23668_ORDER_BY_QUERY)
+        .await?
+        .into_optimized_plan()?;
+    let dialect = DuckDBDialect::new();
+    let unparser = Unparser::new(&dialect);
+    let sql = unparser.plan_to_sql(&plan)?.to_string();
+
+    assert_issue_23317_unparsed_sql_plans(&ctx, &sql).await?;
+
+    assert!(
+        sql.contains(r#"ORDER BY round(sum("total_revenue"), 2)"#),
+        "ORDER BY aggregate should resolve against the derived projection output: {sql}",
+    );
+    assert!(
+        !sql.contains(r#"sum("cs"."total_revenue")"#),
+        "ORDER BY must not reference out-of-scope alias cs: {sql}",
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn optimized_duckdb_unparse_top_level_sort_over_agg_uses_select_alias() -> Result<()>
+{
+    let ctx = issue_23317_context()?;
+    assert!(ctx.remove_optimizer_rule(SingleDistinctToGroupBy::new().name()));
+
+    let plan = ctx
+        .sql(ISSUE_23668_TOP_LEVEL_SORT_QUERY)
+        .await?
+        .into_optimized_plan()?;
+    let dialect = DuckDBDialect::new();
+    let unparser = Unparser::new(&dialect);
+    let sql = unparser.plan_to_sql(&plan)?.to_string();
+
+    assert_issue_23317_unparsed_sql_plans(&ctx, &sql).await?;
+
+    assert!(
+        sql.contains(r#"ORDER BY "customers""#),
+        "top-level ORDER BY should resolve to the select alias: {sql}",
+    );
+    assert!(
+        !sql.contains(r#""cs"."customer_id") AS "customers""#),
+        "aggregate output must not reference out-of-scope alias cs: {sql}",
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn optimized_filter_with_subquery_alias() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("create table t (a int)").await?.collect().await?;
+    let df = ctx
+        .sql(
+            "
+            select *
+            from (
+                select a
+                from t
+            ) t2
+            where a = 1
+        ",
+        )
+        .await?;
+    let plan = df.into_optimized_plan()?;
+    let sql = plan_to_sql(&plan)?.to_string();
+    assert_eq!(
+        sql,
+        "SELECT * FROM (SELECT t.a FROM t WHERE (t.a = 1)) AS t2"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn optimized_count_over_filter_empty_projection() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("create table t (id int)").await?.collect().await?;
+    let plan = ctx
+        .sql("select count(*) from t where id > 10")
+        .await?
+        .into_optimized_plan()?;
+    let sql = plan_to_sql(&plan)?.to_string();
+    assert_eq!(
+        sql,
+        r#"SELECT count(1) AS "count(*)" FROM (SELECT 1 FROM t WHERE (t.id > 10))"#
+    );
+
+    let dialect = BigQueryDialect {};
+    let unparser = Unparser::new(&dialect);
+    let sql = unparser.plan_to_sql(&plan)?.to_string();
+    assert_eq!(
+        sql,
+        "SELECT count(1) AS `count_40_42_41` FROM (SELECT 1 FROM `t` WHERE (`t`.`id` > 10))"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unparse_projection_without_columns_over_global_aggregate() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("create table t (id int) as values (1), (5), (11)")
+        .await?
+        .collect()
+        .await?;
+    ctx.sql("create table empty (id int)")
+        .await?
+        .collect()
+        .await?;
+
+    for table in ["t", "empty"] {
+        for projection in [vec![], vec![lit(1)]] {
+            let plan = ctx
+                .table(table)
+                .await?
+                .aggregate(vec![], vec![count(lit(1))])?
+                .select(projection)?
+                .into_unoptimized_plan();
+            let sql = plan_to_sql(&plan)?.to_string();
+            assert_eq!(ctx.sql(&sql).await?.count().await?, 1, "{sql}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn optimized_filter_after_projection() -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.sql("create table t (a bigint)")
+        .await?
+        .collect()
+        .await?;
+
+    // x=1 cannot be pushed to the inner subquery since it depends on the projection
+    let df = ctx
+        .sql(
+            "
+            select *
+            from (
+                select random() as x
+                from t
+            )
+            where x = 1
+        ",
+        )
+        .await?;
+    let plan = df.into_optimized_plan()?;
+    let sql = plan_to_sql(&plan)?.to_string();
+    assert_eq!(
+        sql,
+        "SELECT * FROM (SELECT random() AS x FROM t) WHERE (x = 1.0)"
+    );
+
+    // a=1 can be pushed since it does not depend on the projection
+    let df = ctx
+        .sql(
+            "
+            select *
+            from (
+                select a
+                from t
+            )
+            where a = 1
+        ",
+        )
+        .await?;
+    let plan = df.into_optimized_plan()?;
+    let sql = plan_to_sql(&plan)?.to_string();
+    assert_eq!(sql, "SELECT t.a FROM t WHERE (t.a = 1)");
+
+    // a=1 is pushed but x=1 is not
+    let df = ctx
+        .sql(
+            "
+            select *
+            from (
+                select a, random() as x
+                from t
+            )
+            where a = 1 and x = 1
+        ",
+        )
+        .await?;
+    let plan = df.into_optimized_plan()?;
+    let sql = plan_to_sql(&plan)?.to_string();
+    assert_eq!(
+        sql,
+        "SELECT * FROM (SELECT t.a, random() AS x FROM t WHERE (t.a = 1)) WHERE (x = 1.0)"
+    );
+
+    // b=1 is optimized into a+1=1 and pushed down
+    let df = ctx
+        .sql(
+            "
+            select *
+            from (
+                select a + 1 as b
+                from t
+            )
+            where b = 1
+        ",
+        )
+        .await?;
+    let plan = df.into_optimized_plan()?;
+    let sql = plan_to_sql(&plan)?.to_string();
+    assert_eq!(sql, "SELECT (t.a + 1) AS b FROM t WHERE ((t.a + 1) = 1)");
+
+    // a+1=1 is also optimized and pushed down
+    let df = ctx
+        .sql(
+            "
+            select *
+            from (
+                select a + 1 as a
+                from t
+            )
+            where a + 1 = 1
+        ",
+        )
+        .await?;
+    let plan = df.into_optimized_plan()?;
+    let sql = plan_to_sql(&plan)?.to_string();
+    assert_eq!(
+        sql,
+        "SELECT (t.a + 1) AS a FROM t WHERE (((t.a + 1) + 1) = 1)"
+    );
+
+    // x>a adds a subquery but converts "t.a" to "a"
+    let df = ctx
+        .sql("SELECT * FROM (SELECT a, random() AS x FROM t) WHERE x > a")
+        .await?;
+    let plan = df.into_optimized_plan()?;
+    let sql = plan_to_sql(&plan)?.to_string();
+    assert_eq!(
+        sql,
+        "SELECT * FROM (SELECT t.a, random() AS x FROM t) WHERE (x > CAST(a AS DOUBLE))"
+    );
+    // dialects like MySQL require aliasing subqueries
+    let unparser = Unparser::new(&MySqlDialect {});
+    let sql = unparser.plan_to_sql(&plan)?.to_string();
+    assert_eq!(
+        sql,
+        "SELECT * FROM (SELECT `t`.`a`, rand() AS `x` FROM `t`) AS `derived_projection` WHERE (`x` > CAST(`derived_projection`.`a` AS DOUBLE))"
+    );
+
+    Ok(())
 }
 
 /// The outcome of running a single roundtrip test.
@@ -323,16 +1050,6 @@ async fn collect_results(ctx: &SessionContext, original: &str) -> TestCaseResult
         }
     };
 
-    let is_sorted = match ctx.state().create_physical_plan(df.logical_plan()).await {
-        Ok(plan) => plan.equivalence_properties().output_ordering().is_some(),
-        Err(e) => {
-            return TestCaseResult::ExecutionError {
-                original: original.to_string(),
-                error: e.to_string(),
-            };
-        }
-    };
-
     // Collect results from original query
     let mut expected = match df.collect().await {
         Ok(batches) => batches,
@@ -368,8 +1085,9 @@ async fn collect_results(ctx: &SessionContext, original: &str) -> TestCaseResult
         }
     };
 
-    // Sort if needed for comparison
-    if !is_sorted {
+    // Always sort for deterministic comparison — even "sorted" results can have
+    // tied rows in different order between original and unparsed SQL.
+    {
         expected = match sort_batches(ctx, expected).await {
             Ok(batches) => batches,
             Err(e) => {
@@ -441,14 +1159,13 @@ async fn run_roundtrip_tests<F, Fut>(
             println!("\x1b[32m✓\x1b[0m {} query: {}", suite_name, sql.name);
         }
     }
-    if !errors.is_empty() {
-        panic!(
-            "{} {} test(s) failed:\n\n{}",
-            errors.len(),
-            suite_name,
-            errors.join("\n\n---\n\n")
-        );
-    }
+    assert!(
+        errors.is_empty(),
+        "{} {} test(s) failed:\n\n{}",
+        errors.len(),
+        suite_name,
+        errors.join("\n\n---\n\n")
+    )
 }
 
 #[tokio::test]

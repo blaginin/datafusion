@@ -1,34 +1,39 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use crate::logical_plan::consumer::SubstraitConsumer;
+use crate::logical_plan::consumer::{SubstraitConsumer, SubstraitConsumerContext};
 use datafusion::common::{DFSchema, Spans, substrait_datafusion_err, substrait_err};
 use datafusion::logical_expr::expr::{Exists, InSubquery, SetComparison, SetQuantifier};
-use datafusion::logical_expr::{Expr, Operator, Subquery};
+use datafusion::logical_expr::{Expr, LogicalPlan, Operator, Subquery};
 use std::sync::Arc;
+use substrait::proto::Rel;
 use substrait::proto::expression as substrait_expression;
 use substrait::proto::expression::subquery::SubqueryType;
 use substrait::proto::expression::subquery::set_comparison::{ComparisonOp, ReductionOp};
 use substrait::proto::expression::subquery::set_predicate::PredicateOp;
 
+/// Consume a subquery relation, making the enclosing query's schema
+/// available for resolving correlated column references.
+///
+/// Substrait represents correlated references using `OuterReference`
+/// field references with a `steps_out` depth. To resolve these,
+/// the context carries the enclosing query schemas.
+async fn consume_subquery_rel(
+    consumer: &impl SubstraitConsumer,
+    rel: &Rel,
+    outer_schema: &DFSchema,
+    context: &SubstraitConsumerContext,
+) -> datafusion::common::Result<LogicalPlan> {
+    let child_context = context.with_outer_schema(Arc::new(outer_schema.clone()));
+    consumer.consume_rel(rel, &child_context).await
+}
+
 pub async fn from_subquery(
     consumer: &impl SubstraitConsumer,
     subquery: &substrait_expression::Subquery,
     input_schema: &DFSchema,
+    context: &SubstraitConsumerContext,
 ) -> datafusion::common::Result<Expr> {
     match &subquery.subquery_type {
         Some(subquery_type) => match subquery_type {
@@ -41,12 +46,22 @@ pub async fn from_subquery(
                     let needle_expr = &in_predicate.needles[0];
                     let haystack_expr = &in_predicate.haystack;
                     if let Some(haystack_expr) = haystack_expr {
-                        let haystack_expr = consumer.consume_rel(haystack_expr).await?;
+                        let haystack_expr = consume_subquery_rel(
+                            consumer,
+                            haystack_expr,
+                            input_schema,
+                            context,
+                        )
+                        .await?;
                         let outer_refs = haystack_expr.all_out_ref_exprs();
                         Ok(Expr::InSubquery(InSubquery {
                             expr: Box::new(
                                 consumer
-                                    .consume_expression(needle_expr, input_schema)
+                                    .consume_expression(
+                                        needle_expr,
+                                        input_schema,
+                                        context,
+                                    )
                                     .await?,
                             ),
                             subquery: Subquery {
@@ -64,9 +79,13 @@ pub async fn from_subquery(
                 }
             }
             SubqueryType::Scalar(query) => {
-                let plan = consumer
-                    .consume_rel(&(query.input.clone()).unwrap_or_default())
-                    .await?;
+                let plan = consume_subquery_rel(
+                    consumer,
+                    &(query.input.clone()).unwrap_or_default(),
+                    input_schema,
+                    context,
+                )
+                .await?;
                 let outer_ref_columns = plan.all_out_ref_exprs();
                 Ok(Expr::ScalarSubquery(Subquery {
                     subquery: Arc::new(plan),
@@ -79,9 +98,13 @@ pub async fn from_subquery(
                     // exist
                     PredicateOp::Exists => {
                         let relation = &predicate.tuples;
-                        let plan = consumer
-                            .consume_rel(&relation.clone().unwrap_or_default())
-                            .await?;
+                        let plan = consume_subquery_rel(
+                            consumer,
+                            &relation.clone().unwrap_or_default(),
+                            input_schema,
+                            context,
+                        )
+                        .await?;
                         let outer_ref_columns = plan.all_out_ref_exprs();
                         Ok(Expr::Exists(Exists::new(
                             Subquery {
@@ -130,8 +153,11 @@ pub async fn from_subquery(
                     }
                 };
 
-                let left_expr = consumer.consume_expression(left, input_schema).await?;
-                let plan = consumer.consume_rel(right).await?;
+                let left_expr = consumer
+                    .consume_expression(left, input_schema, context)
+                    .await?;
+                let plan =
+                    consume_subquery_rel(consumer, right, input_schema, context).await?;
                 let outer_ref_columns = plan.all_out_ref_exprs();
 
                 Ok(Expr::SetComparison(SetComparison::new(

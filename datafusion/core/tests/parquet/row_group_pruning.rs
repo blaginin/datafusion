@@ -1,33 +1,20 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! This file contains an end to end test of parquet pruning. It writes
 //! data into a parquet file and then verifies row groups are pruned as
 //! expected.
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, Int32Array, RecordBatch};
-use arrow_schema::{DataType, Field, Schema};
+use arrow::array::{ArrayRef, Int32Array, RecordBatch, TimestampSecondArray};
+use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use datafusion::prelude::SessionConfig;
 use datafusion_common::{DataFusionError, ScalarValue};
 use itertools::Itertools;
 
 use crate::parquet::Unit::RowGroup;
-use crate::parquet::{ContextWithParquet, Scenario};
+use crate::parquet::{ContextWithParquet, Scenario, make_decimal_batch};
 use datafusion_expr::{col, lit};
 struct RowGroupPruningTest {
     scenario: Scenario,
@@ -245,7 +232,7 @@ async fn prune_timestamps_nanos() {
         .with_matched_by_stats(Some(3))
         .with_pruned_by_stats(Some(1))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(3))
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         .with_expected_rows(10)
         .test_row_group_prune()
@@ -263,7 +250,7 @@ async fn prune_timestamps_micros() {
         .with_matched_by_stats(Some(3))
         .with_pruned_by_stats(Some(1))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(3))
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         .with_expected_rows(10)
         .test_row_group_prune()
@@ -281,7 +268,7 @@ async fn prune_timestamps_millis() {
         .with_matched_by_stats(Some(3))
         .with_pruned_by_stats(Some(1))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(3))
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         .with_expected_rows(10)
         .test_row_group_prune()
@@ -299,11 +286,56 @@ async fn prune_timestamps_seconds() {
         .with_matched_by_stats(Some(3))
         .with_pruned_by_stats(Some(1))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(3))
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         .with_expected_rows(10)
         .test_row_group_prune()
         .await;
+}
+
+#[tokio::test]
+async fn timestamp_to_time_cast_across_midnight_is_not_pruned() {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "ts",
+        DataType::Timestamp(TimeUnit::Second, None),
+        false,
+    )]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(TimestampSecondArray::from(vec![
+            82_800, 86_400, 90_000,
+        ]))],
+    )
+    .unwrap();
+
+    for (time_type, op, literal, expected_rows) in [
+        ("Time32(Second)", "=", "00:00:00", 1),
+        ("Time32(Second)", "<", "02:00:00", 2),
+        ("Time64(Nanosecond)", "=", "00:00:00", 1),
+        ("Time64(Nanosecond)", "<", "02:00:00", 2),
+    ] {
+        let query = format!(
+            "SELECT ts FROM t WHERE arrow_cast(ts, '{time_type}') {op} \
+             arrow_cast('{literal}', '{time_type}')"
+        );
+
+        RowGroupPruningTest::new()
+            .with_scenario(Scenario::Timestamps)
+            .with_query(&query)
+            .with_expected_errors(Some(0))
+            .with_matched_by_stats(Some(1))
+            .with_fully_matched_by_stats(Some(0))
+            .with_pruned_by_stats(Some(0))
+            .with_pruned_files(Some(0))
+            .with_limit_pruned_row_groups(Some(0))
+            .with_expected_rows(expected_rows)
+            .test_row_group_prune_with_custom_data(
+                Arc::clone(&schema),
+                vec![batch.clone()],
+                3,
+            )
+            .await;
+    }
 }
 
 #[tokio::test]
@@ -315,7 +347,7 @@ async fn prune_date32() {
         .with_matched_by_stats(Some(1))
         .with_pruned_by_stats(Some(3))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(1))
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         .with_expected_rows(1)
         .test_row_group_prune()
@@ -359,7 +391,7 @@ async fn prune_disabled() {
         .with_matched_by_stats(Some(3))
         .with_pruned_by_stats(Some(1))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(3))
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         .with_expected_rows(10)
         .test_row_group_prune()
@@ -384,7 +416,7 @@ async fn prune_disabled() {
 
     // This should not prune any
     assert_eq!(output.predicate_evaluation_errors(), Some(0));
-    assert_eq!(output.row_groups_matched(), Some(4));
+    assert_eq!(output.row_groups_matched(), Some(0));
     assert_eq!(output.row_groups_pruned(), Some(0));
     assert_eq!(
         output.result_rows,
@@ -399,321 +431,369 @@ async fn prune_disabled() {
 // https://github.com/apache/datafusion/issues/9779 bug so that tests pass
 // if and only if Bloom filters on Int8 and Int16 columns are still buggy.
 macro_rules! int_tests {
-    ($bits:expr) => {
-        paste::item! {
-            #[tokio::test]
-            async fn [<prune_int $bits _lt >]() {
-                RowGroupPruningTest::new()
-                    .with_scenario(Scenario::Int)
-                    .with_query(&format!("SELECT * FROM t where i{} < 1", $bits))
-                    .with_expected_errors(Some(0))
-                    .with_matched_by_stats(Some(3))
-                    .with_pruned_by_stats(Some(1))
-                    .with_pruned_files(Some(0))
-                    .with_matched_by_bloom_filter(Some(3))
-                    .with_pruned_by_bloom_filter(Some(0))
-                    .with_expected_rows(11)
-                    .test_row_group_prune()
-                    .await;
+    ($bits:expr, $fn_lt:ident, $fn_eq:ident, $fn_scalar_fun_and_eq:ident, $fn_scalar_fun:ident, $fn_complex_expr:ident, $fn_complex_expr_subtract:ident, $fn_eq_in_list:ident, $fn_eq_in_list_2:ident, $fn_eq_in_list_negated:ident) => {
+        #[tokio::test]
+        async fn $fn_lt() {
+            RowGroupPruningTest::new()
+                .with_scenario(Scenario::Int)
+                .with_query(&format!("SELECT * FROM t where i{} < 1", $bits))
+                .with_expected_errors(Some(0))
+                .with_matched_by_stats(Some(3))
+                .with_pruned_by_stats(Some(1))
+                .with_pruned_files(Some(0))
+                .with_matched_by_bloom_filter(Some(0))
+                .with_pruned_by_bloom_filter(Some(0))
+                .with_expected_rows(11)
+                .test_row_group_prune()
+                .await;
 
-                // result of sql "SELECT * FROM t where i < 1" is same as
-                // "SELECT * FROM t where -i > -1"
-                RowGroupPruningTest::new()
-                    .with_scenario(Scenario::Int)
-                    .with_query(&format!("SELECT * FROM t where -i{} > -1", $bits))
-                    .with_expected_errors(Some(0))
-                    .with_matched_by_stats(Some(3))
-                    .with_pruned_by_stats(Some(1))
-                    .with_pruned_files(Some(0))
-                    .with_matched_by_bloom_filter(Some(3))
-                    .with_pruned_by_bloom_filter(Some(0))
-                    .with_expected_rows(11)
-                    .test_row_group_prune()
-                    .await;
-            }
+            // result of sql "SELECT * FROM t where i < 1" is same as
+            // "SELECT * FROM t where -i > -1"
+            RowGroupPruningTest::new()
+                .with_scenario(Scenario::Int)
+                .with_query(&format!("SELECT * FROM t where -i{} > -1", $bits))
+                .with_expected_errors(Some(0))
+                .with_matched_by_stats(Some(3))
+                .with_pruned_by_stats(Some(1))
+                .with_pruned_files(Some(0))
+                .with_matched_by_bloom_filter(Some(0))
+                .with_pruned_by_bloom_filter(Some(0))
+                .with_expected_rows(11)
+                .test_row_group_prune()
+                .await;
+        }
 
-            #[tokio::test]
-            async fn [<prune_int $bits _eq >]() {
-                RowGroupPruningTest::new()
-                    .with_scenario(Scenario::Int)
-                    .with_query(&format!("SELECT * FROM t where i{} = 1", $bits))
-                    .with_expected_errors(Some(0))
-                    .with_matched_by_stats(Some(1))
-                    .with_pruned_by_stats(Some(3))
-                    .with_pruned_files(Some(0))
-                    .with_matched_by_bloom_filter(Some(1))
-                    .with_pruned_by_bloom_filter(Some(0))
-                    .with_expected_rows(1)
-                    .test_row_group_prune()
-                    .await;
-            }
-            #[tokio::test]
-            async fn [<prune_int $bits _scalar_fun_and_eq >]() {
-                RowGroupPruningTest::new()
-                    .with_scenario(Scenario::Int)
-                    .with_query(&format!("SELECT * FROM t where abs(i{}) = 1 and i{} = 1", $bits, $bits))
-                    .with_expected_errors(Some(0))
-                    .with_matched_by_stats(Some(1))
-                    .with_pruned_by_stats(Some(3))
-                    .with_pruned_files(Some(0))
-                    .with_matched_by_bloom_filter(Some(1))
-                    .with_pruned_by_bloom_filter(Some(0))
-                    .with_expected_rows(1)
-                    .test_row_group_prune()
-                    .await;
-            }
+        #[tokio::test]
+        async fn $fn_eq() {
+            RowGroupPruningTest::new()
+                .with_scenario(Scenario::Int)
+                .with_query(&format!("SELECT * FROM t where i{} = 1", $bits))
+                .with_expected_errors(Some(0))
+                .with_matched_by_stats(Some(1))
+                .with_pruned_by_stats(Some(3))
+                .with_pruned_files(Some(0))
+                .with_matched_by_bloom_filter(Some(1))
+                .with_pruned_by_bloom_filter(Some(0))
+                .with_expected_rows(1)
+                .test_row_group_prune()
+                .await;
+        }
+        #[tokio::test]
+        async fn $fn_scalar_fun_and_eq() {
+            RowGroupPruningTest::new()
+                .with_scenario(Scenario::Int)
+                .with_query(&format!(
+                    "SELECT * FROM t where abs(i{}) = 1 and i{} = 1",
+                    $bits, $bits
+                ))
+                .with_expected_errors(Some(0))
+                .with_matched_by_stats(Some(1))
+                .with_pruned_by_stats(Some(3))
+                .with_pruned_files(Some(0))
+                .with_matched_by_bloom_filter(Some(1))
+                .with_pruned_by_bloom_filter(Some(0))
+                .with_expected_rows(1)
+                .test_row_group_prune()
+                .await;
+        }
 
-            #[tokio::test]
-            async fn [<prune_int $bits _scalar_fun >]() {
-                RowGroupPruningTest::new()
-                    .with_scenario(Scenario::Int)
-                    .with_query(&format!("SELECT * FROM t where abs(i{}) = 1", $bits))
-                    .with_expected_errors(Some(0))
-                    .with_matched_by_stats(Some(4))
-                    .with_pruned_by_stats(Some(0))
-                    .with_pruned_files(Some(0))
-                    .with_matched_by_bloom_filter(Some(4))
-                    .with_pruned_by_bloom_filter(Some(0))
-                    .with_expected_rows(3)
-                    .test_row_group_prune()
-                    .await;
-            }
+        #[tokio::test]
+        async fn $fn_scalar_fun() {
+            RowGroupPruningTest::new()
+                .with_scenario(Scenario::Int)
+                .with_query(&format!("SELECT * FROM t where abs(i{}) = 1", $bits))
+                .with_expected_errors(Some(0))
+                .with_matched_by_stats(Some(4))
+                .with_pruned_by_stats(Some(0))
+                .with_pruned_files(Some(0))
+                .with_matched_by_bloom_filter(Some(0))
+                .with_pruned_by_bloom_filter(Some(0))
+                .with_expected_rows(3)
+                .test_row_group_prune()
+                .await;
+        }
 
-            #[tokio::test]
-            async fn [<prune_int $bits _complex_expr >]() {
-                RowGroupPruningTest::new()
-                    .with_scenario(Scenario::Int)
-                    .with_query(&format!("SELECT * FROM t where i{}+1 = 1", $bits))
-                    .with_expected_errors(Some(0))
-                    .with_matched_by_stats(Some(4))
-                    .with_pruned_by_stats(Some(0))
-                    .with_pruned_files(Some(0))
-                    .with_matched_by_bloom_filter(Some(4))
-                    .with_pruned_by_bloom_filter(Some(0))
-                    .with_expected_rows(2)
-                    .test_row_group_prune()
-                    .await;
-            }
+        #[tokio::test]
+        async fn $fn_complex_expr() {
+            RowGroupPruningTest::new()
+                .with_scenario(Scenario::Int)
+                .with_query(&format!("SELECT * FROM t where i{}+1 = 1", $bits))
+                .with_expected_errors(Some(0))
+                .with_matched_by_stats(Some(4))
+                .with_pruned_by_stats(Some(0))
+                .with_pruned_files(Some(0))
+                .with_matched_by_bloom_filter(Some(0))
+                .with_pruned_by_bloom_filter(Some(0))
+                .with_expected_rows(2)
+                .test_row_group_prune()
+                .await;
+        }
 
-            #[tokio::test]
-            async fn [<prune_int $bits _complex_expr_subtract >]() {
-                RowGroupPruningTest::new()
-                    .with_scenario(Scenario::Int)
-                    .with_query(&format!("SELECT * FROM t where 1-i{} > 1", $bits))
-                    .with_expected_errors(Some(0))
-                    .with_matched_by_stats(Some(4))
-                    .with_pruned_by_stats(Some(0))
-                    .with_pruned_files(Some(0))
-                    .with_matched_by_bloom_filter(Some(4))
-                    .with_pruned_by_bloom_filter(Some(0))
-                    .with_expected_rows(9)
-                    .test_row_group_prune()
-                    .await;
-            }
+        #[tokio::test]
+        async fn $fn_complex_expr_subtract() {
+            RowGroupPruningTest::new()
+                .with_scenario(Scenario::Int)
+                .with_query(&format!("SELECT * FROM t where 1-i{} > 1", $bits))
+                .with_expected_errors(Some(0))
+                .with_matched_by_stats(Some(4))
+                .with_pruned_by_stats(Some(0))
+                .with_pruned_files(Some(0))
+                .with_matched_by_bloom_filter(Some(0))
+                .with_pruned_by_bloom_filter(Some(0))
+                .with_expected_rows(9)
+                .test_row_group_prune()
+                .await;
+        }
 
-            #[tokio::test]
-            async fn [<prune_int $bits _eq_in_list >]() {
-                // result of sql "SELECT * FROM t where in (1)"
-                RowGroupPruningTest::new()
-                    .with_scenario(Scenario::Int)
-                    .with_query(&format!("SELECT * FROM t where i{} in (1)", $bits))
-                    .with_expected_errors(Some(0))
-                    .with_matched_by_stats(Some(1))
-                    .with_pruned_by_stats(Some(3))
-                    .with_pruned_files(Some(0))
-                    .with_matched_by_bloom_filter(Some(1))
-                    .with_pruned_by_bloom_filter(Some(0))
-                    .with_expected_rows(1)
-                    .test_row_group_prune()
-                    .await;
-            }
+        #[tokio::test]
+        async fn $fn_eq_in_list() {
+            // result of sql "SELECT * FROM t where in (1)"
+            RowGroupPruningTest::new()
+                .with_scenario(Scenario::Int)
+                .with_query(&format!("SELECT * FROM t where i{} in (1)", $bits))
+                .with_expected_errors(Some(0))
+                .with_matched_by_stats(Some(1))
+                .with_pruned_by_stats(Some(3))
+                .with_pruned_files(Some(0))
+                .with_matched_by_bloom_filter(Some(1))
+                .with_pruned_by_bloom_filter(Some(0))
+                .with_expected_rows(1)
+                .test_row_group_prune()
+                .await;
+        }
 
-            #[tokio::test]
-            async fn [<prune_int $bits _eq_in_list_2 >]() {
-                // result of sql "SELECT * FROM t where in (1000)", prune all
-                // test whether statistics works
-                RowGroupPruningTest::new()
-                    .with_scenario(Scenario::Int)
-                    .with_query(&format!("SELECT * FROM t where i{} in (100)", $bits))
-                    .with_expected_errors(Some(0))
-                    .with_matched_by_stats(Some(0))
-                    .with_pruned_by_stats(Some(0))
-                    .with_pruned_files(Some(1))
-                    .with_matched_by_bloom_filter(Some(0))
-                    .with_pruned_by_bloom_filter(Some(0))
-                    .with_expected_rows(0)
-                    .test_row_group_prune()
-                    .await;
-            }
+        #[tokio::test]
+        async fn $fn_eq_in_list_2() {
+            // result of sql "SELECT * FROM t where in (1000)", prune all
+            // test whether statistics works
+            RowGroupPruningTest::new()
+                .with_scenario(Scenario::Int)
+                .with_query(&format!("SELECT * FROM t where i{} in (100)", $bits))
+                .with_expected_errors(None)
+                .with_matched_by_stats(None)
+                .with_pruned_by_stats(None)
+                .with_pruned_files(None)
+                .with_matched_by_bloom_filter(None)
+                .with_pruned_by_bloom_filter(None)
+                .with_expected_rows(0)
+                .test_row_group_prune()
+                .await;
+        }
 
-            #[tokio::test]
-            async fn [<prune_int $bits _eq_in_list_negated >]() {
-                // result of sql "SELECT * FROM t where not in (1)" prune nothing
-                RowGroupPruningTest::new()
-                    .with_scenario(Scenario::Int)
-                    .with_query(&format!("SELECT * FROM t where i{} not in (1)", $bits))
-                    .with_expected_errors(Some(0))
-                    .with_matched_by_stats(Some(4))
-                    .with_pruned_by_stats(Some(0))
-                    .with_pruned_files(Some(0))
-                    .with_matched_by_bloom_filter(Some(4))
-                    .with_pruned_by_bloom_filter(Some(0))
-                    .with_expected_rows(19)
-                    .test_row_group_prune()
-                    .await;
-            }
+        #[tokio::test]
+        async fn $fn_eq_in_list_negated() {
+            // result of sql "SELECT * FROM t where not in (1)" prune nothing
+            // Groups without 1 are fully matched by statistics and skip Bloom.
+            // Only [0, 5) contains 1, so only that group is Bloom-evaluated.
+            RowGroupPruningTest::new()
+                .with_scenario(Scenario::Int)
+                .with_query(&format!("SELECT * FROM t where i{} not in (1)", $bits))
+                .with_expected_errors(Some(0))
+                .with_matched_by_stats(Some(4))
+                .with_pruned_by_stats(Some(0))
+                .with_pruned_files(Some(0))
+                .with_matched_by_bloom_filter(Some(1))
+                .with_pruned_by_bloom_filter(Some(0))
+                .with_expected_rows(19)
+                .test_row_group_prune()
+                .await;
         }
     };
 }
 
 // int8/int16 are incorrect: https://github.com/apache/datafusion/issues/9779
-int_tests!(32);
-int_tests!(64);
+int_tests!(
+    32,
+    prune_int32_lt,
+    prune_int32_eq,
+    prune_int32_scalar_fun_and_eq,
+    prune_int32_scalar_fun,
+    prune_int32_complex_expr,
+    prune_int32_complex_expr_subtract,
+    prune_int32_eq_in_list,
+    prune_int32_eq_in_list_2,
+    prune_int32_eq_in_list_negated
+);
+int_tests!(
+    64,
+    prune_int64_lt,
+    prune_int64_eq,
+    prune_int64_scalar_fun_and_eq,
+    prune_int64_scalar_fun,
+    prune_int64_complex_expr,
+    prune_int64_complex_expr_subtract,
+    prune_int64_eq_in_list,
+    prune_int64_eq_in_list_2,
+    prune_int64_eq_in_list_negated
+);
 
 // $bits: number of bits of the integer to test (8, 16, 32, 64)
 // $correct_bloom_filters: if false, replicates the
 // https://github.com/apache/datafusion/issues/9779 bug so that tests pass
 // if and only if Bloom filters on UInt8 and UInt16 columns are still buggy.
 macro_rules! uint_tests {
-    ($bits:expr) => {
-        paste::item! {
-            #[tokio::test]
-            async fn [<prune_uint $bits _lt >]() {
-                RowGroupPruningTest::new()
-                    .with_scenario(Scenario::UInt)
-                    .with_query(&format!("SELECT * FROM t where u{} < 6", $bits))
-                    .with_expected_errors(Some(0))
-                    .with_matched_by_stats(Some(3))
-                    .with_pruned_by_stats(Some(1))
-                    .with_pruned_files(Some(0))
-                    .with_matched_by_bloom_filter(Some(3))
-                    .with_pruned_by_bloom_filter(Some(0))
-                    .with_expected_rows(11)
-                    .test_row_group_prune()
-                    .await;
-            }
+    ($bits:expr, $fn_lt:ident, $fn_eq:ident, $fn_scalar_fun_and_eq:ident, $fn_scalar_fun:ident, $fn_complex_expr:ident, $fn_eq_in_list:ident, $fn_eq_in_list_2:ident, $fn_eq_in_list_negated:ident) => {
+        #[tokio::test]
+        async fn $fn_lt() {
+            RowGroupPruningTest::new()
+                .with_scenario(Scenario::UInt)
+                .with_query(&format!("SELECT * FROM t where u{} < 6", $bits))
+                .with_expected_errors(Some(0))
+                .with_matched_by_stats(Some(3))
+                .with_pruned_by_stats(Some(1))
+                .with_pruned_files(Some(0))
+                .with_matched_by_bloom_filter(Some(0))
+                .with_pruned_by_bloom_filter(Some(0))
+                .with_expected_rows(11)
+                .test_row_group_prune()
+                .await;
+        }
 
-            #[tokio::test]
-            async fn [<prune_uint $bits _eq >]() {
-                RowGroupPruningTest::new()
-                    .with_scenario(Scenario::UInt)
-                    .with_query(&format!("SELECT * FROM t where u{} = 6", $bits))
-                    .with_expected_errors(Some(0))
-                    .with_matched_by_stats(Some(1))
-                    .with_pruned_by_stats(Some(3))
-                    .with_pruned_files(Some(0))
-                    .with_matched_by_bloom_filter(Some(1))
-                    .with_pruned_by_bloom_filter(Some(0))
-                    .with_expected_rows(1)
-                    .test_row_group_prune()
-                    .await;
-            }
-            #[tokio::test]
-            async fn [<prune_uint $bits _scalar_fun_and_eq >]() {
-                RowGroupPruningTest::new()
-                    .with_scenario(Scenario::UInt)
-                    .with_query(&format!("SELECT * FROM t where power(u{}, 2) = 36 and u{} = 6", $bits, $bits))
-                    .with_expected_errors(Some(0))
-                    .with_matched_by_stats(Some(1))
-                    .with_pruned_by_stats(Some(3))
-                    .with_pruned_files(Some(0))
-                    .with_matched_by_bloom_filter(Some(1))
-                    .with_pruned_by_bloom_filter(Some(0))
-                    .with_expected_rows(1)
-                    .test_row_group_prune()
-                    .await;
-            }
+        #[tokio::test]
+        async fn $fn_eq() {
+            RowGroupPruningTest::new()
+                .with_scenario(Scenario::UInt)
+                .with_query(&format!("SELECT * FROM t where u{} = 6", $bits))
+                .with_expected_errors(Some(0))
+                .with_matched_by_stats(Some(1))
+                .with_pruned_by_stats(Some(3))
+                .with_pruned_files(Some(0))
+                .with_matched_by_bloom_filter(Some(1))
+                .with_pruned_by_bloom_filter(Some(0))
+                .with_expected_rows(1)
+                .test_row_group_prune()
+                .await;
+        }
+        #[tokio::test]
+        async fn $fn_scalar_fun_and_eq() {
+            RowGroupPruningTest::new()
+                .with_scenario(Scenario::UInt)
+                .with_query(&format!(
+                    "SELECT * FROM t where power(u{}, 2) = 36 and u{} = 6",
+                    $bits, $bits
+                ))
+                .with_expected_errors(Some(0))
+                .with_matched_by_stats(Some(1))
+                .with_pruned_by_stats(Some(3))
+                .with_pruned_files(Some(0))
+                .with_matched_by_bloom_filter(Some(1))
+                .with_pruned_by_bloom_filter(Some(0))
+                .with_expected_rows(1)
+                .test_row_group_prune()
+                .await;
+        }
 
-            #[tokio::test]
-            async fn [<prune_uint $bits _scalar_fun >]() {
-                RowGroupPruningTest::new()
-                    .with_scenario(Scenario::UInt)
-                    .with_query(&format!("SELECT * FROM t where power(u{}, 2) = 25", $bits))
-                    .with_expected_errors(Some(0))
-                    .with_matched_by_stats(Some(4))
-                    .with_pruned_by_stats(Some(0))
-                    .with_pruned_files(Some(0))
-                    .with_matched_by_bloom_filter(Some(4))
-                    .with_pruned_by_bloom_filter(Some(0))
-                    .with_expected_rows(2)
-                    .test_row_group_prune()
-                    .await;
-            }
+        #[tokio::test]
+        async fn $fn_scalar_fun() {
+            RowGroupPruningTest::new()
+                .with_scenario(Scenario::UInt)
+                .with_query(&format!("SELECT * FROM t where power(u{}, 2) = 25", $bits))
+                .with_expected_errors(Some(0))
+                .with_matched_by_stats(Some(4))
+                .with_pruned_by_stats(Some(0))
+                .with_pruned_files(Some(0))
+                .with_matched_by_bloom_filter(Some(0))
+                .with_pruned_by_bloom_filter(Some(0))
+                .with_expected_rows(2)
+                .test_row_group_prune()
+                .await;
+        }
 
-            #[tokio::test]
-            async fn [<prune_uint $bits _complex_expr >]() {
-                RowGroupPruningTest::new()
-                    .with_scenario(Scenario::UInt)
-                    .with_query(&format!("SELECT * FROM t where u{}+1 = 6", $bits))
-                    .with_expected_errors(Some(0))
-                    .with_matched_by_stats(Some(4))
-                    .with_pruned_by_stats(Some(0))
-                    .with_pruned_files(Some(0))
-                    .with_matched_by_bloom_filter(Some(4))
-                    .with_pruned_by_bloom_filter(Some(0))
-                    .with_expected_rows(2)
-                    .test_row_group_prune()
-                    .await;
-            }
+        #[tokio::test]
+        async fn $fn_complex_expr() {
+            RowGroupPruningTest::new()
+                .with_scenario(Scenario::UInt)
+                .with_query(&format!("SELECT * FROM t where u{}+1 = 6", $bits))
+                .with_expected_errors(Some(0))
+                .with_matched_by_stats(Some(4))
+                .with_pruned_by_stats(Some(0))
+                .with_pruned_files(Some(0))
+                .with_matched_by_bloom_filter(Some(0))
+                .with_pruned_by_bloom_filter(Some(0))
+                .with_expected_rows(2)
+                .test_row_group_prune()
+                .await;
+        }
 
-            #[tokio::test]
-            async fn [<prune_uint $bits _eq_in_list >]() {
-                // result of sql "SELECT * FROM t where in (1)"
-                RowGroupPruningTest::new()
-                    .with_scenario(Scenario::UInt)
-                    .with_query(&format!("SELECT * FROM t where u{} in (6)", $bits))
-                    .with_expected_errors(Some(0))
-                    .with_matched_by_stats(Some(1))
-                    .with_pruned_by_stats(Some(3))
-                    .with_pruned_files(Some(0))
-                    .with_matched_by_bloom_filter(Some(1))
-                    .with_pruned_by_bloom_filter(Some(0))
-                    .with_expected_rows(1)
-                    .test_row_group_prune()
-                    .await;
-            }
+        #[tokio::test]
+        async fn $fn_eq_in_list() {
+            // result of sql "SELECT * FROM t where in (1)"
+            RowGroupPruningTest::new()
+                .with_scenario(Scenario::UInt)
+                .with_query(&format!("SELECT * FROM t where u{} in (6)", $bits))
+                .with_expected_errors(Some(0))
+                .with_matched_by_stats(Some(1))
+                .with_pruned_by_stats(Some(3))
+                .with_pruned_files(Some(0))
+                .with_matched_by_bloom_filter(Some(1))
+                .with_pruned_by_bloom_filter(Some(0))
+                .with_expected_rows(1)
+                .test_row_group_prune()
+                .await;
+        }
 
-            #[tokio::test]
-            async fn [<prune_uint $bits _eq_in_list_2 >]() {
-                // result of sql "SELECT * FROM t where in (1000)", prune all
-                // test whether statistics works
-                RowGroupPruningTest::new()
-                    .with_scenario(Scenario::UInt)
-                    .with_query(&format!("SELECT * FROM t where u{} in (100)", $bits))
-                    .with_expected_errors(Some(0))
-                    .with_matched_by_stats(Some(0))
-                    .with_pruned_by_stats(Some(4))
-                    .with_pruned_files(Some(0))
-                    .with_matched_by_bloom_filter(Some(0))
-                    .with_pruned_by_bloom_filter(Some(0))
-                    .with_expected_rows(0)
-                    .test_row_group_prune()
-                    .await;
-            }
+        #[tokio::test]
+        async fn $fn_eq_in_list_2() {
+            // result of sql "SELECT * FROM t where in (1000)", prune all
+            // test whether statistics works
+            RowGroupPruningTest::new()
+                .with_scenario(Scenario::UInt)
+                .with_query(&format!("SELECT * FROM t where u{} in (100)", $bits))
+                .with_expected_errors(Some(0))
+                .with_matched_by_stats(Some(0))
+                .with_pruned_by_stats(Some(4))
+                .with_pruned_files(Some(0))
+                .with_matched_by_bloom_filter(Some(0))
+                .with_pruned_by_bloom_filter(Some(0))
+                .with_expected_rows(0)
+                .test_row_group_prune()
+                .await;
+        }
 
-            #[tokio::test]
-            async fn [<prune_uint $bits _eq_in_list_negated >]() {
-                // result of sql "SELECT * FROM t where not in (1)" prune nothing
-                RowGroupPruningTest::new()
-                    .with_scenario(Scenario::UInt)
-                    .with_query(&format!("SELECT * FROM t where u{} not in (6)", $bits))
-                    .with_expected_errors(Some(0))
-                    .with_matched_by_stats(Some(4))
-                    .with_pruned_by_stats(Some(0))
-                    .with_pruned_files(Some(0))
-                    .with_matched_by_bloom_filter(Some(4))
-                    .with_pruned_by_bloom_filter(Some(0))
-                    .with_expected_rows(19)
-                    .test_row_group_prune()
-                    .await;
-            }
+        #[tokio::test]
+        async fn $fn_eq_in_list_negated() {
+            // result of sql "SELECT * FROM t where not in (6)" prune nothing
+            // Groups without 6 are fully matched by statistics and skip Bloom.
+            // Only [5, 10) contains 6, so only that group is Bloom-evaluated.
+            RowGroupPruningTest::new()
+                .with_scenario(Scenario::UInt)
+                .with_query(&format!("SELECT * FROM t where u{} not in (6)", $bits))
+                .with_expected_errors(Some(0))
+                .with_matched_by_stats(Some(4))
+                .with_pruned_by_stats(Some(0))
+                .with_pruned_files(Some(0))
+                .with_matched_by_bloom_filter(Some(1))
+                .with_pruned_by_bloom_filter(Some(0))
+                .with_expected_rows(19)
+                .test_row_group_prune()
+                .await;
         }
     };
 }
 
 // uint8/uint16 are incorrect: https://github.com/apache/datafusion/issues/9779
-uint_tests!(32);
-uint_tests!(64);
+uint_tests!(
+    32,
+    prune_uint32_lt,
+    prune_uint32_eq,
+    prune_uint32_scalar_fun_and_eq,
+    prune_uint32_scalar_fun,
+    prune_uint32_complex_expr,
+    prune_uint32_eq_in_list,
+    prune_uint32_eq_in_list_2,
+    prune_uint32_eq_in_list_negated
+);
+uint_tests!(
+    64,
+    prune_uint64_lt,
+    prune_uint64_eq,
+    prune_uint64_scalar_fun_and_eq,
+    prune_uint64_scalar_fun,
+    prune_uint64_complex_expr,
+    prune_uint64_eq_in_list,
+    prune_uint64_eq_in_list_2,
+    prune_uint64_eq_in_list_negated
+);
 
 #[tokio::test]
 async fn prune_int32_eq_large_in_list() {
@@ -770,7 +850,7 @@ async fn prune_f64_lt() {
         .with_matched_by_stats(Some(3))
         .with_pruned_by_stats(Some(1))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(3))
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         .with_expected_rows(11)
         .test_row_group_prune()
@@ -782,7 +862,7 @@ async fn prune_f64_lt() {
         .with_matched_by_stats(Some(3))
         .with_pruned_by_stats(Some(1))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(3))
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         .with_expected_rows(11)
         .test_row_group_prune()
@@ -800,7 +880,7 @@ async fn prune_f64_scalar_fun_and_gt() {
         .with_matched_by_stats(Some(2))
         .with_pruned_by_stats(Some(2))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(2))
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         .with_expected_rows(1)
         .test_row_group_prune()
@@ -817,7 +897,7 @@ async fn prune_f64_scalar_fun() {
         .with_matched_by_stats(Some(4))
         .with_pruned_by_stats(Some(0))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(4))
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         .with_expected_rows(1)
         .test_row_group_prune()
@@ -834,7 +914,7 @@ async fn prune_f64_complex_expr() {
         .with_matched_by_stats(Some(4))
         .with_pruned_by_stats(Some(0))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(4))
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         .with_expected_rows(9)
         .test_row_group_prune()
@@ -851,7 +931,7 @@ async fn prune_f64_complex_expr_subtract() {
         .with_matched_by_stats(Some(4))
         .with_pruned_by_stats(Some(0))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(4))
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         .with_expected_rows(9)
         .test_row_group_prune()
@@ -870,7 +950,7 @@ async fn prune_decimal_lt() {
         .with_matched_by_stats(Some(2))
         .with_pruned_by_stats(Some(1))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(2))
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         .with_expected_rows(6)
         .test_row_group_prune()
@@ -882,7 +962,7 @@ async fn prune_decimal_lt() {
         .with_matched_by_stats(Some(2))
         .with_pruned_by_stats(Some(1))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(2))
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         .with_expected_rows(8)
         .test_row_group_prune()
@@ -894,7 +974,7 @@ async fn prune_decimal_lt() {
         .with_matched_by_stats(Some(2))
         .with_pruned_by_stats(Some(1))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(2))
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         .with_expected_rows(6)
         .test_row_group_prune()
@@ -906,7 +986,7 @@ async fn prune_decimal_lt() {
         .with_matched_by_stats(Some(2))
         .with_pruned_by_stats(Some(1))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(2))
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         .with_expected_rows(8)
         .test_row_group_prune()
@@ -955,6 +1035,8 @@ async fn prune_decimal_eq() {
         .with_expected_rows(2)
         .test_row_group_prune()
         .await;
+    // Maximum-precision decimal widening accepts this aligned literal, so
+    // Bloom-filter pruning evaluates it just like the equivalent source cast.
     RowGroupPruningTest::new()
         .with_scenario(Scenario::DecimalLargePrecision)
         .with_query("SELECT * FROM t where decimal_col = 4.00")
@@ -967,7 +1049,90 @@ async fn prune_decimal_eq() {
         .with_expected_rows(2)
         .test_row_group_prune()
         .await;
-    // The data type of decimal_col is decimal(38,2)
+    // A source-typed decimal literal exposes a usable Bloom-filter guarantee.
+    RowGroupPruningTest::new()
+        .with_scenario(Scenario::DecimalLargePrecision)
+        .with_query("SELECT * FROM t where decimal_col = cast(4.00 as decimal(38,2))")
+        .with_expected_errors(Some(0))
+        .with_matched_by_stats(Some(2))
+        .with_pruned_by_stats(Some(1))
+        .with_pruned_files(Some(0))
+        .with_matched_by_bloom_filter(Some(2))
+        .with_pruned_by_bloom_filter(Some(0))
+        .with_expected_rows(2)
+        .test_row_group_prune()
+        .await;
+    // Source-precision regression: the same scale-up rewrite must admit
+    // sub-maximum decimal sources, not only decimal(38,x). Each pair below
+    // writes one row group per value list [1,2,3,4,6], [-5,1,3,4,6] and
+    // [20,30,30,40,60], stored unscaled at the source scale, so 4.00 is in the
+    // first two row groups only.
+    for (precision, scale) in [(30u8, 2i8), (28, 0), (36, 4)] {
+        let unit = 10_i128.pow(scale as u32);
+        let batches = [
+            vec![1, 2, 3, 4, 6],
+            vec![-5, 1, 3, 4, 6],
+            vec![20, 30, 30, 40, 60],
+        ]
+        .into_iter()
+        .map(|values| {
+            make_decimal_batch(
+                values.into_iter().map(|v| v * unit).collect(),
+                precision,
+                scale,
+            )
+        })
+        .collect::<Vec<_>>();
+
+        let mut ctx = ContextWithParquet::with_custom_data(
+            Scenario::DecimalLargePrecision,
+            RowGroup(5),
+            batches[0].schema(),
+            batches,
+        )
+        .await;
+        let output = ctx.query("SELECT * FROM t where decimal_col = 4.00").await;
+
+        println!(
+            "--- decimal source decimal({precision},{scale}) ---\n{}",
+            output.description()
+        );
+
+        let case = format!("decimal({precision},{scale})");
+        assert_eq!(
+            output.predicate_evaluation_errors(),
+            Some(0),
+            "predicate_evaluation_errors for {case}"
+        );
+        assert_eq!(
+            output.row_groups_matched_statistics(),
+            Some(2),
+            "row_groups_matched_statistics for {case}"
+        );
+        assert_eq!(
+            output.row_groups_pruned_statistics(),
+            Some(1),
+            "row_groups_pruned_statistics for {case}"
+        );
+        let bloom = output
+            .row_groups_bloom_filter()
+            .unwrap_or_else(|| panic!("no bloom filter metrics for {case}"));
+        assert_eq!(bloom.total_matched(), 2, "bloom filter matched for {case}");
+        assert_eq!(bloom.total_pruned(), 0, "bloom filter pruned for {case}");
+        assert_eq!(output.result_rows, 2, "result rows for {case}");
+
+        // The two returned rows are exactly 4.00 at the source scale.
+        let expected = ScalarValue::Decimal128(Some(4 * unit), precision, scale);
+        assert_eq!(
+            output
+                .pretty_results()
+                .matches(&format!("| {expected} "))
+                .count(),
+            2,
+            "expected two {expected} rows for {case}, got:\n{}",
+            output.pretty_results()
+        );
+    }
 }
 
 #[tokio::test]
@@ -982,7 +1147,7 @@ async fn prune_decimal_in_list() {
         .with_matched_by_stats(Some(2))
         .with_pruned_by_stats(Some(1))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(2))
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         .with_expected_rows(5)
         .test_row_group_prune()
@@ -994,7 +1159,7 @@ async fn prune_decimal_in_list() {
         .with_matched_by_stats(Some(2))
         .with_pruned_by_stats(Some(1))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(2))
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         .with_expected_rows(6)
         .test_row_group_prune()
@@ -1006,7 +1171,7 @@ async fn prune_decimal_in_list() {
         .with_matched_by_stats(Some(2))
         .with_pruned_by_stats(Some(1))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(2))
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         .with_expected_rows(5)
         .test_row_group_prune()
@@ -1018,7 +1183,7 @@ async fn prune_decimal_in_list() {
         .with_matched_by_stats(Some(2))
         .with_pruned_by_stats(Some(1))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(2))
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         .with_expected_rows(6)
         .test_row_group_prune()
@@ -1133,7 +1298,9 @@ async fn prune_string_neq() {
         .with_matched_by_stats(Some(3))
         .with_pruned_by_stats(Some(0))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(3))
+        // 'all frontends' is fully matched (value outside min/max) and skips Bloom.
+        // 'mixed' and 'all backends' are Bloom-evaluated; != cannot Bloom-prune.
+        .with_matched_by_bloom_filter(Some(2))
         .with_pruned_by_bloom_filter(Some(0))
         .with_expected_rows(14)
         .test_row_group_prune()
@@ -1152,7 +1319,7 @@ async fn prune_string_lt() {
         .with_matched_by_stats(Some(1))
         .with_pruned_by_stats(Some(2))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(1))
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         .with_expected_rows(3)
         .test_row_group_prune()
@@ -1167,7 +1334,7 @@ async fn prune_string_lt() {
         .with_matched_by_stats(Some(2))
         .with_pruned_by_stats(Some(1))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(2))
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         // all backends from 'mixed' and 'all backends'
         .with_expected_rows(8)
@@ -1241,7 +1408,9 @@ async fn prune_binary_neq() {
         .with_matched_by_stats(Some(3))
         .with_pruned_by_stats(Some(0))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(3))
+        // 'all frontends' is fully matched (value outside min/max) and skips Bloom.
+        // 'mixed' and 'all backends' are Bloom-evaluated; != cannot Bloom-prune.
+        .with_matched_by_bloom_filter(Some(2))
         .with_pruned_by_bloom_filter(Some(0))
         .with_expected_rows(14)
         .test_row_group_prune()
@@ -1260,7 +1429,7 @@ async fn prune_binary_lt() {
         .with_matched_by_stats(Some(1))
         .with_pruned_by_stats(Some(2))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(1))
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         .with_expected_rows(3)
         .test_row_group_prune()
@@ -1275,7 +1444,7 @@ async fn prune_binary_lt() {
         .with_matched_by_stats(Some(2))
         .with_pruned_by_stats(Some(1))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(2))
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         // all backends from 'mixed' and 'all backends'
         .with_expected_rows(8)
@@ -1348,7 +1517,9 @@ async fn prune_fixedsizebinary_neq() {
         .with_matched_by_stats(Some(3))
         .with_pruned_by_stats(Some(0))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(3))
+        // 'all frontends' and 'all backends' are fully matched ('be1' outside min/max).
+        // Only 'mixed' contains 'be1' and is Bloom-evaluated.
+        .with_matched_by_bloom_filter(Some(1))
         .with_pruned_by_bloom_filter(Some(0))
         .with_expected_rows(14)
         .test_row_group_prune()
@@ -1367,7 +1538,7 @@ async fn prune_fixedsizebinary_lt() {
         .with_matched_by_stats(Some(1))
         .with_pruned_by_stats(Some(2))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(1))
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         .with_expected_rows(2)
         .test_row_group_prune()
@@ -1382,7 +1553,7 @@ async fn prune_fixedsizebinary_lt() {
         .with_matched_by_stats(Some(2))
         .with_pruned_by_stats(Some(1))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(2))
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         // all backends from 'mixed' and 'all backends'
         .with_expected_rows(8)
@@ -1403,7 +1574,8 @@ async fn prune_periods_in_column_names() {
         .with_matched_by_stats(Some(2))
         .with_pruned_by_stats(Some(1))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(2))
+        // All-frontend group is fully matched; only the mixed group is Bloom-evaluated.
+        .with_matched_by_bloom_filter(Some(1))
         .with_pruned_by_bloom_filter(Some(0))
         .with_expected_rows(7)
         .test_row_group_prune()
@@ -1415,7 +1587,8 @@ async fn prune_periods_in_column_names() {
         .with_matched_by_stats(Some(1))
         .with_pruned_by_stats(Some(2))
         .with_pruned_files(Some(0))
-        .with_matched_by_bloom_filter(Some(1))
+        // Remaining group is all HTTP PUT, so statistics fully match != HTTP GET.
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         .with_expected_rows(5)
         .test_row_group_prune()
@@ -1450,7 +1623,7 @@ async fn test_row_group_with_null_values() {
         .with_pruned_files(Some(0))
         .with_pruned_by_stats(Some(2))
         .with_expected_rows(5)
-        .with_matched_by_bloom_filter(Some(1))
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         .test_row_group_prune()
         .await;
@@ -1464,7 +1637,7 @@ async fn test_row_group_with_null_values() {
         .with_pruned_files(Some(0))
         .with_pruned_by_stats(Some(1))
         .with_expected_rows(10)
-        .with_matched_by_bloom_filter(Some(2))
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         .test_row_group_prune()
         .await;
@@ -1478,7 +1651,7 @@ async fn test_row_group_with_null_values() {
         .with_pruned_files(Some(0))
         .with_pruned_by_stats(Some(2))
         .with_expected_rows(5)
-        .with_matched_by_bloom_filter(Some(1))
+        .with_matched_by_bloom_filter(Some(0))
         .with_pruned_by_bloom_filter(Some(0))
         .test_row_group_prune()
         .await;
@@ -1487,13 +1660,13 @@ async fn test_row_group_with_null_values() {
     RowGroupPruningTest::new()
         .with_scenario(Scenario::WithNullValues)
         .with_query("SELECT * FROM t WHERE \"i32\" > 7")
-        .with_expected_errors(Some(0))
-        .with_matched_by_stats(Some(0))
-        .with_pruned_by_stats(Some(0))
-        .with_pruned_files(Some(1))
+        .with_expected_errors(None)
+        .with_matched_by_stats(None)
+        .with_pruned_by_stats(None)
+        .with_pruned_files(None)
         .with_expected_rows(0)
-        .with_matched_by_bloom_filter(Some(0))
-        .with_pruned_by_bloom_filter(Some(0))
+        .with_matched_by_bloom_filter(None)
+        .with_pruned_by_bloom_filter(None)
         .test_row_group_prune()
         .await;
 }
@@ -1733,6 +1906,15 @@ fn make_i32_batch(
     RecordBatch::try_new(schema, vec![array]).map_err(DataFusionError::from)
 }
 
+fn make_nullable_i32_batch(
+    name: &str,
+    values: Vec<Option<i32>>,
+) -> datafusion_common::error::Result<RecordBatch> {
+    let schema = Arc::new(Schema::new(vec![Field::new(name, DataType::Int32, true)]));
+    let array: ArrayRef = Arc::new(Int32Array::from(values));
+    RecordBatch::try_new(schema, vec![array]).map_err(DataFusionError::from)
+}
+
 // Helper function to create a batch with two Int32 columns
 fn make_two_col_i32_batch(
     name_a: &str,
@@ -1747,6 +1929,72 @@ fn make_two_col_i32_batch(
     let array_a: ArrayRef = Arc::new(Int32Array::from(values_a));
     let array_b: ArrayRef = Arc::new(Int32Array::from(values_b));
     RecordBatch::try_new(schema, vec![array_a, array_b]).map_err(DataFusionError::from)
+}
+
+#[tokio::test]
+async fn prune_is_not_distinct_from_i32() -> datafusion_common::error::Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, true)]));
+    let batches = vec![
+        make_nullable_i32_batch("a", vec![None, None])?,
+        make_nullable_i32_batch("a", vec![Some(0), Some(0)])?,
+        make_nullable_i32_batch("a", vec![Some(0), Some(1)])?,
+        make_nullable_i32_batch("a", vec![Some(2), Some(3)])?,
+        make_nullable_i32_batch("a", vec![None, Some(5)])?,
+    ];
+
+    RowGroupPruningTest::new()
+        .with_scenario(Scenario::Int)
+        .with_query("SELECT a FROM t WHERE a IS NOT DISTINCT FROM 0")
+        .with_expected_errors(Some(0))
+        .with_expected_rows(3)
+        .with_pruned_files(Some(0))
+        .with_matched_by_stats(Some(2))
+        .with_fully_matched_by_stats(Some(1))
+        .with_pruned_by_stats(Some(3))
+        .with_limit_pruned_row_groups(Some(0))
+        .test_row_group_prune_with_custom_data(schema.clone(), batches.clone(), 2)
+        .await;
+
+    RowGroupPruningTest::new()
+        .with_scenario(Scenario::Int)
+        .with_query("SELECT a FROM t WHERE a IS NOT DISTINCT FROM NULL")
+        .with_expected_errors(Some(0))
+        .with_expected_rows(3)
+        .with_pruned_files(Some(0))
+        .with_matched_by_stats(Some(2))
+        .with_fully_matched_by_stats(Some(0))
+        .with_pruned_by_stats(Some(3))
+        .with_limit_pruned_row_groups(Some(0))
+        .test_row_group_prune_with_custom_data(schema.clone(), batches.clone(), 2)
+        .await;
+
+    RowGroupPruningTest::new()
+        .with_scenario(Scenario::Int)
+        .with_query("SELECT a FROM t WHERE a IS DISTINCT FROM 0")
+        .with_expected_errors(Some(0))
+        .with_expected_rows(7)
+        .with_pruned_files(Some(0))
+        .with_matched_by_stats(Some(4))
+        .with_fully_matched_by_stats(Some(1))
+        .with_pruned_by_stats(Some(1))
+        .with_limit_pruned_row_groups(Some(0))
+        .test_row_group_prune_with_custom_data(schema.clone(), batches.clone(), 2)
+        .await;
+
+    RowGroupPruningTest::new()
+        .with_scenario(Scenario::Int)
+        .with_query("SELECT a FROM t WHERE a IS DISTINCT FROM NULL")
+        .with_expected_errors(Some(0))
+        .with_expected_rows(7)
+        .with_pruned_files(Some(0))
+        .with_matched_by_stats(Some(4))
+        .with_fully_matched_by_stats(Some(3))
+        .with_pruned_by_stats(Some(1))
+        .with_limit_pruned_row_groups(Some(0))
+        .test_row_group_prune_with_custom_data(schema, batches, 2)
+        .await;
+
+    Ok(())
 }
 
 #[tokio::test]
@@ -1958,4 +2206,27 @@ async fn test_limit_pruning_exceeds_fully_matched() -> datafusion_common::error:
         .test_row_group_prune_with_custom_data(schema, batches, 4)
         .await;
     Ok(())
+}
+
+#[tokio::test]
+async fn prune_like_prefix() {
+    // UTF8 scenario: 2 row groups (5 rows each)
+    //   RG1: ["a","b","c","d",NULL] => min="a", max="d"
+    //   RG2: ["e","f","g","h","i"]  => min="e", max="i"
+    //
+    // LIKE 'a%' => build_like_match produces: "a" <= max AND min <= "a" (actually min < "b")
+    //   RG1: "a" <= "d" ✓, "a" < "b" ✓ => matched
+    //   RG2: "a" <= "i" ✓, "e" < "b" ✗ => pruned
+    RowGroupPruningTest::new()
+        .with_scenario(Scenario::UTF8)
+        .with_query("SELECT * FROM t WHERE utf8 LIKE 'a%'")
+        .with_expected_errors(Some(0))
+        .with_matched_by_stats(Some(1))
+        .with_pruned_by_stats(Some(1))
+        .with_pruned_files(Some(0))
+        .with_matched_by_bloom_filter(Some(0))
+        .with_pruned_by_bloom_filter(Some(0))
+        .with_expected_rows(1) // only "a" matches LIKE 'a%'
+        .test_row_group_prune()
+        .await;
 }

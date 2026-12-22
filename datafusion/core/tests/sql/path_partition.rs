@@ -1,26 +1,12 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Test queries on partitioned datasets
 
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::ops::Range;
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
@@ -39,13 +25,17 @@ use datafusion_common::ScalarValue;
 use datafusion_common::stats::Precision;
 use datafusion_common::test_util::batches_to_sort_string;
 use datafusion_execution::config::SessionConfig;
+use datafusion_physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{TimeZone, Utc};
+use futures::StreamExt;
 use futures::stream::{self, BoxStream};
 use insta::assert_snapshot;
-use object_store::{Attributes, MultipartUpload, PutMultipartOptions, PutPayload};
+use object_store::{
+    Attributes, CopyOptions, GetRange, MultipartUpload, PutMultipartOptions, PutPayload,
+};
 use object_store::{
     GetOptions, GetResult, GetResultPayload, ListResult, ObjectMeta, ObjectStore,
     PutOptions, PutResult, path::Path,
@@ -459,7 +449,10 @@ async fn parquet_statistics() -> Result<()> {
     let schema = physical_plan.schema();
     assert_eq!(schema.fields().len(), 4);
 
-    let stat_cols = physical_plan.partition_statistics(None)?.column_statistics;
+    let stat_cols = StatisticsContext::new()
+        .compute(physical_plan.as_ref(), &StatisticsArgs::new())?
+        .column_statistics
+        .clone();
     assert_eq!(stat_cols.len(), 4);
     // stats for the first col are read from the parquet file
     assert_eq!(stat_cols[0].null_count, Precision::Exact(3));
@@ -483,7 +476,10 @@ async fn parquet_statistics() -> Result<()> {
     let schema = physical_plan.schema();
     assert_eq!(schema.fields().len(), 2);
 
-    let stat_cols = physical_plan.partition_statistics(None)?.column_statistics;
+    let stat_cols = StatisticsContext::new()
+        .compute(physical_plan.as_ref(), &StatisticsArgs::new())?
+        .column_statistics
+        .clone();
     assert_eq!(stat_cols.len(), 2);
     // stats for the first col are read from the parquet file
     assert_eq!(stat_cols[0].null_count, Precision::Exact(1));
@@ -505,7 +501,11 @@ async fn parquet_statistics() -> Result<()> {
 async fn parquet_overlapping_columns() -> Result<()> {
     let ctx = SessionContext::new();
 
-    // `id` is both a column of the file and a partitioning col
+    // `id` is both a column of the file (Int32, values 0..8) and a partition
+    // column (Int64). Files written with `keep_partition_by_columns = true`
+    // look exactly like this. The partition column wins: it appears once in
+    // the schema, with the partition type, and its values come from the path.
+    // See https://github.com/apache/datafusion/issues/17420
     register_partitioned_alltypes_parquet(
         &ctx,
         &[
@@ -519,12 +519,30 @@ async fn parquet_overlapping_columns() -> Result<()> {
     )
     .await;
 
-    let result = ctx.sql("SELECT id FROM t WHERE id=1 ORDER BY id").await;
+    let schema = ctx.table_provider("t").await?.schema();
+    let id_fields = schema
+        .fields()
+        .iter()
+        .filter(|f| f.name() == "id")
+        .collect::<Vec<_>>();
+    assert_eq!(id_fields.len(), 1, "partition column must appear only once");
+    assert_eq!(id_fields[0].data_type(), &DataType::Int64);
 
-    assert!(
-        result.is_err(),
-        "Duplicate qualified name should raise error"
-    );
+    // All 8 rows of the `id=2` file report the path value, not the file value
+    let result = ctx
+        .sql("SELECT id, count(*) AS n FROM t WHERE id = 2 GROUP BY id")
+        .await?
+        .collect()
+        .await?;
+
+    assert_snapshot!(batches_to_sort_string(&result), @r"
+    +----+---+
+    | id | n |
+    +----+---+
+    | 2  | 8 |
+    +----+---+
+    ");
+
     Ok(())
 }
 
@@ -601,8 +619,7 @@ async fn create_partitioned_alltypes_parquet_table(
                 .iter()
                 .map(|x| (x.0.to_owned(), x.1.clone()))
                 .collect::<Vec<_>>(),
-        )
-        .with_session_config_options(&ctx.copied_config());
+        );
 
     let table_path = ListingTableUrl::parse(table_path).unwrap();
     let store_path =
@@ -620,7 +637,7 @@ async fn create_partitioned_alltypes_parquet_table(
 }
 
 #[derive(Debug)]
-/// An object store implem that is mirrors a given file to multiple paths.
+/// An object store implem that mirrors a given file to multiple paths.
 pub struct MirroringObjectStore {
     /// The `(path,size)` of the files that "exist" in the store
     files: Vec<Path>,
@@ -669,12 +686,13 @@ impl ObjectStore for MirroringObjectStore {
     async fn get_opts(
         &self,
         location: &Path,
-        _options: GetOptions,
+        options: GetOptions,
     ) -> object_store::Result<GetResult> {
         self.files.iter().find(|x| *x == location).unwrap();
         let path = std::path::PathBuf::from(&self.mirrored_file);
         let file = File::open(&path).unwrap();
         let metadata = file.metadata().unwrap();
+
         let meta = ObjectMeta {
             location: location.clone(),
             last_modified: metadata.modified().map(chrono::DateTime::from).unwrap(),
@@ -683,35 +701,37 @@ impl ObjectStore for MirroringObjectStore {
             version: None,
         };
 
+        let (payload, range) = if options.head {
+            // no content for head requests
+            (
+                GetResultPayload::Stream(stream::empty().boxed()),
+                0..meta.size,
+            )
+        } else if let Some(range) = options.range {
+            let GetRange::Bounded(range) = range else {
+                unimplemented!("Unbounded range not supported in MirroringObjectStore");
+            };
+            let mut file = File::open(path).unwrap();
+            file.seek(SeekFrom::Start(range.start)).unwrap();
+
+            let to_read = range.end - range.start;
+            let to_read: usize = to_read.try_into().unwrap();
+            let mut data = Vec::with_capacity(to_read);
+            let read = file.take(to_read as u64).read_to_end(&mut data).unwrap();
+            assert_eq!(read, to_read);
+            let stream = stream::once(async move { Ok(Bytes::from(data)) }).boxed();
+            (GetResultPayload::Stream(stream), range)
+        } else {
+            (GetResultPayload::File(file, path), 0..meta.size)
+        };
+
         Ok(GetResult {
-            range: 0..meta.size,
-            payload: GetResultPayload::File(file, path),
+            range,
+            payload,
             meta,
             attributes: Attributes::default(),
+            extensions: Default::default(),
         })
-    }
-
-    async fn get_range(
-        &self,
-        location: &Path,
-        range: Range<u64>,
-    ) -> object_store::Result<Bytes> {
-        self.files.iter().find(|x| *x == location).unwrap();
-        let path = std::path::PathBuf::from(&self.mirrored_file);
-        let mut file = File::open(path).unwrap();
-        file.seek(SeekFrom::Start(range.start)).unwrap();
-
-        let to_read = range.end - range.start;
-        let to_read: usize = to_read.try_into().unwrap();
-        let mut data = Vec::with_capacity(to_read);
-        let read = file.take(to_read as u64).read_to_end(&mut data).unwrap();
-        assert_eq!(read, to_read);
-
-        Ok(data.into())
-    }
-
-    async fn delete(&self, _location: &Path) -> object_store::Result<()> {
-        unimplemented!()
     }
 
     fn list(
@@ -728,6 +748,8 @@ impl ObjectStore for MirroringObjectStore {
                     .map(|mut x| x.next().is_some())
                     .unwrap_or(false);
 
+                #[expect(clippy::result_large_err)]
+                // closure only ever returns Ok; Err type is never constructed
                 filter.then(|| {
                     Ok(ObjectMeta {
                         location,
@@ -752,20 +774,17 @@ impl ObjectStore for MirroringObjectStore {
         let mut objects = vec![];
 
         for k in &self.files {
-            let mut parts = match k.prefix_match(prefix) {
-                Some(parts) => parts,
-                None => continue,
+            let Some(mut parts) = k.prefix_match(prefix) else {
+                continue;
             };
 
             // Pop first element
-            let common_prefix = match parts.next() {
-                Some(p) => p,
-                // Should only return children of the prefix
-                None => continue,
+            let Some(common_prefix) = parts.next() else {
+                continue;
             };
 
             if parts.next().is_some() {
-                common_prefixes.insert(prefix.child(common_prefix));
+                common_prefixes.insert(prefix.clone().join(common_prefix));
             } else {
                 let object = ObjectMeta {
                     location: k.clone(),
@@ -780,18 +799,95 @@ impl ObjectStore for MirroringObjectStore {
         Ok(ListResult {
             common_prefixes: common_prefixes.into_iter().collect(),
             objects,
+            extensions: Default::default(),
         })
     }
 
-    async fn copy(&self, _from: &Path, _to: &Path) -> object_store::Result<()> {
+    fn delete_stream(
+        &self,
+        _locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
         unimplemented!()
     }
 
-    async fn copy_if_not_exists(
+    async fn copy_opts(
         &self,
         _from: &Path,
         _to: &Path,
+        _options: CopyOptions,
     ) -> object_store::Result<()> {
         unimplemented!()
     }
+}
+
+/// A filter on a partition column that is put on an optimized plan must still
+/// prune partitions after a second optimization, even when the optimized plan
+/// has a pure extraction projection directly above the scan.
+#[tokio::test]
+async fn partition_filter_on_optimized_plan_prunes_files() -> Result<()> {
+    use datafusion::dataframe::DataFrame;
+    use datafusion::physical_plan::{collect, displayable};
+    use datafusion_common::assert_batches_eq;
+    use datafusion_expr::{LogicalPlanBuilder, col, lit};
+
+    let tmp_dir = tempfile::TempDir::new()?;
+    let location = format!("{}/", tmp_dir.path().display());
+    let ctx = SessionContext::new();
+    ctx.sql(&format!(
+        "COPY (SELECT * FROM (VALUES \
+           ('2025-01-01', named_struct('a', 1, 'b', 'x')), \
+           ('2025-01-02', named_struct('a', 2, 'b', 'y')), \
+           ('2025-01-03', named_struct('a', 3, 'b', 'z'))) AS t(day, s)) \
+         TO '{location}' STORED AS PARQUET PARTITIONED BY (day)"
+    ))
+    .await?
+    .collect()
+    .await?;
+    ctx.sql(&format!(
+        "CREATE EXTERNAL TABLE t STORED AS PARQUET LOCATION '{location}' \
+         PARTITIONED BY (day)"
+    ))
+    .await?;
+
+    // The filter on a struct field keeps a pure extraction projection in the
+    // optimized plan.
+    let optimized = ctx
+        .sql("SELECT s['a'] AS a, day FROM t WHERE s['b'] <> 'q'")
+        .await?
+        .into_optimized_plan()?;
+    let filtered = LogicalPlanBuilder::from(optimized)
+        .filter(col("day").eq(lit("2025-01-03")))?
+        .build()?;
+    let df = DataFrame::new(ctx.state(), filtered);
+
+    let logical = df.clone().into_optimized_plan()?;
+    assert_snapshot!(logical.display_indent(), @r#"
+    Projection: __datafusion_extracted_2 AS a, t.day
+      Filter: __datafusion_extracted_1 != Utf8("q")
+        Projection: get_field(t.s, Utf8("b")) AS __datafusion_extracted_1, t.day, get_field(t.s, Utf8("a")) AS __datafusion_extracted_2
+          TableScan: t projection=[s, day], full_filters=[t.day = Dictionary(UInt16, Utf8("2025-01-03"))], partial_filters=[get_field(t.s, Utf8("b")) != Utf8("q")]
+    "#);
+
+    let physical = df.create_physical_plan().await?;
+    let physical_text = displayable(physical.as_ref()).indent(false).to_string();
+    assert!(
+        physical_text.contains("file_groups={1 group: [[")
+            && physical_text.contains("day=2025-01-03")
+            && !physical_text.contains("day=2025-01-01")
+            && !physical_text.contains("day=2025-01-02"),
+        "the scan must read only the matching partition:\n{physical_text}"
+    );
+
+    let batches = collect(physical, ctx.task_ctx()).await?;
+    assert_batches_eq!(
+        [
+            "+---+------------+",
+            "| a | day        |",
+            "+---+------------+",
+            "| 3 | 2025-01-03 |",
+            "+---+------------+",
+        ],
+        &batches
+    );
+    Ok(())
 }

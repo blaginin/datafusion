@@ -1,34 +1,29 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::sync::Arc;
 
 use arrow::array::ArrayRef;
-use arrow::datatypes::{DataType, Field};
+use arrow::datatypes::{DataType, Field, Metadata};
 
 use datafusion::execution::FunctionRegistry;
 use datafusion::prelude::SessionContext;
-use datafusion_expr::expr::Placeholder;
-use datafusion_expr::{ColumnarValue, col, create_udf, lit};
-use datafusion_expr::{Expr, Volatility};
+use datafusion_common::ScalarValue;
+use datafusion_expr::expr::{HigherOrderFunction, LambdaVariable, Placeholder};
+use datafusion_expr::{ColumnarValue, HigherOrderUDF, col, create_udf, lambda, lit};
+use datafusion_expr::{Expr, ScalarUDF, Volatility};
 use datafusion_functions::string;
-use datafusion_proto::bytes::Serializeable;
+use datafusion_proto::bytes::{
+    Serializeable, logical_exprs_from_bytes_with_extension_codec,
+    logical_exprs_to_bytes_with_extension_codec,
+};
 use datafusion_proto::logical_plan::DefaultLogicalExtensionCodec;
+use datafusion_proto::logical_plan::from_proto::parse_expr;
 use datafusion_proto::logical_plan::to_proto::serialize_expr;
+
+use crate::cases::roundtrip_logical_plan::UDFExtensionCodec;
+use crate::cases::{MyHigherOrderUDF, MyRegexUdf};
 
 #[test]
 #[should_panic(
@@ -36,6 +31,57 @@ use datafusion_proto::logical_plan::to_proto::serialize_expr;
 )]
 fn bad_decode() {
     Expr::from_bytes(b"Leet").unwrap();
+}
+
+#[test]
+fn logical_exprs_roundtrip() {
+    let ctx = SessionContext::new();
+    let codec = DefaultLogicalExtensionCodec {};
+    let exprs = vec![col("a").gt(lit(10_i32)), col("b").lt(lit(2.5_f64))];
+
+    let bytes = logical_exprs_to_bytes_with_extension_codec(&exprs, &codec).unwrap();
+
+    let decoded = logical_exprs_from_bytes_with_extension_codec(
+        &bytes,
+        ctx.task_ctx().as_ref(),
+        &codec,
+    )
+    .unwrap();
+
+    assert_eq!(decoded, exprs);
+
+    let bytes =
+        logical_exprs_to_bytes_with_extension_codec(std::iter::empty::<&Expr>(), &codec)
+            .unwrap();
+
+    assert!(bytes.is_empty());
+
+    let decoded = logical_exprs_from_bytes_with_extension_codec(
+        &bytes,
+        ctx.task_ctx().as_ref(),
+        &codec,
+    )
+    .unwrap();
+
+    assert!(decoded.is_empty());
+}
+
+#[test]
+fn logical_exprs_roundtrip_with_extension_codec() {
+    let ctx = SessionContext::new();
+    let codec = UDFExtensionCodec;
+    let udf = ScalarUDF::from(MyRegexUdf::new(".*".to_owned()));
+    let exprs = vec![udf.call(vec![lit("foo")])];
+
+    let bytes = logical_exprs_to_bytes_with_extension_codec(&exprs, &codec).unwrap();
+
+    let decoded = logical_exprs_from_bytes_with_extension_codec(
+        &bytes,
+        ctx.task_ctx().as_ref(),
+        &codec,
+    )
+    .unwrap();
+    assert_eq!(format!("{exprs:?}"), format!("{decoded:?}"));
 }
 
 #[test]
@@ -50,7 +96,7 @@ fn plan_to_json() {
         schema: Arc::new(DFSchema::empty()),
     });
     let actual = logical_plan_to_json(&plan).unwrap();
-    let expected = r#"{"emptyRelation":{}}"#.to_string();
+    let expected = r#"{"emptyRelation":{"schema":{}}}"#.to_string();
     assert_eq!(actual, expected);
 }
 
@@ -77,7 +123,8 @@ fn udf_roundtrip_with_registry() {
         .call(vec![lit("")]);
 
     let bytes = expr.to_bytes().unwrap();
-    let deserialized_expr = Expr::from_bytes_with_registry(&bytes, &ctx).unwrap();
+    let deserialized_expr =
+        Expr::from_bytes_with_ctx(&bytes, ctx.task_ctx().as_ref()).unwrap();
 
     assert_eq!(expr, deserialized_expr);
 }
@@ -138,14 +185,34 @@ fn roundtrip_qualified_alias() {
 }
 
 #[test]
+fn roundtrip_alias_with_metadata() {
+    use datafusion_common::metadata::FieldMetadata;
+
+    let metadata = FieldMetadata::from(
+        Metadata::new()
+            .with("ARROW:extension:name", "arrow.uuid")
+            .with("ARROW:extension:metadata", "{}")
+            .with("description", "identifier"),
+    );
+
+    let unqualified = col("c1").alias_with_metadata("my_column", Some(metadata.clone()));
+    assert_eq!(unqualified, roundtrip_expr(&unqualified));
+
+    let qualified = col("c1").alias_qualified_with_metadata(
+        Some("my_table"),
+        "my_column",
+        Some(metadata),
+    );
+    assert_eq!(qualified, roundtrip_expr(&qualified));
+}
+
+#[test]
 fn roundtrip_placeholder_with_metadata() {
     let expr = Expr::Placeholder(Placeholder::new_with_field(
         "placeholder_id".to_string(),
         Some(
             Field::new("", DataType::Utf8, false)
-                .with_metadata(
-                    [("some_key".to_string(), "some_value".to_string())].into(),
-                )
+                .with_metadata(Metadata::new().with("some_key", "some_value"))
                 .into(),
         ),
     ));
@@ -225,13 +292,10 @@ fn roundtrip_deeply_nested() {
                 let expr = (0..n).fold(expr_base.clone(), |expr, n| if n % 2 == 0 { expr.and(expr_base.clone()) } else { expr.or(expr_base.clone()) });
 
                 // Convert it to an opaque form
-                let bytes = match expr.to_bytes() {
-                    Ok(bytes) => bytes,
-                    Err(_) => {
+                let Ok(bytes) = expr.to_bytes() else {
                         // found expression that is too deeply nested
                         return;
-                    }
-                };
+                    };
 
                 // Decode bytes from somewhere (over network, etc.
                 let decoded_expr = Expr::from_bytes(&bytes).expect("serialization worked, so deserialization should work as well");
@@ -281,7 +345,8 @@ fn test_expression_serialization_roundtrip() {
 
         let extension_codec = DefaultLogicalExtensionCodec {};
         let proto = serialize_expr(&expr, &extension_codec).unwrap();
-        let deserialize = parse_expr(&proto, &ctx, &extension_codec).unwrap();
+        let deserialize =
+            parse_expr(&proto, ctx.task_ctx().as_ref(), &extension_codec).unwrap();
 
         let serialize_name = extract_function_name(&expr);
         let deserialize_name = extract_function_name(&deserialize);
@@ -294,5 +359,94 @@ fn test_expression_serialization_roundtrip() {
     fn extract_function_name(expr: &Expr) -> String {
         let name = expr.schema_name().to_string();
         name.split('(').next().unwrap().to_string()
+    }
+}
+
+/// return a `SessionContext` with `MyHigherOrderUDF` registered as a higher-order UDF
+fn context_with_higher_order_function() -> SessionContext {
+    let ctx = SessionContext::new();
+    let hof = Arc::new(HigherOrderUDF::new_from_impl(MyHigherOrderUDF::new(
+        "payload".to_string(),
+    )));
+    ctx.register_higher_order_function(hof);
+    ctx
+}
+
+fn dummy_higher_order_function_call(hof: Arc<HigherOrderUDF>) -> Expr {
+    let list = ScalarValue::List(ScalarValue::new_list_nullable(
+        &[ScalarValue::Int32(Some(1))],
+        &DataType::Int32,
+    ));
+    let lambda_var_with_field = Expr::LambdaVariable(LambdaVariable::new(
+        "x".to_string(),
+        Some(Arc::new(Field::new("x", DataType::Int32, true))),
+    ));
+    let lambda_var_without_field =
+        Expr::LambdaVariable(LambdaVariable::new("x".into(), None));
+    let lambda = lambda(["x"], lambda_var_with_field + lambda_var_without_field);
+    Expr::HigherOrderFunction(HigherOrderFunction::new(
+        hof,
+        vec![Expr::Literal(list, None), lambda],
+    ))
+}
+
+#[test]
+fn hof_roundtrip_with_registry() {
+    let ctx = context_with_higher_order_function();
+    let hof = ctx
+        .higher_order_function("higher_order_udf")
+        .expect("could not find higher order udf");
+
+    let expr = dummy_higher_order_function_call(hof);
+
+    let bytes = expr.to_bytes().unwrap();
+    let deserialized_expr =
+        Expr::from_bytes_with_ctx(&bytes, ctx.task_ctx().as_ref()).unwrap();
+
+    assert_eq!(expr, deserialized_expr);
+}
+
+#[test]
+#[should_panic(
+    expected = "LogicalExtensionCodec is not provided for higher order function higher_order_udf"
+)]
+fn hof_roundtrip_without_registry() {
+    let ctx = context_with_higher_order_function();
+    let hof = ctx
+        .higher_order_function("higher_order_udf")
+        .expect("could not find higher order udf");
+
+    let expr = dummy_higher_order_function_call(hof);
+
+    let bytes = expr.to_bytes().unwrap();
+    Expr::from_bytes(&bytes).unwrap();
+}
+
+#[test]
+fn test_higher_order_serialization_roundtrip() {
+    let ctx = SessionContext::new();
+    let list = ScalarValue::List(ScalarValue::new_list_nullable(
+        &[ScalarValue::Int32(Some(1))],
+        &DataType::Int32,
+    ));
+    let lambda_var_with_field = Expr::LambdaVariable(LambdaVariable::new(
+        "x".to_string(),
+        Some(Arc::new(Field::new("x", DataType::Int32, true))),
+    ));
+    let lambda_var_without_field =
+        Expr::LambdaVariable(LambdaVariable::new("x".into(), None));
+    let lambda = lambda(["x"], lambda_var_with_field + lambda_var_without_field);
+    let args = vec![Expr::Literal(list, None), lambda];
+
+    for function in datafusion::functions_nested::all_default_higher_order_functions() {
+        let expr =
+            Expr::HigherOrderFunction(HigherOrderFunction::new(function, args.clone()));
+
+        let extension_codec = DefaultLogicalExtensionCodec {};
+        let proto = serialize_expr(&expr, &extension_codec).unwrap();
+        let deserialize =
+            parse_expr(&proto, ctx.task_ctx().as_ref(), &extension_codec).unwrap();
+
+        assert_eq!(deserialize, expr);
     }
 }

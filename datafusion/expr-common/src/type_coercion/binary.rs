@@ -1,22 +1,10 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! Coercion rules for matching argument types for binary operators
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -33,12 +21,12 @@ use arrow::datatypes::{
     DECIMAL256_MAX_PRECISION, DECIMAL256_MAX_SCALE, DataType, Field, FieldRef, Fields,
     TimeUnit,
 };
-use datafusion_common::types::NativeType;
+use arrow_schema::extension::EXTENSION_TYPE_NAME_KEY;
+use datafusion_common::metadata::coerced_fields_metadata;
 use datafusion_common::{
-    Diagnostic, Result, Span, Spans, exec_err, internal_err, not_impl_err,
-    plan_datafusion_err, plan_err,
+    Diagnostic, Result, Span, Spans, exec_datafusion_err, internal_datafusion_err,
+    not_impl_err, plan_datafusion_err, plan_err,
 };
-use itertools::Itertools;
 
 /// The type signature of an instantiation of binary operator expression such as
 /// `lhs + rhs`
@@ -80,6 +68,7 @@ pub struct BinaryTypeCoercer<'a> {
     lhs: &'a DataType,
     op: &'a Operator,
     rhs: &'a DataType,
+    session_time_zone: Option<&'a str>,
 
     lhs_spans: Spans,
     op_spans: Spans,
@@ -94,10 +83,18 @@ impl<'a> BinaryTypeCoercer<'a> {
             lhs,
             op,
             rhs,
+            session_time_zone: None,
             lhs_spans: Spans::new(),
             op_spans: Spans::new(),
             rhs_spans: Spans::new(),
         }
+    }
+
+    /// Sets the session timezone used to coerce mixed timezone-aware and
+    /// timezone-naive timestamps for comparisons and subtraction.
+    pub fn with_session_time_zone(mut self, session_time_zone: Option<&'a str>) -> Self {
+        self.session_time_zone = session_time_zone;
+        self
     }
 
     /// Sets the spans information for the left side of the binary expression,
@@ -198,7 +195,13 @@ impl<'a> BinaryTypeCoercer<'a> {
         GtEq |
         IsDistinctFrom |
         IsNotDistinctFrom => {
-            comparison_coercion(lhs, rhs).map(Signature::comparison).ok_or_else(|| {
+            comparison_coercion_with_session_timezone_inner(
+                lhs,
+                rhs,
+                self.session_time_zone,
+            )
+            .map(Signature::comparison)
+            .ok_or_else(|| {
                 plan_datafusion_err!(
                     "Cannot infer common argument type for comparison operation {} {} {}",
                     self.lhs,
@@ -238,9 +241,16 @@ impl<'a> BinaryTypeCoercer<'a> {
             })
         }
         StringConcat => {
-            string_concat_coercion(lhs, rhs).map(Signature::uniform).ok_or_else(|| {
+            string_concat_coercion(lhs, rhs).ok_or_else(|| {
                 plan_datafusion_err!(
                     "Cannot infer common string type for string concat operation {} {} {}", self.lhs, self.op, self.rhs
+                )
+            })
+        }
+        Overlap => {
+            list_coercion(lhs, rhs, comparison_coercion).map(Signature::comparison).ok_or_else(|| {
+                plan_datafusion_err!(
+                    "Cannot infer common array type for overlap operation {} {} {}", self.lhs, self.op, self.rhs
                 )
             })
         }
@@ -268,7 +278,52 @@ impl<'a> BinaryTypeCoercer<'a> {
                 ret: Int64,
             });
         }
+        Plus | Minus if is_time_interval_arithmetic(lhs, rhs, self.op) => {
+            // `time ± interval` yields a `time` wrapped within the 24-hour clock,
+            // matching PostgreSQL and DuckDB (e.g. `time '23:30' + interval '2 hours'`
+            // is `01:30:00`). The interval is normalized to `MonthDayNano`; the time
+            // operand keeps its own unit and is also the result type -- mirroring
+            // `timestamp/date + interval`, which preserve their unit and apply the
+            // interval at that resolution. So, like `timestamp(s) + interval
+            // '1 nanosecond'`, `time(s) + interval '1 nanosecond'` is a no-op rather
+            // than widening the type.
+            let (lhs, rhs, ret) = match (lhs, rhs) {
+                (Interval(_), time) => {
+                    (Interval(MonthDayNano), time.clone(), time.clone())
+                }
+                (time, _) => (time.clone(), Interval(MonthDayNano), time.clone()),
+            };
+            return Ok(Signature { lhs, rhs, ret });
+        }
         Plus | Minus | Multiply | Divide | Modulo  =>  {
+            // Interpret the naive operand in the session timezone when set,
+            // or in the aware operand's timezone otherwise. Coerce before the
+            // Arrow probe so equal units follow the same rule as different units.
+            if self.op == &Minus
+                && matches!(
+                    (lhs, rhs),
+                    (Timestamp(_, Some(_)), Timestamp(_, None))
+                        | (Timestamp(_, None), Timestamp(_, Some(_)))
+                )
+                && let Some(coerced) = timestamp_types_with_session_timezone(
+                    lhs,
+                    rhs,
+                    self.session_time_zone,
+                )
+                .map(|(lhs, _)| lhs)
+                .or_else(|| temporal_coercion_strict_timezone(lhs, rhs))
+            {
+                let ret = self.get_result(&coerced, &coerced).map_err(|e| {
+                    plan_datafusion_err!(
+                        "Cannot get result type for temporal operation {coerced} {} {coerced}: {e}", self.op
+                    )
+                })?;
+                return Ok(Signature {
+                    lhs: coerced.clone(),
+                    rhs: coerced,
+                    ret,
+                });
+            }
             if let Ok(ret) = self.get_result(lhs, rhs) {
 
                 // Temporal arithmetic, e.g. Date32 + Interval
@@ -324,6 +379,9 @@ impl<'a> BinaryTypeCoercer<'a> {
                 )
             }
         },
+        Colon => {
+            Ok(Signature { lhs: lhs.clone(), rhs: rhs.clone(), ret: lhs.clone() })
+        },
         IntegerDivide | Arrow | LongArrow | HashArrow | HashLongArrow
         | HashMinus | AtQuestion | Question | QuestionAnd | QuestionPipe => {
             not_impl_err!("Operator {} is not yet supported", self.op)
@@ -349,6 +407,33 @@ impl<'a> BinaryTypeCoercer<'a> {
     }
 }
 
+/// Coerces a mixed timezone-aware and timezone-naive timestamp pair to the
+/// session timezone and widens both operands to the finer of the two units.
+///
+/// A timezone-naive timestamp does not identify an instant on its own, so
+/// comparing or subtracting it against a timezone-aware one has to read it in
+/// some zone. Postgres and DuckDB read it in the session timezone.
+fn timestamp_types_with_session_timezone(
+    lhs: &DataType,
+    rhs: &DataType,
+    session_time_zone: Option<&str>,
+) -> Option<(DataType, DataType)> {
+    use DataType::Timestamp;
+
+    let session_time_zone = session_time_zone?;
+    let ((Timestamp(lhs_unit, Some(_)), Timestamp(rhs_unit, None))
+    | (Timestamp(lhs_unit, None), Timestamp(rhs_unit, Some(_)))) = (lhs, rhs)
+    else {
+        return None;
+    };
+    let data_type = Timestamp(
+        timeunit_coercion(lhs_unit, rhs_unit),
+        Some(Arc::from(session_time_zone)),
+    );
+
+    Some((data_type.clone(), data_type))
+}
+
 // TODO Move the rest inside of BinaryTypeCoercer
 
 /// Returns true if both operands are Date types (Date32 or Date64)
@@ -358,6 +443,23 @@ fn is_date_minus_date(lhs: &DataType, rhs: &DataType) -> bool {
         (lhs, rhs),
         (DataType::Date32, DataType::Date32) | (DataType::Date64, DataType::Date64)
     )
+}
+
+/// Returns true for `time + interval`, `interval + time`, or `time - interval`.
+///
+/// These follow PostgreSQL/DuckDB semantics where the result is a `time` value
+/// wrapped within the 24-hour clock, rather than being widened to an interval.
+fn is_time_interval_arithmetic(lhs: &DataType, rhs: &DataType, op: &Operator) -> bool {
+    use DataType::{Interval, Time32, Time64};
+    match op {
+        Operator::Plus => matches!(
+            (lhs, rhs),
+            (Time32(_) | Time64(_), Interval(_)) | (Interval(_), Time32(_) | Time64(_))
+        ),
+        // `interval - time` is not meaningful, so only `time - interval` is accepted.
+        Operator::Minus => matches!((lhs, rhs), (Time32(_) | Time64(_), Interval(_))),
+        _ => false,
+    }
 }
 
 /// Coercion rules for mathematics operators between decimal and non-decimal types.
@@ -374,6 +476,16 @@ fn math_decimal_coercion(
         }
         (_, Dictionary(_, value_type)) => {
             let (lhs_type, value_type) = math_decimal_coercion(lhs_type, value_type)?;
+            Some((lhs_type, value_type))
+        }
+        (RunEndEncoded(_, field), _) => {
+            let (value_type, rhs_type) =
+                math_decimal_coercion(field.data_type(), rhs_type)?;
+            Some((value_type, rhs_type))
+        }
+        (_, RunEndEncoded(_, field)) => {
+            let (lhs_type, value_type) =
+                math_decimal_coercion(lhs_type, field.data_type())?;
             Some((lhs_type, value_type))
         }
         (
@@ -401,64 +513,35 @@ fn math_decimal_coercion(
         }
         // Unlike with comparison we don't coerce to a decimal in the case of floating point
         // numbers, instead falling back to floating point arithmetic instead
-        (
-            Decimal32(_, _),
-            Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64,
-        ) => Some((
-            lhs_type.clone(),
-            coerce_numeric_type_to_decimal32(rhs_type)?,
-        )),
-        (
-            Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64,
-            Decimal32(_, _),
-        ) => Some((
-            coerce_numeric_type_to_decimal32(lhs_type)?,
-            rhs_type.clone(),
-        )),
-        (
-            Decimal64(_, _),
-            Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64,
-        ) => Some((
-            lhs_type.clone(),
-            coerce_numeric_type_to_decimal64(rhs_type)?,
-        )),
-        (
-            Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64,
-            Decimal64(_, _),
-        ) => Some((
-            coerce_numeric_type_to_decimal64(lhs_type)?,
-            rhs_type.clone(),
-        )),
-        (
-            Decimal128(_, _),
-            Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64,
-        ) => Some((
-            lhs_type.clone(),
-            coerce_numeric_type_to_decimal128(rhs_type)?,
-        )),
-        (
-            Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64,
-            Decimal128(_, _),
-        ) => Some((
-            coerce_numeric_type_to_decimal128(lhs_type)?,
-            rhs_type.clone(),
-        )),
-        (
-            Decimal256(_, _),
-            Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64,
-        ) => Some((
-            lhs_type.clone(),
-            coerce_numeric_type_to_decimal256(rhs_type)?,
-        )),
-        (
-            Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64,
-            Decimal256(_, _),
-        ) => Some((
-            coerce_numeric_type_to_decimal256(lhs_type)?,
-            rhs_type.clone(),
-        )),
+        (decimal, integer) if decimal.is_decimal() && integer.is_integer() => {
+            decimal_and_integer_math_types(decimal, integer)
+        }
+        (integer, decimal) if integer.is_integer() && decimal.is_decimal() => {
+            let (decimal, integer) = decimal_and_integer_math_types(decimal, integer)?;
+            Some((integer, decimal))
+        }
         _ => None,
     }
+}
+
+/// The operand types for arithmetic between a decimal and an integer: the
+/// narrowest variant that holds both, each side keeping its own precision and
+/// scale. Arrow derives the result's precision from both operands' (`decimal_op`
+/// in `arrow_arith::numeric`), so one common type for both would cost it.
+fn decimal_and_integer_math_types(
+    decimal_type: &DataType,
+    integer_type: &DataType,
+) -> Option<(DataType, DataType)> {
+    let (precision, scale) = decimal_precision_and_scale(decimal_type)?;
+    let (integer_precision, integer_scale) = integer_decimal_precision(integer_type)?;
+    // The decimal's own variant holds its precision, so the integer's decides,
+    // unless the decimal's precision is out of range for its variant.
+    let variant =
+        narrowest_decimal_variant(decimal_type, precision.max(integer_precision))?;
+    Some((
+        variant(precision, scale),
+        variant(integer_precision, integer_scale),
+    ))
 }
 
 /// Returns the output type of applying bitwise operations such as
@@ -470,7 +553,9 @@ fn bitwise_coercion(left_type: &DataType, right_type: &DataType) -> Option<DataT
         return None;
     }
 
-    if left_type == right_type {
+    let is_integer_dictionary =
+        matches!(left_type, Dictionary(_, value_type) if value_type.is_integer());
+    if left_type == right_type && (left_type.is_integer() || is_integer_dictionary) {
         return Some(left_type.clone());
     }
 
@@ -514,17 +599,18 @@ enum TypeCategory {
 impl From<&DataType> for TypeCategory {
     fn from(data_type: &DataType) -> Self {
         match data_type {
-            // Dict is a special type in arrow, we check the value type
+            // Dict and REE are special types in arrow, we check the value type.
             DataType::Dictionary(_, v) => {
                 let v = v.as_ref();
                 TypeCategory::from(v)
             }
+            DataType::RunEndEncoded(_, v) => TypeCategory::from(v.data_type()),
             _ => {
                 if data_type.is_numeric() {
                     return TypeCategory::Numeric;
                 }
 
-                if matches!(data_type, DataType::Boolean) {
+                if *data_type == DataType::Boolean {
                     return TypeCategory::Boolean;
                 }
 
@@ -575,8 +661,8 @@ impl From<&DataType> for TypeCategory {
 }
 
 /// Coerce dissimilar data types to a single data type.
-/// UNION, INTERSECT, EXCEPT, CASE, ARRAY, VALUES, and the GREATEST and LEAST functions are
-/// examples that has the similar resolution rules.
+/// ARRAY literals, VALUES, COALESCE, and array concatenation are examples
+/// of contexts that use this function.
 /// See <https://www.postgresql.org/docs/current/typeconv-union-case.html> for more information.
 /// The rules in the document provide a clue, but adhering strictly to them doesn't precisely
 /// align with the behavior of Postgres. Therefore, we've made slight adjustments to the rules
@@ -639,11 +725,8 @@ pub fn type_union_resolution(data_types: &[DataType]) -> Option<DataType> {
             // For example,
             //  i64 and decimal(7, 2) are expect to get coerced type decimal(22, 2)
             //  numeric string ('1') and numeric (2) are expect to get coerced type numeric (1, 2)
-            if let Some(t) = type_union_resolution_coercion(data_type, candidate_t) {
-                candidate_type = Some(t);
-            } else {
-                return None;
-            }
+            let t = type_union_resolution_coercion(data_type, candidate_t)?;
+            candidate_type = Some(t);
         } else {
             candidate_type = Some(data_type.clone());
         }
@@ -695,6 +778,27 @@ fn type_union_resolution_coercion(
                 None => None,
             }
         }
+        (
+            DataType::RunEndEncoded(lhs_run, lhs_val),
+            DataType::RunEndEncoded(rhs_run, rhs_val),
+        ) => {
+            let new_run =
+                type_union_resolution_coercion(lhs_run.data_type(), rhs_run.data_type())?;
+            let new_val =
+                type_union_resolution_coercion(lhs_val.data_type(), rhs_val.data_type())?;
+            Some(DataType::RunEndEncoded(
+                Arc::new(lhs_run.as_ref().clone().with_data_type(new_run)),
+                Arc::new(lhs_val.as_ref().clone().with_data_type(new_val)),
+            ))
+        }
+        (DataType::RunEndEncoded(run, val), other)
+        | (other, DataType::RunEndEncoded(run, val)) => {
+            let new_val = type_union_resolution_coercion(val.data_type(), other)?;
+            Some(DataType::RunEndEncoded(
+                Arc::clone(run),
+                Arc::new(val.as_ref().clone().with_data_type(new_val)),
+            ))
+        }
         (DataType::Struct(lhs), DataType::Struct(rhs)) => {
             if lhs.len() != rhs.len() {
                 return None;
@@ -707,14 +811,11 @@ fn type_union_resolution_coercion(
             ) -> Option<DataType> {
                 for rhs_field in rhs.iter() {
                     if lhs_field.name() == rhs_field.name() {
-                        if let Some(t) = type_union_resolution_coercion(
+                        let t = type_union_resolution_coercion(
                             lhs_field.data_type(),
                             rhs_field.data_type(),
-                        ) {
-                            return Some(t);
-                        } else {
-                            return None;
-                        }
+                        )?;
+                        return Some(t);
                     }
                 }
 
@@ -736,204 +837,463 @@ fn type_union_resolution_coercion(
                 .collect();
             Some(DataType::Struct(fields.into()))
         }
-        _ => {
-            // Numeric coercion is the same as comparison coercion, both find the narrowest type
-            // that can accommodate both types
-            binary_numeric_coercion(lhs_type, rhs_type)
-                .or_else(|| list_coercion(lhs_type, rhs_type))
-                .or_else(|| temporal_coercion_nonstrict_timezone(lhs_type, rhs_type))
-                .or_else(|| string_coercion(lhs_type, rhs_type))
-                .or_else(|| numeric_string_coercion(lhs_type, rhs_type))
-                .or_else(|| binary_coercion(lhs_type, rhs_type))
-        }
+        _ => binary_numeric_coercion(lhs_type, rhs_type)
+            .or_else(|| list_coercion(lhs_type, rhs_type, type_union_resolution_coercion))
+            .or_else(|| map_coercion(lhs_type, rhs_type, type_union_resolution_coercion))
+            .or_else(|| temporal_coercion_nonstrict_timezone(lhs_type, rhs_type))
+            .or_else(|| string_coercion(lhs_type, rhs_type))
+            .or_else(|| null_coercion(lhs_type, rhs_type))
+            .or_else(|| string_numeric_coercion(lhs_type, rhs_type))
+            .or_else(|| binary_coercion(lhs_type, rhs_type)),
     }
 }
 
 /// Handle type union resolution including struct type and others.
 pub fn try_type_union_resolution(data_types: &[DataType]) -> Result<Vec<DataType>> {
-    let err = match try_type_union_resolution_with_struct(data_types) {
-        Ok(struct_types) => return Ok(struct_types),
-        Err(e) => Some(e),
+    let common_type = match common_struct_type(data_types)? {
+        Some(data_type) => data_type,
+        None => {
+            let target = type_union_resolution(data_types).ok_or_else(|| {
+                exec_datafusion_err!("Fail to find the coerced type for {data_types:?}")
+            })?;
+            let non_null = data_types
+                .iter()
+                .filter(|data_type| !data_type.is_null())
+                .collect::<Vec<_>>();
+            reconcile_nested_type(&non_null, &target, false)?
+        }
     };
-
-    if let Some(new_type) = type_union_resolution(data_types) {
-        Ok(vec![new_type; data_types.len()])
-    } else {
-        exec_err!("Fail to find the coerced type, errors: {:?}", err)
-    }
+    Ok(vec![common_type; data_types.len()])
 }
 
-// Handle struct where we only change the data type but preserve the field name and nullability.
-// Since field name is the key of the struct, so it shouldn't be updated to the common column name like "c0" or "c1"
+/// Coerce structs with matching field names to one common type, including
+/// child nullability and metadata. Untyped NULL inputs do not contribute fields.
 pub fn try_type_union_resolution_with_struct(
     data_types: &[DataType],
 ) -> Result<Vec<DataType>> {
-    let mut keys_string: Option<String> = None;
-    for data_type in data_types {
-        if let DataType::Struct(fields) = data_type {
-            let keys = fields.iter().map(|f| f.name().to_owned()).join(",");
-            if let Some(ref k) = keys_string {
-                if *k != keys {
-                    return exec_err!(
-                        "Expect same keys for struct type but got mismatched pair {} and {}",
-                        *k,
-                        keys
-                    );
-                }
-            } else {
-                keys_string = Some(keys);
-            }
-        } else {
-            return exec_err!("Expect to get struct but got {data_type}");
-        }
-    }
-
-    let mut struct_types: Vec<DataType> = if let DataType::Struct(fields) = &data_types[0]
-    {
-        fields.iter().map(|f| f.data_type().to_owned()).collect()
-    } else {
-        return internal_err!(
-            "Struct type is checked is the previous function, so this should be unreachable"
-        );
-    };
-
-    for data_type in data_types.iter().skip(1) {
-        if let DataType::Struct(fields) = data_type {
-            let incoming_struct_types: Vec<DataType> =
-                fields.iter().map(|f| f.data_type().to_owned()).collect();
-            // The order of field is verified above
-            for (lhs_type, rhs_type) in
-                struct_types.iter_mut().zip(incoming_struct_types.iter())
-            {
-                if let Some(coerced_type) =
-                    type_union_resolution_coercion(lhs_type, rhs_type)
-                {
-                    *lhs_type = coerced_type;
-                } else {
-                    return exec_err!(
-                        "Fail to find the coerced type for {} and {}",
-                        lhs_type,
-                        rhs_type
-                    );
-                }
-            }
-        } else {
-            return exec_err!("Expect to get struct but got {data_type}");
-        }
-    }
-
-    let mut final_struct_types = vec![];
-    for s in data_types {
-        let mut new_fields = vec![];
-        if let DataType::Struct(fields) = s {
-            for (i, f) in fields.iter().enumerate() {
-                let field = Arc::unwrap_or_clone(Arc::clone(f))
-                    .with_data_type(struct_types[i].to_owned());
-                new_fields.push(Arc::new(field));
-            }
-        }
-        final_struct_types.push(DataType::Struct(new_fields.into()))
-    }
-
-    Ok(final_struct_types)
+    let common_type = common_struct_type(data_types)?.ok_or_else(|| {
+        exec_datafusion_err!("Expected structs with matching field names")
+    })?;
+    Ok(vec![common_type; data_types.len()])
 }
 
-/// Coerce `lhs_type` and `rhs_type` to a common type for the purposes of a
-/// comparison operation
+// None means this is not a compatible set of structs. Metadata conflicts are
+// errors and must not fall back to storage-only type resolution.
+fn common_struct_type(data_types: &[DataType]) -> Result<Option<DataType>> {
+    let Some(structs) = data_types
+        .iter()
+        .filter(|data_type| !data_type.is_null())
+        .map(|data_type| match data_type {
+            DataType::Struct(fields) => Some(fields),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    let Some(first) = structs.first() else {
+        return Ok(None);
+    };
+    let same_order = structs.iter().all(|fields| {
+        fields
+            .iter()
+            .map(|f| f.name())
+            .eq(first.iter().map(|f| f.name()))
+    });
+
+    // Preserve the existing storage coercion and field-order choices. Ordered
+    // structs fold child types from the first input; reordered structs use
+    // type_union_resolution's later-input ordering.
+    let ordered_fields = same_order
+        .then(|| {
+            first
+                .iter()
+                .enumerate()
+                .map(|(index, field)| {
+                    let data_type = structs.iter().skip(1).try_fold(
+                        field.data_type().clone(),
+                        |common, fields| {
+                            type_union_resolution_coercion(
+                                &common,
+                                fields[index].data_type(),
+                            )
+                        },
+                    )?;
+                    Some(Arc::new(field.as_ref().clone().with_data_type(data_type)))
+                })
+                .collect::<Option<Fields>>()
+        })
+        .flatten();
+    let common_fields =
+        ordered_fields.or_else(|| match type_union_resolution(data_types) {
+            Some(DataType::Struct(fields)) => Some(fields),
+            _ => None,
+        });
+    let Some(common_fields) = common_fields else {
+        return Ok(None);
+    };
+    Ok(Some(DataType::Struct(merge_struct_fields(
+        &structs,
+        &common_fields,
+        false,
+    )?)))
+}
+
+/// Reconciles nested `Struct`, `List`-family, and `Map` child field metadata
+/// from `non_null_inputs` onto `target`.
 ///
-/// Example comparison operations are `lhs = rhs` and `lhs > rhs`
+/// When `preserve_target_nullability` is `true`, `target`'s child nullability
+/// acts as a lower bound even when `non_null_inputs` is a value-contributing
+/// subset of the arguments that determined `target`.
 ///
-/// Binary comparison kernels require the two arguments to be the (exact) same
-/// data type. However, users can write queries where the two arguments are
-/// different data types. In such cases, the data types are automatically cast
-/// (coerced) to a single data type to pass to the kernels.
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy]
+/// for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub fn reconcile_nested_type(
+    non_null_inputs: &[&DataType],
+    target: &DataType,
+    preserve_target_nullability: bool,
+) -> Result<DataType> {
+    match target {
+        DataType::Struct(target_fields) => {
+            let Some(structs) = non_null_inputs
+                .iter()
+                .map(|data_type| match data_type {
+                    DataType::Struct(fields) => Some(fields),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Ok(target.clone());
+            };
+            Ok(DataType::Struct(merge_struct_fields(
+                &structs,
+                target_fields,
+                preserve_target_nullability,
+            )?))
+        }
+        DataType::List(target_field)
+        | DataType::LargeList(target_field)
+        | DataType::FixedSizeList(target_field, _) => {
+            let Some(item_fields) = non_null_inputs
+                .iter()
+                .map(|data_type| match data_type {
+                    DataType::List(field)
+                    | DataType::LargeList(field)
+                    | DataType::ListView(field)
+                    | DataType::LargeListView(field)
+                    | DataType::FixedSizeList(field, _) => Some(field.as_ref()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Ok(target.clone());
+            };
+            let merged_field = merge_coerced_field(
+                &item_fields,
+                target_field,
+                preserve_target_nullability,
+            )?;
+            Ok(match target {
+                DataType::List(_) => DataType::List(merged_field),
+                DataType::LargeList(_) => DataType::LargeList(merged_field),
+                DataType::FixedSizeList(_, size) => {
+                    DataType::FixedSizeList(merged_field, *size)
+                }
+                _ => unreachable!(),
+            })
+        }
+        DataType::Map(target_entries, sorted) => {
+            // Map entries are positional even when producers use different
+            // names for the entry, key, or value fields.
+            let Some(target_fields) = map_entry_fields(target) else {
+                return Ok(target.clone());
+            };
+            let Some(entries) = non_null_inputs
+                .iter()
+                .map(|ty| map_entry_fields(ty))
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Ok(target.clone());
+            };
+            let fields = target_fields
+                .iter()
+                .enumerate()
+                .map(|(i, target)| {
+                    let inputs = entries
+                        .iter()
+                        .map(|fields| fields[i].as_ref())
+                        .collect::<Vec<_>>();
+                    let mut field = merge_coerced_field(
+                        &inputs,
+                        target,
+                        preserve_target_nullability,
+                    )?;
+                    if field.name() != target.name() {
+                        Arc::make_mut(&mut field).set_name(target.name());
+                    }
+                    Ok(field)
+                })
+                .collect::<Result<Fields>>()?;
+            let entries = target_entries
+                .as_ref()
+                .clone()
+                .with_data_type(DataType::Struct(fields));
+            Ok(DataType::Map(Arc::new(entries), *sorted))
+        }
+        _ => Ok(target.clone()),
+    }
+}
+
+fn map_entry_fields(data_type: &DataType) -> Option<&Fields> {
+    let DataType::Map(entries, _) = data_type else {
+        return None;
+    };
+    let DataType::Struct(fields) = entries.data_type() else {
+        return None;
+    };
+    (fields.len() == 2 && !entries.is_nullable() && !fields[0].is_nullable())
+        .then_some(fields)
+}
+
+fn merge_struct_fields(
+    structs: &[&Fields],
+    common_fields: &Fields,
+    preserve_target_nullability: bool,
+) -> Result<Fields> {
+    common_fields
+        .iter()
+        .enumerate()
+        .map(|(index, target)| {
+            let inputs = structs
+                .iter()
+                .map(|fields| {
+                    fields
+                        .get(index)
+                        .filter(|field| field.name() == target.name())
+                        .or_else(|| {
+                            fields.iter().find(|field| field.name() == target.name())
+                        })
+                        .map(|field| field.as_ref())
+                        .ok_or_else(|| {
+                            internal_datafusion_err!(
+                                "Struct coercion lost field '{}'",
+                                target.name()
+                            )
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            merge_coerced_field(&inputs, target, preserve_target_nullability)
+        })
+        .collect()
+}
+
+fn merge_coerced_field(
+    inputs: &[&Field],
+    target: &Field,
+    preserve_target_nullability: bool,
+) -> Result<FieldRef> {
+    let non_null_types = inputs
+        .iter()
+        .map(|field| field.data_type())
+        .filter(|ty| !ty.is_null())
+        .collect::<Vec<_>>();
+    let data_type = reconcile_nested_type(
+        &non_null_types,
+        target.data_type(),
+        preserve_target_nullability,
+    )?;
+    let coerced = inputs
+        .iter()
+        .filter(|field| !field.data_type().is_null())
+        .map(|field| {
+            if same_storage_type(field.data_type(), &data_type) {
+                Cow::Borrowed(*field)
+            } else {
+                // Storage promotion invalidates the extension type;
+                // `coerced_fields_metadata` pairs `ARROW:extension:metadata`
+                // with `ARROW:extension:name` and ignores orphan parameters.
+                let mut field = (*field).clone().with_data_type(data_type.clone());
+                field.metadata_mut().remove(EXTENSION_TYPE_NAME_KEY);
+                Cow::Owned(field)
+            }
+        })
+        .collect::<Vec<_>>();
+    let metadata = coerced_fields_metadata(coerced.iter().map(|field| field.as_ref()))?;
+    let nullable = if inputs.is_empty() {
+        target.is_nullable()
+    } else {
+        (preserve_target_nullability && target.is_nullable())
+            || inputs.iter().any(|field| field.is_nullable())
+    };
+    let field = inputs
+        .iter()
+        .find(|field| !field.data_type().is_null())
+        .copied()
+        .unwrap_or(target);
+    Ok(Arc::new(
+        field
+            .clone()
+            .with_data_type(data_type)
+            .with_nullable(nullable)
+            .with_metadata(metadata.into_inner()),
+    ))
+}
+
+/// Coerce `lhs_type` and `rhs_type` to a common type for type unification
+/// contexts — where two values must be brought to a common type but are not
+/// being compared. Examples: UNION, CASE THEN/ELSE branches, NVL2. For other
+/// contexts, [`comparison_coercion`] should typically be used instead.
+///
+/// The intuition is that we try to find the "widest" type that can represent
+/// all values from both sides. When one side is a string and the other is
+/// numeric, this prefers strings because every number has a textual
+/// representation but not every string can be parsed as a number (e.g., `SELECT
+/// 1 UNION SELECT 'a'` coerces both sides to a string). This is in contrast to
+/// [`comparison_coercion`], which prefers numeric types so that ordering and
+/// equality follow numeric semantics.
+pub fn type_union_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
+    if same_storage_type(lhs_type, rhs_type) {
+        return Some(lhs_type.clone());
+    }
+    binary_numeric_coercion(lhs_type, rhs_type)
+        .or_else(|| dictionary_coercion(lhs_type, rhs_type, true, type_union_coercion))
+        .or_else(|| ree_coercion(lhs_type, rhs_type, true, type_union_coercion))
+        .or_else(|| temporal_coercion_nonstrict_timezone(lhs_type, rhs_type))
+        .or_else(|| string_coercion(lhs_type, rhs_type))
+        .or_else(|| list_coercion(lhs_type, rhs_type, type_union_coercion))
+        .or_else(|| null_coercion(lhs_type, rhs_type))
+        .or_else(|| string_numeric_union_coercion(lhs_type, rhs_type))
+        .or_else(|| string_temporal_coercion(lhs_type, rhs_type))
+        .or_else(|| binary_coercion(lhs_type, rhs_type))
+        .or_else(|| struct_coercion(lhs_type, rhs_type, type_union_coercion))
+        .or_else(|| map_coercion(lhs_type, rhs_type, type_union_coercion))
+}
+
+/// Coerce `lhs_type` and `rhs_type` to a common type for comparison
+/// contexts — any context where two values are compared rather than
+/// unified. This includes binary comparison operators, IN lists,
+/// CASE/WHEN conditions, and BETWEEN.
+///
+/// When the two types differ, this function determines the common type
+/// to cast to.
 ///
 /// # Numeric comparisons
 ///
-/// When comparing numeric values, the lower precision type is coerced to the
-/// higher precision type to avoid losing data. For example when comparing
-/// `Int32` to `Int64` the coerced type is `Int64` so the `Int32` argument will
-/// be cast.
+/// The lower precision type is widened to the higher precision type
+/// (e.g., `Int32` vs `Int64` → `Int64`).
 ///
 /// # Numeric / String comparisons
 ///
-/// When comparing numeric values and strings, both values will be coerced to
-/// strings.  For example when comparing `'2' > 1`,  the arguments will be
-/// coerced to `Utf8` for comparison
+/// Prefers the numeric type (e.g., `'2' > 1` where `1` is `Int32` coerces
+/// `'2'` to `Int32`).
+///
+/// For type unification contexts (UNION, CASE THEN/ELSE), use
+/// [`type_union_coercion`] instead.
 pub fn comparison_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
-    if lhs_type.equals_datatype(rhs_type) {
+    comparison_coercion_inner(lhs_type, rhs_type, comparison_coercion)
+}
+
+fn comparison_coercion_inner<F>(
+    lhs_type: &DataType,
+    rhs_type: &DataType,
+    coerce_fn: F,
+) -> Option<DataType>
+where
+    F: Fn(&DataType, &DataType) -> Option<DataType> + Copy,
+{
+    if lhs_type.equals_datatype(rhs_type) && struct_field_names_match(lhs_type, rhs_type)
+    {
         // same type => equality is possible
         return Some(lhs_type.clone());
     }
     binary_numeric_coercion(lhs_type, rhs_type)
-        .or_else(|| dictionary_comparison_coercion(lhs_type, rhs_type, true))
-        .or_else(|| ree_comparison_coercion(lhs_type, rhs_type, true))
+        .or_else(|| dictionary_coercion(lhs_type, rhs_type, true, coerce_fn))
+        .or_else(|| ree_coercion(lhs_type, rhs_type, true, coerce_fn))
         .or_else(|| temporal_coercion_nonstrict_timezone(lhs_type, rhs_type))
         .or_else(|| string_coercion(lhs_type, rhs_type))
-        .or_else(|| list_coercion(lhs_type, rhs_type))
+        .or_else(|| list_coercion(lhs_type, rhs_type, coerce_fn))
         .or_else(|| null_coercion(lhs_type, rhs_type))
         .or_else(|| string_numeric_coercion(lhs_type, rhs_type))
         .or_else(|| string_temporal_coercion(lhs_type, rhs_type))
         .or_else(|| binary_coercion(lhs_type, rhs_type))
-        .or_else(|| struct_coercion(lhs_type, rhs_type))
-        .or_else(|| map_coercion(lhs_type, rhs_type))
+        .or_else(|| struct_coercion(lhs_type, rhs_type, coerce_fn))
+        .or_else(|| map_coercion(lhs_type, rhs_type, coerce_fn))
+        .or_else(|| union_coercion(lhs_type, rhs_type))
 }
 
-/// Similar to [`comparison_coercion`] but prefers numeric if compares with
-/// numeric and string
-///
-/// # Numeric comparisons
-///
-/// When comparing numeric values and strings, the values will be coerced to the
-/// numeric type.  For example, `'2' > 1` if `1` is an `Int32`, the arguments
-/// will be coerced to `Int32`.
-pub fn comparison_coercion_numeric(
+fn comparison_coercion_with_session_timezone_inner(
     lhs_type: &DataType,
     rhs_type: &DataType,
+    session_time_zone: Option<&str>,
 ) -> Option<DataType> {
-    if lhs_type == rhs_type {
-        // same type => equality is possible
-        return Some(lhs_type.clone());
-    }
-    binary_numeric_coercion(lhs_type, rhs_type)
-        .or_else(|| dictionary_comparison_coercion_numeric(lhs_type, rhs_type, true))
-        .or_else(|| ree_comparison_coercion_numeric(lhs_type, rhs_type, true))
-        .or_else(|| string_coercion(lhs_type, rhs_type))
-        .or_else(|| null_coercion(lhs_type, rhs_type))
-        .or_else(|| string_numeric_coercion_as_numeric(lhs_type, rhs_type))
+    timestamp_types_with_session_timezone(lhs_type, rhs_type, session_time_zone)
+        .map(|(lhs_type, _)| lhs_type)
+        .or_else(|| {
+            comparison_coercion_inner(lhs_type, rhs_type, |lhs_type, rhs_type| {
+                comparison_coercion_with_session_timezone_inner(
+                    lhs_type,
+                    rhs_type,
+                    session_time_zone,
+                )
+            })
+        })
 }
 
-/// Coerce `lhs_type` and `rhs_type` to a common type for the purposes of a comparison operation
-/// where one is numeric and one is `Utf8`/`LargeUtf8`.
+/// Returns the common type for the non-binary comparison expressions
+/// (`IN`, `BETWEEN`, `CASE x WHEN`, `IN (<subquery>)`, `= ANY/ALL`), using the
+/// same rules as `=` itself so they cannot disagree with it.
+///
+/// `session_time_zone` is `datafusion.execution.time_zone`; see
+/// [`BinaryTypeCoercer::with_session_time_zone`].
+///
+/// The session timezone is applied recursively to timestamps inside dictionary,
+/// run-end encoded, list, struct, and map types.
+pub fn comparison_coercion_with_session_timezone(
+    lhs_type: &DataType,
+    rhs_type: &DataType,
+    session_time_zone: Option<&str>,
+) -> Option<DataType> {
+    BinaryTypeCoercer::new(lhs_type, &Operator::Eq, rhs_type)
+        .with_session_time_zone(session_time_zone)
+        .get_input_types()
+        .ok()
+        .map(|(lhs_type, _)| lhs_type)
+}
+
+/// Coerce a numeric/string pair to the numeric type.
+///
+/// Used by [`comparison_coercion`].
 fn string_numeric_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
     use arrow::datatypes::DataType::*;
     match (lhs_type, rhs_type) {
-        (Utf8, _) if rhs_type.is_numeric() => Some(Utf8),
-        (LargeUtf8, _) if rhs_type.is_numeric() => Some(LargeUtf8),
-        (Utf8View, _) if rhs_type.is_numeric() => Some(Utf8View),
-        (_, Utf8) if lhs_type.is_numeric() => Some(Utf8),
-        (_, LargeUtf8) if lhs_type.is_numeric() => Some(LargeUtf8),
-        (_, Utf8View) if lhs_type.is_numeric() => Some(Utf8View),
+        (lhs, Utf8 | LargeUtf8 | Utf8View) if lhs.is_numeric() => Some(lhs.clone()),
+        (Utf8 | LargeUtf8 | Utf8View, rhs) if rhs.is_numeric() => Some(rhs.clone()),
         _ => None,
     }
 }
 
-/// Coerce `lhs_type` and `rhs_type` to a common type for the purposes of a comparison operation
-/// where one is numeric and one is `Utf8`/`LargeUtf8`.
-fn string_numeric_coercion_as_numeric(
+/// Coerce a numeric/string pair to the string type.
+///
+/// Used by [`type_union_coercion`].
+fn string_numeric_union_coercion(
     lhs_type: &DataType,
     rhs_type: &DataType,
 ) -> Option<DataType> {
-    let lhs_logical_type = NativeType::from(lhs_type);
-    let rhs_logical_type = NativeType::from(rhs_type);
-    if lhs_logical_type.is_numeric() && rhs_logical_type == NativeType::String {
-        return Some(lhs_type.to_owned());
+    use arrow::datatypes::DataType::*;
+    match (lhs_type, rhs_type) {
+        (lhs @ (Utf8 | LargeUtf8 | Utf8View), _) if rhs_type.is_numeric() => {
+            Some(lhs.clone())
+        }
+        (_, rhs @ (Utf8 | LargeUtf8 | Utf8View)) if lhs_type.is_numeric() => {
+            Some(rhs.clone())
+        }
+        _ => None,
     }
-    if rhs_logical_type.is_numeric() && lhs_logical_type == NativeType::String {
-        return Some(rhs_type.to_owned());
-    }
-
-    None
 }
 
 /// Coerce `lhs_type` and `rhs_type` to a common type for the purposes of a comparison operation
@@ -948,7 +1308,7 @@ fn string_numeric_coercion_as_numeric(
 /// ```
 ///
 /// In the absence of a full type inference system, we can't determine the correct type
-/// to parse the string argument
+/// to parse the string argument.
 fn string_temporal_coercion(
     lhs_type: &DataType,
     rhs_type: &DataType,
@@ -986,7 +1346,7 @@ pub fn binary_numeric_coercion(
 ) -> Option<DataType> {
     if !lhs_type.is_numeric() || !rhs_type.is_numeric() {
         return None;
-    };
+    }
 
     // same type => all good
     if lhs_type == rhs_type {
@@ -1041,26 +1401,12 @@ fn get_wider_decimal_type_cross_variant(
 ) -> Option<DataType> {
     use arrow::datatypes::DataType::*;
 
-    let (p1, s1) = match lhs_type {
-        Decimal32(p, s) => (*p, *s),
-        Decimal64(p, s) => (*p, *s),
-        Decimal128(p, s) => (*p, *s),
-        Decimal256(p, s) => (*p, *s),
-        _ => return None,
-    };
-
-    let (p2, s2) = match rhs_type {
-        Decimal32(p, s) => (*p, *s),
-        Decimal64(p, s) => (*p, *s),
-        Decimal128(p, s) => (*p, *s),
-        Decimal256(p, s) => (*p, *s),
-        _ => return None,
-    };
+    let (p1, s1) = decimal_precision_and_scale(lhs_type)?;
+    let (p2, s2) = decimal_precision_and_scale(rhs_type)?;
 
     // max(s1, s2) + max(p1-s1, p2-s2), max(s1, s2)
     let s = s1.max(s2);
-    let range = (p1 as i8 - s1).max(p2 as i8 - s2);
-    let required_precision = (range + s) as u8;
+    let required_precision = required_decimal_precision(p1, s1, p2, s2);
 
     // Choose the larger variant between the two input types, while making sure we don't overflow the precision.
     match (lhs_type, rhs_type) {
@@ -1097,25 +1443,39 @@ fn get_common_decimal_type(
     other_type: &DataType,
 ) -> Option<DataType> {
     use arrow::datatypes::DataType::*;
-    match decimal_type {
-        Decimal32(_, _) => {
-            let other_decimal_type = coerce_numeric_type_to_decimal32(other_type)?;
-            get_wider_decimal_type(decimal_type, &other_decimal_type)
+
+    // How many digits an integer needs is known exactly, so a common type with
+    // no room for them is one no such value casts into.
+    if let Some((integer_precision, integer_scale)) =
+        integer_decimal_precision(other_type)
+    {
+        let (precision, scale) = decimal_precision_and_scale(decimal_type)?;
+        let common_precision = required_decimal_precision(
+            precision,
+            scale,
+            integer_precision,
+            integer_scale,
+        );
+        let common_scale = scale.max(integer_scale);
+        if let Some(variant) = narrowest_decimal_variant(decimal_type, common_precision) {
+            return Some(variant(common_precision, common_scale));
         }
-        Decimal64(_, _) => {
-            let other_decimal_type = coerce_numeric_type_to_decimal64(other_type)?;
-            get_wider_decimal_type(decimal_type, &other_decimal_type)
-        }
-        Decimal128(_, _) => {
-            let other_decimal_type = coerce_numeric_type_to_decimal128(other_type)?;
-            get_wider_decimal_type(decimal_type, &other_decimal_type)
-        }
-        Decimal256(_, _) => {
-            let other_decimal_type = coerce_numeric_type_to_decimal256(other_type)?;
-            get_wider_decimal_type(decimal_type, &other_decimal_type)
-        }
-        _ => None,
+        // Only a Decimal256 with a large scale, of either sign, needs more digits
+        // than any variant holds; capping keeps the comparison in decimals.
+        return get_wider_decimal_type(
+            decimal_type,
+            &Decimal256(integer_precision, integer_scale),
+        );
     }
+
+    let other_decimal_type = match decimal_type {
+        Decimal32(_, _) => coerce_float_type_to_decimal32(other_type)?,
+        Decimal64(_, _) => coerce_float_type_to_decimal64(other_type)?,
+        Decimal128(_, _) => coerce_float_type_to_decimal128(other_type)?,
+        Decimal256(_, _) => coerce_float_type_to_decimal256(other_type)?,
+        _ => return None,
+    };
+    get_wider_decimal_type(decimal_type, &other_decimal_type)
 }
 
 /// Returns a decimal [`DataType`] variant that can store any value from either
@@ -1128,58 +1488,131 @@ fn get_wider_decimal_type(
 ) -> Option<DataType> {
     match (lhs_decimal_type, rhs_type) {
         (DataType::Decimal32(p1, s1), DataType::Decimal32(p2, s2)) => {
-            // max(s1, s2) + max(p1-s1, p2-s2), max(s1, s2)
             let s = *s1.max(s2);
-            let range = (*p1 as i8 - s1).max(*p2 as i8 - s2);
-            Some(create_decimal32_type((range + s) as u8, s))
+            Some(create_decimal32_type(
+                required_decimal_precision(*p1, *s1, *p2, *s2),
+                s,
+            ))
         }
         (DataType::Decimal64(p1, s1), DataType::Decimal64(p2, s2)) => {
-            // max(s1, s2) + max(p1-s1, p2-s2), max(s1, s2)
             let s = *s1.max(s2);
-            let range = (*p1 as i8 - s1).max(*p2 as i8 - s2);
-            Some(create_decimal64_type((range + s) as u8, s))
+            Some(create_decimal64_type(
+                required_decimal_precision(*p1, *s1, *p2, *s2),
+                s,
+            ))
         }
         (DataType::Decimal128(p1, s1), DataType::Decimal128(p2, s2)) => {
-            // max(s1, s2) + max(p1-s1, p2-s2), max(s1, s2)
             let s = *s1.max(s2);
-            let range = (*p1 as i8 - s1).max(*p2 as i8 - s2);
-            Some(create_decimal128_type((range + s) as u8, s))
+            Some(create_decimal128_type(
+                required_decimal_precision(*p1, *s1, *p2, *s2),
+                s,
+            ))
         }
         (DataType::Decimal256(p1, s1), DataType::Decimal256(p2, s2)) => {
-            // max(s1, s2) + max(p1-s1, p2-s2), max(s1, s2)
             let s = *s1.max(s2);
-            let range = (*p1 as i8 - s1).max(*p2 as i8 - s2);
-            Some(create_decimal256_type((range + s) as u8, s))
+            Some(create_decimal256_type(
+                required_decimal_precision(*p1, *s1, *p2, *s2),
+                s,
+            ))
         }
         (_, _) => None,
     }
 }
 
-/// Convert the numeric data type to the decimal data type.
-/// We support signed and unsigned integer types and floating-point type.
-fn coerce_numeric_type_to_decimal32(numeric_type: &DataType) -> Option<DataType> {
+/// Computes `max(s1, s2) + max(p1 - s1, p2 - s2)`: the precision needed to hold
+/// any value of either decimal type.
+///
+/// The intermediate values do not fit in `i8` (the type of a decimal scale):
+/// `Decimal256` allows a precision and a scale of up to 76, so `p1 - s1` can
+/// reach 152 and the sum can reach 228. Computing this in `i8` panics with
+/// "attempt to add with overflow" in debug builds, so widen to `i32` and
+/// saturate into `u8` instead. Callers then either clamp the result to the
+/// variant's maximum precision (`create_decimal*_type`) or reject it.
+fn required_decimal_precision(p1: u8, s1: i8, p2: u8, s2: i8) -> u8 {
+    let s = s1.max(s2) as i32;
+    let range = (p1 as i32 - s1 as i32).max(p2 as i32 - s2 as i32);
+    (range + s).clamp(0, u8::MAX as i32) as u8
+}
+
+/// The precision and scale of any decimal [`DataType`].
+fn decimal_precision_and_scale(decimal_type: &DataType) -> Option<(u8, i8)> {
+    use arrow::datatypes::DataType::*;
+    match decimal_type {
+        Decimal32(p, s) | Decimal64(p, s) | Decimal128(p, s) | Decimal256(p, s) => {
+            Some((*p, *s))
+        }
+        _ => None,
+    }
+}
+
+/// The precision and scale an integer needs as a decimal, independent of which
+/// decimal variant holds it. The precisions are the ones spark uses:
+/// <https://github.com/apache/spark/blob/1c81ad20296d34f137238dadd67cc6ae405944eb/sql/catalyst/src/main/scala/org/apache/spark/sql/types/DecimalType.scala#L127>
+///
+/// `Int64` gets a digit more than its values need, so these differ from
+/// [`crate::casts::is_lossless_decimal_cast`]'s, which asks whether a cast
+/// keeps every value.
+fn integer_decimal_precision(integer_type: &DataType) -> Option<(u8, i8)> {
+    use arrow::datatypes::DataType::*;
+    match integer_type {
+        Int8 | UInt8 => Some((3, 0)),
+        Int16 | UInt16 => Some((5, 0)),
+        Int32 | UInt32 => Some((10, 0)),
+        Int64 | UInt64 => Some((20, 0)),
+        _ => None,
+    }
+}
+
+/// The narrowest decimal variant that holds `precision` and is no narrower than
+/// `at_least`'s, as a constructor for that variant.
+fn narrowest_decimal_variant(
+    at_least: &DataType,
+    precision: u8,
+) -> Option<fn(u8, i8) -> DataType> {
+    use arrow::datatypes::DataType::*;
+
+    // A variant's maximum scale equals its maximum precision, and a precision
+    // leaves room for its own scale, so the precision alone decides.
+    let holds = |max_precision: u8| precision <= max_precision;
+
+    match at_least {
+        Decimal32(_, _) if holds(DECIMAL32_MAX_PRECISION) => Some(Decimal32),
+        Decimal32(_, _) | Decimal64(_, _) if holds(DECIMAL64_MAX_PRECISION) => {
+            Some(Decimal64)
+        }
+        Decimal32(_, _) | Decimal64(_, _) | Decimal128(_, _)
+            if holds(DECIMAL128_MAX_PRECISION) =>
+        {
+            Some(Decimal128)
+        }
+        Decimal32(_, _) | Decimal64(_, _) | Decimal128(_, _) | Decimal256(_, _)
+            if holds(DECIMAL256_MAX_PRECISION) =>
+        {
+            Some(Decimal256)
+        }
+        _ => None,
+    }
+}
+
+/// Convert the floating-point data type to the decimal data type.
+///
+/// An integer goes through [`integer_decimal_precision`] instead: its digits are
+/// known exactly, while the scale a float coerces to is an approximation.
+fn coerce_float_type_to_decimal32(numeric_type: &DataType) -> Option<DataType> {
     use arrow::datatypes::DataType::*;
     // This conversion rule is from spark
     // https://github.com/apache/spark/blob/1c81ad20296d34f137238dadd67cc6ae405944eb/sql/catalyst/src/main/scala/org/apache/spark/sql/types/DecimalType.scala#L127
     match numeric_type {
-        Int8 | UInt8 => Some(Decimal32(3, 0)),
-        Int16 | UInt16 => Some(Decimal32(5, 0)),
         // TODO if we convert the floating-point data to the decimal type, it maybe overflow.
         Float16 => Some(Decimal32(6, 3)),
         _ => None,
     }
 }
 
-/// Convert the numeric data type to the decimal data type.
-/// We support signed and unsigned integer types and floating-point type.
-fn coerce_numeric_type_to_decimal64(numeric_type: &DataType) -> Option<DataType> {
+/// Like [`coerce_float_type_to_decimal32`], for `Decimal64`.
+fn coerce_float_type_to_decimal64(numeric_type: &DataType) -> Option<DataType> {
     use arrow::datatypes::DataType::*;
-    // This conversion rule is from spark
-    // https://github.com/apache/spark/blob/1c81ad20296d34f137238dadd67cc6ae405944eb/sql/catalyst/src/main/scala/org/apache/spark/sql/types/DecimalType.scala#L127
     match numeric_type {
-        Int8 | UInt8 => Some(Decimal64(3, 0)),
-        Int16 | UInt16 => Some(Decimal64(5, 0)),
-        Int32 | UInt32 => Some(Decimal64(10, 0)),
         // TODO if we convert the floating-point data to the decimal type, it maybe overflow.
         Float16 => Some(Decimal64(6, 3)),
         Float32 => Some(Decimal64(14, 7)),
@@ -1187,17 +1620,10 @@ fn coerce_numeric_type_to_decimal64(numeric_type: &DataType) -> Option<DataType>
     }
 }
 
-/// Convert the numeric data type to the decimal data type.
-/// We support signed and unsigned integer types and floating-point type.
-fn coerce_numeric_type_to_decimal128(numeric_type: &DataType) -> Option<DataType> {
+/// Like [`coerce_float_type_to_decimal32`], for `Decimal128`.
+fn coerce_float_type_to_decimal128(numeric_type: &DataType) -> Option<DataType> {
     use arrow::datatypes::DataType::*;
-    // This conversion rule is from spark
-    // https://github.com/apache/spark/blob/1c81ad20296d34f137238dadd67cc6ae405944eb/sql/catalyst/src/main/scala/org/apache/spark/sql/types/DecimalType.scala#L127
     match numeric_type {
-        Int8 | UInt8 => Some(Decimal128(3, 0)),
-        Int16 | UInt16 => Some(Decimal128(5, 0)),
-        Int32 | UInt32 => Some(Decimal128(10, 0)),
-        Int64 | UInt64 => Some(Decimal128(20, 0)),
         // TODO if we convert the floating-point data to the decimal type, it maybe overflow.
         Float16 => Some(Decimal128(6, 3)),
         Float32 => Some(Decimal128(14, 7)),
@@ -1206,17 +1632,10 @@ fn coerce_numeric_type_to_decimal128(numeric_type: &DataType) -> Option<DataType
     }
 }
 
-/// Convert the numeric data type to the decimal data type.
-/// We support signed and unsigned integer types and floating-point type.
-fn coerce_numeric_type_to_decimal256(numeric_type: &DataType) -> Option<DataType> {
+/// Like [`coerce_float_type_to_decimal32`], for `Decimal256`.
+fn coerce_float_type_to_decimal256(numeric_type: &DataType) -> Option<DataType> {
     use arrow::datatypes::DataType::*;
-    // This conversion rule is from spark
-    // https://github.com/apache/spark/blob/1c81ad20296d34f137238dadd67cc6ae405944eb/sql/catalyst/src/main/scala/org/apache/spark/sql/types/DecimalType.scala#L127
     match numeric_type {
-        Int8 | UInt8 => Some(Decimal256(3, 0)),
-        Int16 | UInt16 => Some(Decimal256(5, 0)),
-        Int32 | UInt32 => Some(Decimal256(10, 0)),
-        Int64 | UInt64 => Some(Decimal256(20, 0)),
         // TODO if we convert the floating-point data to the decimal type, it maybe overflow.
         Float16 => Some(Decimal256(6, 3)),
         Float32 => Some(Decimal256(14, 7)),
@@ -1225,7 +1644,16 @@ fn coerce_numeric_type_to_decimal256(numeric_type: &DataType) -> Option<DataType
     }
 }
 
-fn struct_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
+/// Coerce two struct types by recursively coercing their fields using
+/// `coerce_fn` (either [`comparison_coercion`] or [`type_union_coercion`]).
+fn struct_coercion<F>(
+    lhs_type: &DataType,
+    rhs_type: &DataType,
+    coerce_fn: F,
+) -> Option<DataType>
+where
+    F: Fn(&DataType, &DataType) -> Option<DataType> + Copy,
+{
     use arrow::datatypes::DataType::*;
 
     match (lhs_type, rhs_type) {
@@ -1235,26 +1663,84 @@ fn struct_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType>
                 return None;
             }
 
-            // If the two structs have exactly the same set of field names (possibly in
-            // different order), prefer name-based coercion. Otherwise fall back to
-            // positional coercion which preserves backward compatibility.
-            //
-            // Name-based coercion is used in:
-            // 1. Array construction: [s1, s2] where s1 and s2 have reordered fields
-            // 2. UNION operations: different field orders unified by name
-            // 3. VALUES clauses: heterogeneous struct rows unified by field name
-            // 4. JOIN conditions: structs with matching field names
-            // 5. Window functions: partitions/orders by struct fields
-            // 6. Aggregate functions: collecting structs with reordered fields
-            //
-            // See docs/source/user-guide/sql/struct_coercion.md for detailed examples.
+            // Structs coerce only when they have the same set of field names
+            // (any order). Field names are part of the struct type, and the
+            // cast layer matches fields by name, so no other common type is
+            // executable. See docs/source/user-guide/sql/struct_coercion.md.
             if fields_have_same_names(lhs_fields, rhs_fields) {
-                return coerce_struct_by_name(lhs_fields, rhs_fields);
+                return coerce_struct_by_name(lhs_fields, rhs_fields, coerce_fn);
             }
 
-            coerce_struct_by_position(lhs_fields, rhs_fields)
+            None
         }
         _ => None,
+    }
+}
+
+/// Return true if `lhs_type` and `rhs_type` have the same storage layout,
+/// ignoring nested field metadata while preserving nested nullability and
+/// struct field names.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+///
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub fn same_storage_type(lhs_type: &DataType, rhs_type: &DataType) -> bool {
+    lhs_type.equals_datatype(rhs_type) && struct_field_names_match(lhs_type, rhs_type)
+}
+
+/// Return true if the field names of every nested struct agree.
+///
+/// Guards the `equals_datatype` fast paths: `equals_datatype` ignores struct
+/// field names, but struct casts match fields by name, so types that differ
+/// only in struct field names must not count as equal. Container labels
+/// (list items, map entries and their key/value fields, union variants) stay
+/// ignored because casts do not depend on them.
+///
+/// Call this only after `equals_datatype` returned true, so the two type
+/// trees have the same shape.
+fn struct_field_names_match(lhs_type: &DataType, rhs_type: &DataType) -> bool {
+    use arrow::datatypes::DataType::*;
+    match (lhs_type, rhs_type) {
+        (Struct(lhs), Struct(rhs)) => {
+            lhs.len() == rhs.len()
+                && lhs.iter().zip(rhs.iter()).all(|(l, r)| {
+                    l.name() == r.name()
+                        && struct_field_names_match(l.data_type(), r.data_type())
+                })
+        }
+        (List(l), List(r))
+        | (LargeList(l), LargeList(r))
+        | (ListView(l), ListView(r))
+        | (LargeListView(l), LargeListView(r))
+        | (FixedSizeList(l, _), FixedSizeList(r, _)) => {
+            struct_field_names_match(l.data_type(), r.data_type())
+        }
+        // Map entry key/value fields are positional; check only their types.
+        (Map(l, _), Map(r, _)) => match (l.data_type(), r.data_type()) {
+            (Struct(le), Struct(re)) => {
+                le.len() == re.len()
+                    && le.iter().zip(re.iter()).all(|(lf, rf)| {
+                        struct_field_names_match(lf.data_type(), rf.data_type())
+                    })
+            }
+            _ => true,
+        },
+        (Dictionary(_, l), Dictionary(_, r)) => struct_field_names_match(l, r),
+        (RunEndEncoded(_, l), RunEndEncoded(_, r)) => {
+            struct_field_names_match(l.data_type(), r.data_type())
+        }
+        // Union variants are identified by type id, not by listing order.
+        (Union(l, _), Union(r, _)) => l.iter().all(|(lid, lf)| {
+            r.iter()
+                .find(|(rid, _)| *rid == lid)
+                .is_some_and(|(_, rf)| {
+                    struct_field_names_match(lf.data_type(), rf.data_type())
+                })
+        }),
+        _ => true,
     }
 }
 
@@ -1295,8 +1781,16 @@ fn fields_have_same_names(lhs_fields: &Fields, rhs_fields: &Fields) -> bool {
         .all(|lf| rhs_names.contains(lf.name().as_str()))
 }
 
-/// Coerce two structs by matching fields by name. Assumes the name-sets match.
-fn coerce_struct_by_name(lhs_fields: &Fields, rhs_fields: &Fields) -> Option<DataType> {
+/// Coerce two structs by matching fields by name using `coerce_fn`.
+/// Assumes the name-sets match.
+fn coerce_struct_by_name<F>(
+    lhs_fields: &Fields,
+    rhs_fields: &Fields,
+    coerce_fn: F,
+) -> Option<DataType>
+where
+    F: Fn(&DataType, &DataType) -> Option<DataType> + Copy,
+{
     use arrow::datatypes::DataType::*;
 
     let rhs_by_name: HashMap<&str, &FieldRef> =
@@ -1306,7 +1800,7 @@ fn coerce_struct_by_name(lhs_fields: &Fields, rhs_fields: &Fields) -> Option<Dat
 
     for lhs in lhs_fields.iter() {
         let rhs = rhs_by_name.get(lhs.name().as_str()).unwrap(); // safe: caller ensured names match
-        let coerced_type = comparison_coercion(lhs.data_type(), rhs.data_type())?;
+        let coerced_type = coerce_fn(lhs.data_type(), rhs.data_type())?;
         let is_nullable = lhs.is_nullable() || rhs.is_nullable();
         coerced.push(Arc::new(Field::new(
             lhs.name().clone(),
@@ -1318,32 +1812,6 @@ fn coerce_struct_by_name(lhs_fields: &Fields, rhs_fields: &Fields) -> Option<Dat
     Some(Struct(coerced.into()))
 }
 
-/// Coerce two structs positionally (left-to-right). This preserves field names from
-/// the left struct and uses the combined nullability.
-fn coerce_struct_by_position(
-    lhs_fields: &Fields,
-    rhs_fields: &Fields,
-) -> Option<DataType> {
-    use arrow::datatypes::DataType::*;
-
-    // First coerce individual types; fail early if any pair cannot be coerced.
-    let coerced_types: Vec<DataType> = lhs_fields
-        .iter()
-        .zip(rhs_fields.iter())
-        .map(|(l, r)| comparison_coercion(l.data_type(), r.data_type()))
-        .collect::<Option<Vec<DataType>>>()?;
-
-    // Build final fields preserving left-side names and combined nullability.
-    let orig_pairs = lhs_fields.iter().zip(rhs_fields.iter());
-    let fields: Vec<FieldRef> = coerced_types
-        .into_iter()
-        .zip(orig_pairs)
-        .map(|(datatype, (lhs, rhs))| coerce_fields(datatype, lhs, rhs))
-        .collect();
-
-    Some(Struct(fields.into()))
-}
-
 /// returns the result of coercing two fields to a common type
 fn coerce_fields(common_type: DataType, lhs: &FieldRef, rhs: &FieldRef) -> FieldRef {
     let is_nullable = lhs.is_nullable() || rhs.is_nullable();
@@ -1351,21 +1819,69 @@ fn coerce_fields(common_type: DataType, lhs: &FieldRef, rhs: &FieldRef) -> Field
     Arc::new(Field::new(name, common_type, is_nullable))
 }
 
-/// coerce two types if they are Maps by coercing their inner 'entries' fields' types
-/// using struct coercion
-fn map_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
+/// Coerce two Map types by coercing their inner entry fields using
+/// `coerce_fn` (either [`comparison_coercion`] or [`type_union_coercion`]).
+fn map_coercion<F>(
+    lhs_type: &DataType,
+    rhs_type: &DataType,
+    coerce_fn: F,
+) -> Option<DataType>
+where
+    F: Fn(&DataType, &DataType) -> Option<DataType> + Copy,
+{
     use arrow::datatypes::DataType::*;
     match (lhs_type, rhs_type) {
         (Map(lhs_field, lhs_ordered), Map(rhs_field, rhs_ordered)) => {
-            struct_coercion(lhs_field.data_type(), rhs_field.data_type()).map(
-                |key_value_type| {
-                    Map(
-                        Arc::new((**lhs_field).clone().with_data_type(key_value_type)),
-                        *lhs_ordered && *rhs_ordered,
-                    )
-                },
-            )
+            // A map entry struct has exactly two positional fields (key,
+            // value) with arbitrary names; coerce their types positionally
+            // and keep the left side's names.
+            let (Struct(lhs_entry), Struct(rhs_entry)) =
+                (lhs_field.data_type(), rhs_field.data_type())
+            else {
+                return None;
+            };
+            if lhs_entry.len() != 2 || rhs_entry.len() != 2 {
+                return None;
+            }
+            let entry_fields: Vec<FieldRef> = lhs_entry
+                .iter()
+                .zip(rhs_entry.iter())
+                .map(|(lhs, rhs)| {
+                    coerce_fn(lhs.data_type(), rhs.data_type())
+                        .map(|common_type| coerce_fields(common_type, lhs, rhs))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some(Map(
+                Arc::new(
+                    (**lhs_field)
+                        .clone()
+                        .with_data_type(Struct(entry_fields.into())),
+                ),
+                *lhs_ordered && *rhs_ordered,
+            ))
         }
+        _ => None,
+    }
+}
+
+/// Coerce a Union and an "opaque" (non-Union) type for comparison.
+///
+/// the resulting type is the opaque scalar type whenever any union variant
+/// can be cast to it. at execution time, arrow's `cast(Union -> T)` extracts
+/// values from the matching variant; rows whose active variant cannot be
+/// cast to `T` become NULL.
+///
+/// Identical union types are already handled by the `equals_datatype` fast path
+/// in [`comparison_coercion`]; coercing between two different union types is not
+/// supported.
+fn union_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
+    use arrow::datatypes::DataType::*;
+
+    match (lhs_type, rhs_type) {
+        (Union(fields, _), opaque) | (opaque, Union(fields, _)) => fields
+            .iter()
+            .any(|(_, f)| can_cast_types(f.data_type(), opaque))
+            .then(|| opaque.clone()),
         _ => None,
     }
 }
@@ -1381,7 +1897,7 @@ fn mathematics_numerical_coercion(
     // Error on any non-numeric type
     if !both_numeric_or_null_and_numeric(lhs_type, rhs_type) {
         return None;
-    };
+    }
 
     // These are ordered from most informative to least informative so
     // that the coercion removes the least amount of information
@@ -1394,6 +1910,15 @@ fn mathematics_numerical_coercion(
         }
         (_, Dictionary(_, value_type)) => {
             mathematics_numerical_coercion(lhs_type, value_type)
+        }
+        (RunEndEncoded(_, lhs_field), RunEndEncoded(_, rhs_field)) => {
+            mathematics_numerical_coercion(lhs_field.data_type(), rhs_field.data_type())
+        }
+        (RunEndEncoded(_, field), _) => {
+            mathematics_numerical_coercion(field.data_type(), rhs_type)
+        }
+        (_, RunEndEncoded(_, field)) => {
+            mathematics_numerical_coercion(lhs_type, field.data_type())
         }
         _ => numerical_coercion(lhs_type, rhs_type),
     }
@@ -1474,24 +1999,33 @@ fn both_numeric_or_null_and_numeric(lhs_type: &DataType, rhs_type: &DataType) ->
         (_, Dictionary(_, value_type)) => {
             lhs_type.is_numeric() && value_type.is_numeric()
         }
+        (RunEndEncoded(_, lhs_field), RunEndEncoded(_, rhs_field)) => {
+            lhs_field.data_type().is_numeric() && rhs_field.data_type().is_numeric()
+        }
+        (RunEndEncoded(_, field), _) => {
+            field.data_type().is_numeric() && rhs_type.is_numeric()
+        }
+        (_, RunEndEncoded(_, field)) => {
+            lhs_type.is_numeric() && field.data_type().is_numeric()
+        }
         _ => lhs_type.is_numeric() && rhs_type.is_numeric(),
     }
 }
 
-/// Generic coercion rules for Dictionaries: the type that both lhs and rhs
-/// can be casted to for the purpose of a computation.
+/// Coerce two Dictionary types by coercing their value types using
+/// `coerce_fn` (either [`comparison_coercion`] or [`type_union_coercion`]).
 ///
-/// Not all operators support dictionaries, if `preserve_dictionaries` is true
-/// dictionaries will be preserved if possible.
-///
-/// The `coerce_fn` parameter determines which comparison coercion function to use
-/// for comparing the dictionary value types.
-fn dictionary_comparison_coercion_generic(
+/// If `preserve_dictionaries` is true, dictionaries will be preserved
+/// when possible.
+fn dictionary_coercion<F>(
     lhs_type: &DataType,
     rhs_type: &DataType,
     preserve_dictionaries: bool,
-    coerce_fn: fn(&DataType, &DataType) -> Option<DataType>,
-) -> Option<DataType> {
+    coerce_fn: F,
+) -> Option<DataType>
+where
+    F: Fn(&DataType, &DataType) -> Option<DataType> + Copy,
+{
     use arrow::datatypes::DataType::*;
     match (lhs_type, rhs_type) {
         (
@@ -1510,57 +2044,19 @@ fn dictionary_comparison_coercion_generic(
     }
 }
 
-/// Coercion rules for Dictionaries: the type that both lhs and rhs
-/// can be casted to for the purpose of a computation.
+/// Coerce two RunEndEncoded types using `coerce_fn`
+/// (either [`comparison_coercion`] or [`type_union_coercion`]).
 ///
-/// Not all operators support dictionaries, if `preserve_dictionaries` is true
-/// dictionaries will be preserved if possible
-fn dictionary_comparison_coercion(
-    lhs_type: &DataType,
-    rhs_type: &DataType,
-    preserve_dictionaries: bool,
-) -> Option<DataType> {
-    dictionary_comparison_coercion_generic(
-        lhs_type,
-        rhs_type,
-        preserve_dictionaries,
-        comparison_coercion,
-    )
-}
-
-/// Coercion rules for Dictionaries with numeric preference: similar to
-/// [`dictionary_comparison_coercion`] but uses [`comparison_coercion_numeric`]
-/// which prefers numeric types over strings when both are present.
-///
-/// This is used by [`comparison_coercion_numeric`] to maintain consistent
-/// numeric-preferring semantics when dealing with dictionary types.
-fn dictionary_comparison_coercion_numeric(
-    lhs_type: &DataType,
-    rhs_type: &DataType,
-    preserve_dictionaries: bool,
-) -> Option<DataType> {
-    dictionary_comparison_coercion_generic(
-        lhs_type,
-        rhs_type,
-        preserve_dictionaries,
-        comparison_coercion_numeric,
-    )
-}
-
-/// Coercion rules for RunEndEncoded: the type that both lhs and rhs
-/// can be casted to for the purpose of a computation.
-///
-/// Not all operators support REE, if `preserve_ree` is true
-/// REE will be preserved if possible
-///
-/// The `coerce_fn` parameter determines which comparison coercion function to use
-/// for comparing the REE value types.
-fn ree_comparison_coercion_generic(
+/// If `preserve_ree` is true, REE will be preserved when possible.
+fn ree_coercion<F>(
     lhs_type: &DataType,
     rhs_type: &DataType,
     preserve_ree: bool,
-    coerce_fn: fn(&DataType, &DataType) -> Option<DataType>,
-) -> Option<DataType> {
+    coerce_fn: F,
+) -> Option<DataType>
+where
+    F: Fn(&DataType, &DataType) -> Option<DataType> + Copy,
+{
     use arrow::datatypes::DataType::*;
     match (lhs_type, rhs_type) {
         (RunEndEncoded(_, lhs_values_field), RunEndEncoded(_, rhs_values_field)) => {
@@ -1582,63 +2078,64 @@ fn ree_comparison_coercion_generic(
     }
 }
 
-/// Coercion rules for RunEndEncoded: the type that both lhs and rhs
-/// can be casted to for the purpose of a computation.
-///
-/// Not all operators support REE, if `preserve_ree` is true
-/// REE will be preserved if possible
-fn ree_comparison_coercion(
-    lhs_type: &DataType,
-    rhs_type: &DataType,
-    preserve_ree: bool,
-) -> Option<DataType> {
-    ree_comparison_coercion_generic(lhs_type, rhs_type, preserve_ree, comparison_coercion)
-}
-
-/// Coercion rules for RunEndEncoded with numeric preference: similar to
-/// [`ree_comparison_coercion`] but uses [`comparison_coercion_numeric`]
-/// which prefers numeric types over strings when both are present.
-///
-/// This is used by [`comparison_coercion_numeric`] to maintain consistent
-/// numeric-preferring semantics when dealing with REE types.
-fn ree_comparison_coercion_numeric(
-    lhs_type: &DataType,
-    rhs_type: &DataType,
-    preserve_ree: bool,
-) -> Option<DataType> {
-    ree_comparison_coercion_generic(
-        lhs_type,
-        rhs_type,
-        preserve_ree,
-        comparison_coercion_numeric,
-    )
-}
-
 /// Coercion rules for string concat.
 /// This is a union of string coercion rules and specified rules:
 /// 1. At least one side of lhs and rhs should be string type (Utf8 / LargeUtf8)
 /// 2. Data type of the other side should be able to cast to string type
-fn string_concat_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
+/// 3. Binary and string types cannot be mixed
+fn string_concat_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<Signature> {
     use arrow::datatypes::DataType::*;
-    string_coercion(lhs_type, rhs_type).or_else(|| match (lhs_type, rhs_type) {
-        (Utf8View, from_type) | (from_type, Utf8View) => {
-            string_concat_internal_coercion(from_type, &Utf8View)
-        }
-        (Utf8, from_type) | (from_type, Utf8) => {
-            string_concat_internal_coercion(from_type, &Utf8)
-        }
-        (LargeUtf8, from_type) | (from_type, LargeUtf8) => {
-            string_concat_internal_coercion(from_type, &LargeUtf8)
-        }
-        (Dictionary(_, lhs_value_type), Dictionary(_, rhs_value_type)) => {
-            string_coercion(lhs_value_type, rhs_value_type).or(None)
-        }
-        _ => None,
-    })
+
+    string_coercion(lhs_type, rhs_type)
+        .map(Signature::uniform)
+        .or_else(|| match (lhs_type, rhs_type) {
+            // Allow concatenation of mixed fixed size binary
+            (FixedSizeBinary(l), FixedSizeBinary(r)) => Some(Signature {
+                lhs: lhs_type.clone(),
+                rhs: rhs_type.clone(),
+                ret: FixedSizeBinary(l + r),
+            }),
+            // Allow pure binary + binary
+            (
+                Binary | LargeBinary | BinaryView | FixedSizeBinary(_),
+                Binary | LargeBinary | BinaryView | FixedSizeBinary(_),
+            ) => {
+                // Coerce fixed-sized binary to variable-sized `Binary` to make uniform signature
+                // with the `Binary` result
+                let lhs_type = match lhs_type {
+                    FixedSizeBinary(_) => &Binary,
+                    val => val,
+                };
+                let rhs_type = match rhs_type {
+                    FixedSizeBinary(_) => &Binary,
+                    val => val,
+                };
+                binary_coercion(lhs_type, rhs_type).map(Signature::uniform)
+            }
+            // Predicate-based coercion rules are following,
+            // including mixed binary + string combinations
+            (Utf8View, from_type) | (from_type, Utf8View) => {
+                string_concat_internal_coercion(from_type, &Utf8View)
+                    .map(Signature::uniform)
+            }
+            (Utf8, from_type) | (from_type, Utf8) => {
+                string_concat_internal_coercion(from_type, &Utf8).map(Signature::uniform)
+            }
+            (LargeUtf8, from_type) | (from_type, LargeUtf8) => {
+                string_concat_internal_coercion(from_type, &LargeUtf8)
+                    .map(Signature::uniform)
+            }
+            (Dictionary(_, lhs_value_type), Dictionary(_, rhs_value_type)) => {
+                string_coercion(lhs_value_type, rhs_value_type)
+                    .or(None)
+                    .map(Signature::uniform)
+            }
+            _ => None,
+        })
 }
 
 fn array_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
-    if lhs_type.equals_datatype(rhs_type) {
+    if same_storage_type(lhs_type, rhs_type) {
         Some(lhs_type.to_owned())
     } else {
         None
@@ -1678,32 +2175,34 @@ pub fn string_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataT
     }
 }
 
-fn numeric_string_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
-    use arrow::datatypes::DataType::*;
-    match (lhs_type, rhs_type) {
-        (Utf8 | LargeUtf8 | Utf8View, other_type)
-        | (other_type, Utf8 | LargeUtf8 | Utf8View)
-            if other_type.is_numeric() =>
-        {
-            Some(other_type.clone())
-        }
-        _ => None,
-    }
-}
-
-/// Coerces two fields together, ensuring the field data (name and nullability) is correctly set.
-fn coerce_list_children(lhs_field: &FieldRef, rhs_field: &FieldRef) -> Option<FieldRef> {
-    let data_types = vec![lhs_field.data_type().clone(), rhs_field.data_type().clone()];
+/// Coerce two list element fields to a common type using the provided
+/// coercion function for element types.
+fn coerce_list_children<F>(
+    lhs_field: &FieldRef,
+    rhs_field: &FieldRef,
+    coerce_fn: F,
+) -> Option<FieldRef>
+where
+    F: Fn(&DataType, &DataType) -> Option<DataType> + Copy,
+{
     Some(Arc::new(
         (**lhs_field)
             .clone()
-            .with_data_type(type_union_resolution(&data_types)?)
+            .with_data_type(coerce_fn(lhs_field.data_type(), rhs_field.data_type())?)
             .with_nullable(lhs_field.is_nullable() || rhs_field.is_nullable()),
     ))
 }
 
-/// Coercion rules for list types.
-fn list_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
+/// Coerce two list types by coercing their element types via `coerce_fn`
+/// (either [`comparison_coercion`] or [`type_union_coercion`]).
+fn list_coercion<F>(
+    lhs_type: &DataType,
+    rhs_type: &DataType,
+    coerce_fn: F,
+) -> Option<DataType>
+where
+    F: Fn(&DataType, &DataType) -> Option<DataType> + Copy,
+{
     use arrow::datatypes::DataType::*;
     match (lhs_type, rhs_type) {
         // Coerce to the left side FixedSizeList type if the list lengths are the same,
@@ -1711,11 +2210,11 @@ fn list_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
         (FixedSizeList(lhs_field, ls), FixedSizeList(rhs_field, rs)) => {
             if ls == rs {
                 Some(FixedSizeList(
-                    coerce_list_children(lhs_field, rhs_field)?,
+                    coerce_list_children(lhs_field, rhs_field, coerce_fn)?,
                     *rs,
                 ))
             } else {
-                Some(List(coerce_list_children(lhs_field, rhs_field)?))
+                Some(List(coerce_list_children(lhs_field, rhs_field, coerce_fn)?))
             }
         }
         // LargeList on any side
@@ -1723,13 +2222,13 @@ fn list_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
             LargeList(lhs_field),
             List(rhs_field) | LargeList(rhs_field) | FixedSizeList(rhs_field, _),
         )
-        | (List(lhs_field) | FixedSizeList(lhs_field, _), LargeList(rhs_field)) => {
-            Some(LargeList(coerce_list_children(lhs_field, rhs_field)?))
-        }
+        | (List(lhs_field) | FixedSizeList(lhs_field, _), LargeList(rhs_field)) => Some(
+            LargeList(coerce_list_children(lhs_field, rhs_field, coerce_fn)?),
+        ),
         // Lists on both sides
         (List(lhs_field), List(rhs_field) | FixedSizeList(rhs_field, _))
         | (FixedSizeList(lhs_field, _), List(rhs_field)) => {
-            Some(List(coerce_list_children(lhs_field, rhs_field)?))
+            Some(List(coerce_list_children(lhs_field, rhs_field, coerce_fn)?))
         }
         _ => None,
     }
@@ -1766,13 +2265,17 @@ pub fn binary_to_string_coercion(
 fn binary_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
     use arrow::datatypes::DataType::*;
     match (lhs_type, rhs_type) {
+        // Prefer symmetric coercion (in case the function is called directly)
+        (Binary, Binary) => Some(Binary),
+        (LargeBinary, LargeBinary) => Some(LargeBinary),
+        (BinaryView, BinaryView) => Some(BinaryView),
         // If BinaryView is in any side, we coerce to BinaryView.
-        (BinaryView, BinaryView | Binary | LargeBinary | Utf8 | LargeUtf8 | Utf8View)
+        (BinaryView, Binary | LargeBinary | Utf8 | LargeUtf8 | Utf8View)
         | (LargeBinary | Binary | Utf8 | LargeUtf8 | Utf8View, BinaryView) => {
             Some(BinaryView)
         }
         // Prefer LargeBinary over Binary
-        (LargeBinary | Binary | Utf8 | LargeUtf8 | Utf8View, LargeBinary)
+        (Binary | Utf8 | LargeUtf8 | Utf8View, LargeBinary)
         | (LargeBinary, Binary | Utf8 | LargeUtf8 | Utf8View) => Some(LargeBinary),
 
         // If Utf8View/LargeUtf8 presents need to be large Binary
@@ -1793,12 +2296,13 @@ fn binary_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType>
 
 /// Coercion rules for like operations.
 /// This is a union of string coercion rules, dictionary coercion rules, and REE coercion rules
+/// Note: list_coercion is intentionally NOT included here because LIKE is a string pattern
+/// matching operation and is not supported for nested types (List, Struct, etc.)
 pub fn like_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
     string_coercion(lhs_type, rhs_type)
-        .or_else(|| list_coercion(lhs_type, rhs_type))
         .or_else(|| binary_to_string_coercion(lhs_type, rhs_type))
-        .or_else(|| dictionary_comparison_coercion(lhs_type, rhs_type, false))
-        .or_else(|| ree_comparison_coercion(lhs_type, rhs_type, false))
+        .or_else(|| dictionary_coercion(lhs_type, rhs_type, false, like_coercion))
+        .or_else(|| ree_coercion(lhs_type, rhs_type, false, like_coercion))
         .or_else(|| regex_null_coercion(lhs_type, rhs_type))
         .or_else(|| null_coercion(lhs_type, rhs_type))
 }
@@ -1815,10 +2319,11 @@ fn regex_null_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataT
 }
 
 /// Coercion rules for regular expression comparison operations.
-/// This is a union of string coercion rules and dictionary coercion rules
+/// This is a union of string coercion rules, dictionary coercion rules, and REE coercion rules.
 pub fn regex_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataType> {
     string_coercion(lhs_type, rhs_type)
-        .or_else(|| dictionary_comparison_coercion(lhs_type, rhs_type, false))
+        .or_else(|| dictionary_coercion(lhs_type, rhs_type, false, regex_coercion))
+        .or_else(|| ree_coercion(lhs_type, rhs_type, false, regex_coercion))
         .or_else(|| regex_null_coercion(lhs_type, rhs_type))
 }
 
@@ -2006,6 +2511,12 @@ fn temporal_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataTyp
         (Date32, Time64(_)) | (Time64(_), Date32) => Some(Timestamp(Nanosecond, None)),
         (Date64, Time32(_)) | (Time32(_), Date64) => Some(Timestamp(Nanosecond, None)),
         (Date64, Time64(_)) | (Time64(_), Date64) => Some(Timestamp(Nanosecond, None)),
+        (Time32(lhs_unit) | Time64(lhs_unit), Time32(rhs_unit) | Time64(rhs_unit)) => {
+            match timeunit_coercion(lhs_unit, rhs_unit) {
+                unit @ (Second | Millisecond) => Some(Time32(unit)),
+                unit @ (Microsecond | Nanosecond) => Some(Time64(unit)),
+            }
+        }
         (Timestamp(_, None), Date64) | (Date64, Timestamp(_, None)) => {
             Some(Timestamp(Nanosecond, None))
         }
@@ -2025,22 +2536,10 @@ fn temporal_coercion(lhs_type: &DataType, rhs_type: &DataType) -> Option<DataTyp
 fn timeunit_coercion(lhs_unit: &TimeUnit, rhs_unit: &TimeUnit) -> TimeUnit {
     use arrow::datatypes::TimeUnit::*;
     match (lhs_unit, rhs_unit) {
-        (Second, Millisecond) => Second,
-        (Second, Microsecond) => Second,
-        (Second, Nanosecond) => Second,
-        (Millisecond, Second) => Second,
-        (Millisecond, Microsecond) => Millisecond,
-        (Millisecond, Nanosecond) => Millisecond,
-        (Microsecond, Second) => Second,
-        (Microsecond, Millisecond) => Millisecond,
-        (Microsecond, Nanosecond) => Microsecond,
-        (Nanosecond, Second) => Second,
-        (Nanosecond, Millisecond) => Millisecond,
-        (Nanosecond, Microsecond) => Microsecond,
-        (l, r) => {
-            assert_eq!(l, r);
-            *l
-        }
+        (Second, Second) => Second,
+        (Nanosecond, _) | (_, Nanosecond) => Nanosecond,
+        (Microsecond, _) | (_, Microsecond) => Microsecond,
+        (Millisecond, _) | (_, Millisecond) => Millisecond,
     }
 }
 

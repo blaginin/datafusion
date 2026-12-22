@@ -1,19 +1,6 @@
-// Licensed to the Apache Software Foundation (ASF) under one
-// or more contributor license agreements.  See the NOTICE file
-// distributed with this work for additional information
-// regarding copyright ownership.  The ASF licenses this file
-// to you under the Apache License, Version 2.0 (the
-// "License"); you may not use this file except in compliance
-// with the License.  You may obtain a copy of the License at
-//
-//   http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing,
-// software distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 //! This module contains end to end tests of creating
 //! user defined window functions
@@ -22,7 +9,7 @@ use arrow::array::{
     Array, ArrayRef, AsArray, Int64Array, RecordBatch, StringArray, UInt64Array,
     record_batch,
 };
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::datatypes::{DataType, Field, Metadata, Schema};
 use arrow_schema::FieldRef;
 use datafusion::common::test_util::batches_to_string;
 use datafusion::common::{Result, ScalarValue};
@@ -44,7 +31,6 @@ use datafusion_physical_expr::{
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::{
-    any::Any,
     ops::Range,
     sync::{
         Arc,
@@ -201,6 +187,9 @@ async fn test_udwf_bounded_window_ignores_frame() {
 async fn test_udwf_bounded_window() {
     let test_state = TestState::new().with_uses_window_frame();
     let TestContext { ctx, test_state } = TestContext::new(test_state);
+    execute(&ctx, "SET datafusion.execution.target_partitions = 1")
+        .await
+        .unwrap();
 
     let actual = execute(&ctx, BOUNDED_WINDOW_QUERY).await.unwrap();
 
@@ -224,6 +213,30 @@ async fn test_udwf_bounded_window() {
     // Evaluate is called for each input rows
     assert_eq!(test_state.evaluate_called(), 10);
     assert_eq!(test_state.evaluate_all_called(), 0);
+    // Without `evaluates_frames_independently`, each call sees one partition,
+    // and x = 2 has 7 of the 10 rows
+    assert_eq!(test_state.max_values_len(), 7);
+
+    // With it, one call sees both partitions, with the same results. At
+    // `batch_size = 4` the run cap gives each partition its own call.
+    for (batch_size, max_values_len) in [(8192, 10), (4, 7)] {
+        let test_state = TestState::new()
+            .with_uses_window_frame()
+            .with_evaluates_frames_independently();
+        let TestContext { ctx, test_state } = TestContext::new(test_state);
+        execute(&ctx, "SET datafusion.execution.target_partitions = 1")
+            .await
+            .unwrap();
+        execute(
+            &ctx,
+            &format!("SET datafusion.execution.batch_size = {batch_size}"),
+        )
+        .await
+        .unwrap();
+        let independent = execute(&ctx, BOUNDED_WINDOW_QUERY).await.unwrap();
+        assert_eq!(batches_to_string(&independent), batches_to_string(&actual));
+        assert_eq!(test_state.max_values_len(), max_values_len);
+    }
 }
 
 /// Basic stateful user defined window function
@@ -383,6 +396,44 @@ async fn test_udwf_bounded_window_returns_null() {
     assert_eq!(test_state.evaluate_all_called(), 0);
 }
 
+/// A window function that is neither an aggregate nor sets
+/// `evaluates_frames_independently` gets the same calls for a partition that
+/// starts and ends inside an input batch as for a buffered one
+#[tokio::test]
+async fn test_udwf_bounded_window_complete_partition() {
+    let test_state = TestState::new().with_supports_bounded_execution();
+    let TestContext { ctx, test_state } = TestContext::new(test_state);
+    execute(&ctx, "SET datafusion.execution.target_partitions = 1")
+        .await
+        .unwrap();
+
+    // `val % 3 = 1` (rows b and e) is the middle of three partitions in one batch
+    let sql = "SELECT x, y, val, \
+         odd_counter(val) OVER (PARTITION BY val % 3 ORDER BY y) AS odd \
+         from t ORDER BY val % 3, y";
+    let actual = execute(&ctx, sql).await.unwrap();
+
+    insta::assert_snapshot!(batches_to_string(&actual), @r"
+    +---+---+-----+-----+
+    | x | y | val | odd |
+    +---+---+-----+-----+
+    | 1 | a | 0   | 0   |
+    | 2 | d | 3   | 1   |
+    | 2 | g | 6   | 0   |
+    | 2 | h | 6   | 0   |
+    | 2 | i | 6   | 0   |
+    | 2 | j | 6   | 0   |
+    | 1 | b | 1   | 1   |
+    | 2 | e | 4   | 0   |
+    | 1 | c | 2   | 0   |
+    | 2 | f | 5   | 1   |
+    +---+---+-----+-----+
+    ");
+
+    assert_eq!(test_state.evaluate_called(), 10);
+    assert_eq!(test_state.evaluate_all_called(), 0);
+}
+
 async fn execute(ctx: &SessionContext, sql: &str) -> Result<Vec<RecordBatch>> {
     ctx.sql(sql).await?.collect().await
 }
@@ -443,12 +494,16 @@ struct TestState {
     evaluate_called: AtomicUsize,
     /// How many times was `evaluate_all_with_rank` called?
     evaluate_all_with_rank_called: AtomicUsize,
+    /// The most rows that `evaluate` saw in `values`
+    max_values_len: AtomicUsize,
     /// should the functions say they use the window frame?
     uses_window_frame: bool,
     /// should the functions say they support bounded execution
     supports_bounded_execution: bool,
     /// should the functions they need include rank
     include_rank: bool,
+    /// should the functions say they evaluate frames independently?
+    evaluates_frames_independently: bool,
     /// should the functions return NULL for 0s?
     null_for_zero: bool,
 }
@@ -473,6 +528,12 @@ impl TestState {
     /// Set that this function should include rank
     fn with_include_rank(mut self) -> Self {
         self.include_rank = true;
+        self
+    }
+
+    /// Set that this function should evaluate frames independently
+    fn with_evaluates_frames_independently(mut self) -> Self {
+        self.evaluates_frames_independently = true;
         self
     }
 
@@ -512,6 +573,11 @@ impl TestState {
         self.evaluate_all_with_rank_called
             .fetch_add(1, Ordering::SeqCst);
     }
+
+    /// return the most rows that `evaluate` saw in `values`
+    fn max_values_len(&self) -> usize {
+        self.max_values_len.load(Ordering::SeqCst)
+    }
 }
 
 // Partition Evaluator that counts the number of odd numbers in the window frame using evaluate
@@ -546,10 +612,6 @@ impl OddCounter {
         }
 
         impl WindowUDFImpl for SimpleWindowUDF {
-            fn as_any(&self) -> &dyn Any {
-                self
-            }
-
             fn name(&self) -> &str {
                 "odd_counter"
             }
@@ -591,6 +653,9 @@ impl PartitionEvaluator for OddCounter {
         println!("evaluate, values: {values:#?}, range: {range:?}");
 
         self.test_state.inc_evaluate_called();
+        self.test_state
+            .max_values_len
+            .fetch_max(values[0].len(), Ordering::SeqCst);
         let values: &Int64Array = values[0].as_primitive();
         let values = values.slice(range.start, range.len());
         let scalar = ScalarValue::Int64(
@@ -640,6 +705,10 @@ impl PartitionEvaluator for OddCounter {
     fn include_rank(&self) -> bool {
         self.test_state.include_rank
     }
+
+    fn evaluates_frames_independently(&self) -> bool {
+        self.test_state.evaluates_frames_independently
+    }
 }
 
 /// returns the number of entries in arr that are odd
@@ -675,10 +744,6 @@ impl VariadicWindowUDF {
 }
 
 impl WindowUDFImpl for VariadicWindowUDF {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn name(&self) -> &str {
         "variadic_window_udf"
     }
@@ -819,10 +884,6 @@ impl MetadataBasedWindowUdf {
 }
 
 impl WindowUDFImpl for MetadataBasedWindowUdf {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn name(&self) -> &str {
         &self.name
     }
@@ -881,11 +942,8 @@ async fn test_metadata_based_window_fn() -> Result<()> {
     let data_array = Arc::new(UInt64Array::from(vec![0, 5, 10, 15, 20])) as ArrayRef;
     let schema = Arc::new(Schema::new(vec![
         Field::new("no_metadata", DataType::UInt64, true),
-        Field::new("with_metadata", DataType::UInt64, true).with_metadata(
-            [("modify_values".to_string(), "double_output".to_string())]
-                .into_iter()
-                .collect(),
-        ),
+        Field::new("with_metadata", DataType::UInt64, true)
+            .with_metadata(Metadata::new().with("modify_values", "double_output")),
     ]));
 
     let batch = RecordBatch::try_new(
@@ -899,8 +957,7 @@ async fn test_metadata_based_window_fn() -> Result<()> {
 
     let no_output_meta_udf = WindowUDF::from(MetadataBasedWindowUdf::new(HashMap::new()));
     let with_output_meta_udf = WindowUDF::from(MetadataBasedWindowUdf::new(
-        [("output_metatype".to_string(), "custom_value".to_string())]
-            .into_iter()
+        std::iter::once(("output_metatype".to_string(), "custom_value".to_string()))
             .collect(),
     ));
 
