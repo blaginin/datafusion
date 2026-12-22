@@ -86,15 +86,19 @@ impl UtcOffsetSpans {
         }
     }
 
-    /// Finds every UTC offset transition of `tz` between 1800 and 2200 by
-    /// stepping a day at a time and bisecting to the second. Steps of a day catch
-    /// every transition, since tz database transitions are days apart.
     fn scan(tz: &Tz) -> Option<Self> {
+        Self::scan_range(tz, TRANSITION_SCAN_START, TRANSITION_SCAN_END)
+    }
+
+    /// Finds UTC offset transitions by stepping a day at a time and bisecting to
+    /// the second. Steps of a day catch every transition, since tz database
+    /// transitions are days apart.
+    pub(super) fn scan_range(tz: &Tz, start: i64, end: i64) -> Option<Self> {
         let mut transitions = vec![];
-        let mut offsets = vec![offset_at(tz, TRANSITION_SCAN_START)?];
-        let mut day = TRANSITION_SCAN_START;
+        let mut offsets = vec![offset_at(tz, start)?];
+        let mut day = start;
         let mut offset = offsets[0];
-        while day < TRANSITION_SCAN_END {
+        while day < end {
             let next_day = day + SECONDS_PER_DAY;
             if offset_at(tz, next_day)? == offset {
                 day = next_day;

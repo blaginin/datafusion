@@ -1552,18 +1552,28 @@ mod tests {
     use datafusion_expr::sort_properties::{ExprProperties, SortProperties};
     use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl};
 
-    /// The arithmetic kernel agrees with the chrono path around every transition,
-    /// for input in ascending and descending order. The zones cover transitions at
-    /// and near midnight, a skipped day, sub-hour and sub-minute offsets and
-    /// closely spaced transitions; scanning every zone takes too long unoptimized.
+    /// Compare the arithmetic kernel with chrono on both sides of offset changes,
+    /// in ascending and descending order. One year per zone avoids scanning four
+    /// centuries of mostly repeated DST rules in unoptimized builds.
     #[test]
     fn date_trunc_with_spans_matches_chrono_path() {
+        use chrono::{TimeZone, Utc};
+
         fn check<T: ArrowTimestampType>(
             zone: &str,
             tz: Tz,
             spans: &UtcOffsetSpans,
-            values: &[i64],
+            seconds: &[i64],
         ) {
+            let scale = super::timestamp_unit_scale(T::UNIT);
+            let ascending = PrimitiveArray::<T>::from_iter_values(
+                seconds
+                    .iter()
+                    .map(|&s| (s * NANOS_PER_SECOND + 123_456_789).div_euclid(scale)),
+            );
+            let descending = PrimitiveArray::<T>::from_iter_values(
+                ascending.values().iter().rev().copied(),
+            );
             for granularity in [
                 DatePart::Hour,
                 DatePart::Day,
@@ -1572,30 +1582,27 @@ mod tests {
                 DatePart::Quarter,
                 DatePart::Year,
             ] {
-                let expected = values
+                let mut expected = ascending
+                    .values()
                     .iter()
                     .map(|&value| {
                         general_date_trunc(T::UNIT, value, Some(tz), granularity).unwrap()
                     })
                     .collect::<Vec<_>>();
-                for descending in [false, true] {
-                    let mut values = values.to_vec();
-                    let mut expected = expected.clone();
-                    if descending {
-                        values.reverse();
+                for (is_descending, array) in [(false, &ascending), (true, &descending)] {
+                    if is_descending {
                         expected.reverse();
                     }
-                    let array = PrimitiveArray::<T>::from_iter_values(values.clone());
                     let actual =
-                        date_trunc_coarse_with_spans(&array, granularity, tz, spans)
+                        date_trunc_coarse_with_spans(array, granularity, tz, spans)
                             .unwrap();
                     if let Some(i) =
-                        (0..values.len()).find(|&i| actual.value(i) != expected[i])
+                        (0..array.len()).find(|&i| actual.value(i) != expected[i])
                     {
                         panic!(
-                            "{zone} {granularity} {:?} descending={descending}: {} truncated to {} instead of {}",
+                            "{zone} {granularity} {:?} descending={is_descending}: {} truncated to {} instead of {}",
                             T::UNIT,
-                            values[i],
+                            array.value(i),
                             actual.value(i),
                             expected[i]
                         );
@@ -1604,53 +1611,64 @@ mod tests {
             }
         }
 
-        for zone in [
-            "UTC",
-            "+05:30",
-            "-09:30",
-            "+14:00",
-            "Africa/Cairo",
-            "Africa/Casablanca",
-            "America/Asuncion",
-            "America/Caracas",
-            "America/Goose_Bay",
-            "America/Havana",
-            "America/New_York",
-            "America/Santiago",
-            "America/Sao_Paulo",
-            "America/St_Johns",
-            "Antarctica/Troll",
-            "Asia/Gaza",
-            "Asia/Kathmandu",
-            "Asia/Pyongyang",
-            "Asia/Tehran",
-            "Australia/Lord_Howe",
-            "Europe/Dublin",
-            "Europe/London",
-            "Europe/Moscow",
-            "Pacific/Apia",
-            "Pacific/Chatham",
-            "Pacific/Kiritimati",
-        ] {
-            let tz: Tz = zone.parse().unwrap();
+        let check_units = |zone: &str, tz, spans: &UtcOffsetSpans, seconds: &[i64]| {
+            check::<TimestampSecondType>(zone, tz, spans, seconds);
+            check::<TimestampMillisecondType>(zone, tz, spans, seconds);
+            check::<TimestampMicrosecondType>(zone, tz, spans, seconds);
+            check::<TimestampNanosecondType>(zone, tz, spans, seconds);
+        };
+
+        for zone in ["UTC", "+05:30", "-09:30", "+14:00"] {
+            let tz = zone.parse().unwrap();
             let spans = UtcOffsetSpans::for_timezone(zone).unwrap();
+            check_units(zone, tz, &spans, &[-1, 0, 1_700_000_000]);
+        }
+
+        let jan1 = |y| Utc.with_ymd_and_hms(y, 1, 1, 0, 0, 0).unwrap().timestamp();
+        for (zone, year) in [
+            ("Africa/Cairo", 2014),
+            ("Africa/Casablanca", 2012), // Four transitions, two a month apart
+            ("America/Asuncion", 2023),
+            ("America/Caracas", 2007),
+            ("America/Goose_Bay", 1987), // Fall back at 00:01
+            ("America/Havana", 2015),    // Ambiguous midnight
+            ("America/New_York", 2024),
+            ("America/Santiago", 2019),
+            ("America/Sao_Paulo", 2018), // Missing midnight
+            ("America/St_Johns", 1988),
+            ("Antarctica/Troll", 2024),
+            ("Asia/Gaza", 2011),
+            ("Asia/Kathmandu", 1985), // Skip 15 minutes at the start of 1986
+            ("Asia/Pyongyang", 2018),
+            ("Asia/Tehran", 2021),
+            ("Australia/Lord_Howe", 2024), // Half-hour DST
+            ("Europe/Dublin", 1916),       // Sub-minute offsets
+            ("Europe/London", 1941),
+            ("Europe/Moscow", 2014),
+            ("Pacific/Apia", 2011), // Skipped day
+            ("Pacific/Chatham", 2024),
+            ("Pacific/Kiritimati", 1994),
+        ] {
+            let tz = zone.parse().unwrap();
+            let year_range = jan1(year)..jan1(year + 1);
+            // Include the previous year for truncation to January 1 and the
+            // following day for samples just after a year-end transition.
+            let spans =
+                UtcOffsetSpans::scan_range(&tz, jan1(year - 1), year_range.end + 86_400)
+                    .unwrap();
             let mut seconds = spans
                 .transitions()
                 .iter()
+                .filter(|t| year_range.contains(t))
                 .flat_map(|&transition| {
                     [-86_400, -3600, -1, 0, 1, 3600, 86_400]
                         .map(|delta| transition + delta)
                 })
-                .chain([-1, 0, 1_700_000_000])
                 .collect::<Vec<_>>();
+            assert!(!seconds.is_empty(), "no transitions for {zone} in {year}");
             seconds.sort_unstable();
             seconds.dedup();
-            check::<TimestampSecondType>(zone, tz, &spans, &seconds);
-            let nanos = seconds
-                .iter()
-                .map(|&seconds| seconds * NANOS_PER_SECOND + 123_456_789)
-                .collect::<Vec<_>>();
-            check::<TimestampNanosecondType>(zone, tz, &spans, &nanos);
+            check_units(zone, tz, &spans, &seconds);
         }
     }
 
